@@ -1081,7 +1081,7 @@ private:
                 break;
             }
             case Op::MakeFunction: {
-                need("declare ptr @pyc_rt_make_function(ptr, ptr, i32, i32, i32, i32, ptr, ptr, ptr, i32, i32, ptr, i32, i32, ptr, i32, ptr, i32)");
+                need("declare ptr @pyc_rt_make_function(ptr, ptr, i32, i32, i32, i32, ptr, ptr, ptr, i32, i32, ptr, i32, i32, ptr, i32, ptr, i32, i32)");
                 need("declare i32 @pyc_rt_stash_marshal(ptr, i64)");
                 std::size_t ti = (std::size_t)in.imm;
                 bool valid = in.has_imm && ti < m_.functions.size();
@@ -1121,7 +1121,8 @@ private:
                     << ", ptr " << (valid ? loc_global(ti) : "null")
                     << ", i32 " << (valid ? (int)fn_locs_[ti].size() / 4 : 0)
                     << ", ptr " << (valid ? jtl_global(ti) : "null")
-                    << ", i32 " << (valid ? (int)fn_jtl_[ti].size() : 0) << ")\n";
+                    << ", i32 " << (valid ? (int)fn_jtl_[ti].size() : 0)
+                    << ", i32 " << (t && t->direct_native ? 1 : 0) << ")\n";
                 check(in, v(*in.result), true);
                 break;
             }

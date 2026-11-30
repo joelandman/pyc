@@ -670,6 +670,11 @@ void pyc_rt_store_local(void* frame, int slot, PyObject* v) {
 
 // --- callables -------------------------------------------------------------
 
+// Set from the anonymous namespace once func_vectorcall exists. Applied
+// after pyc_rt_make_function's version write. SetVectorcall clears the
+// version; it runs last, and only for the i64-sum direct_native path.
+static void (*pyc_arm_direct_native)(PyObject*) = nullptr;
+
 namespace {
 // Each function owns its PyMethodDef so ml_name carries its real name.
 // Setting __name__ afterwards does not work: it is read-only on a
@@ -685,6 +690,9 @@ struct Bound { PycImpl impl; int nargs; int nkwonly; int nposonly; int nlocals;
                int vararg; int kwarg; int nfree; int firstlineno;
                const int* locs; int nlocs; const int* jtl; int njtl;
                PyObject* code;
+               // Install func_vectorcall at creation. The two-call ceval
+               // warmup stays the default; this is the i64 sum shape only.
+               int direct_native;
                std::atomic<uint32_t> warmup_calls{0}; };
 std::unordered_map<PyObject*, Bound*> g_func_bound;
 std::unordered_map<PyObject*, Bound*> g_code_bound;
@@ -1357,6 +1365,16 @@ PyObject* func_vectorcall(PyObject* callable, PyObject* const* args,
     return trampoline(callable, args, PyVectorcall_NARGS(nargsf), nullptr, kwnames);
 }
 
+void arm_direct_native_impl(PyObject* fn) {
+    if (!fn || !PyFunction_Check(fn)) return;
+    PyFunction_SetVectorcall(reinterpret_cast<PyFunctionObject*>(fn),
+                             func_vectorcall);
+}
+struct ArmDirectNative {
+    ArmDirectNative() { pyc_arm_direct_native = arm_direct_native_impl; }
+};
+static ArmDirectNative arm_direct_native_init;
+
 // Count one native-dispatched call toward the callee's warmup window and
 // install the trampoline when the window closes. It must run BEFORE the
 // dispatch: the call that observes done == kWarmupCalls is the first one
@@ -1379,7 +1397,12 @@ int pyc_func_watch(PyFunction_WatchEvent ev, PyFunctionObject* func, PyObject* n
             // Record the binding only. The vectorcall itself is installed
             // by pyc_warmup_dispatch after the adaptive warmup window, so
             // that callers' CALL caches can specialize in the meantime.
+            // direct_native is the exception: the i64 sum body is faster
+            // than those warmup calls, and a once-called function never
+            // reaches the third call.
             g_func_bound[fn] = b;
+            if (b->direct_native)
+                PyFunction_SetVectorcall(func, func_vectorcall);
         }
     } else if (ev == PyFunction_EVENT_MODIFY_CODE && new_value) {
         Bound* nb = bound_from_code(new_value);
@@ -1428,7 +1451,8 @@ PyObject* pyc_rt_make_function(const char* name, PycImpl impl,
                                int vararg_slot, int kwarg_slot,
                                PyObject** closure, int nfree, int firstlineno,
                                const int* locs, int nlocs,
-                               const int* jtl, int njtl) {
+                               const int* jtl, int njtl,
+                               int direct_native) {
     ensure_func_watch();
     char* owned = strdup(name);
     if (!owned) return PyErr_NoMemory();
@@ -1437,7 +1461,7 @@ PyObject* pyc_rt_make_function(const char* name, PycImpl impl,
                                         firstlineno > 0 ? firstlineno : 1,
                                         locs, nlocs,
                                         jtl, njtl,
-                                        nullptr};
+                                        nullptr, direct_native ? 1 : 0};
     if (!b) { std::free(owned); return PyErr_NoMemory(); }
     PyCodeObject* co = make_func_code(b);
     if (!co) return nullptr;
@@ -1476,9 +1500,21 @@ PyObject* pyc_rt_make_function(const char* name, PycImpl impl,
     _PyFunction_SetVersion(reinterpret_cast<PyFunctionObject*>(fn), fversion);
     // The standard vectorcall is kept deliberately for the adaptive
     // warmup window; pyc_warmup_dispatch installs the trampoline once it
-    // closes (see the comment above it).
+    // closes (see the comment above it). direct_native installs it now,
+    // after the version write: SetVectorcall clears the version, and a
+    // non-standard vectorcall is exactly what stops callers specialising
+    // CALL onto a body that will not run in ceval.
     g_func_bound[fn] = b;
+    if (direct_native && pyc_arm_direct_native) pyc_arm_direct_native(fn);
     return fn;
+}
+
+extern "C" int pyc_rt_is_builtin_sum(PyObject* obj) {
+    if (!obj) return 0;
+    PyObject* b = PyEval_GetBuiltins();
+    if (!b || !PyDict_Check(b)) return 0;
+    PyObject* sum = PyDict_GetItemString(b, "sum");
+    return sum && obj == sum;
 }
 
 extern "C" int pyc_rt_unbox_int(PyObject* o, int64_t* out) {
@@ -1498,7 +1534,7 @@ extern "C" int pyc_rt_range_native(PyObject* callee, PyObject* a0, PyObject* a1,
                                    PyObject* a2, int nargs,
                                    int64_t* start, int64_t* stop, int64_t* step) {
     PyObject* b = PyEval_GetBuiltins();
-    if (!b || !callee) return 0;
+    if (!b || !PyDict_Check(b) || !callee) return 0;
     PyObject* rng = PyDict_GetItemString(b, "range");
     if (!rng || callee != rng) return 0;
     int64_t s = 0, e = 0, p = 1;

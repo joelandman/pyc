@@ -824,6 +824,7 @@ inline constexpr CApiSymbol kCApiSymbols[] = {
     {"_Py_c_sum", Ownership::NotAnObject, true, 2, {}, false, "", false, "", "??"},
     {"PyImport_ImportModuleAttr", Ownership::Owned, true, 2, {}, false, "", false, "", "oo"},
     {"PyImport_ImportModuleAttrString", Ownership::Owned, true, 2, {}, false, "", false, "", "pp"},
+    {"pyc_rt_is_builtin_sum", Ownership::NotAnObject, false, 1, {}, false, "", false, "", "o"},
     {"pyc_rt_periodic", Ownership::NotAnObject, true, 0, {}, false, "", false, "", ""},
     {"pyc_rt_gil_release", Ownership::NotAnObject, false, 0, {}, false, "", false, "", ""},
     {"pyc_rt_gil_acquire", Ownership::NotAnObject, false, 0, {}, false, "", false, "", ""},
@@ -1106,6 +1107,6 @@ inline constexpr CApiSymbol kCApiSymbols[] = {
     {"Py_PACK_VERSION", Ownership::Unknown, true, 0, {}, false, "", true, "3.14", ""},
 };
 
-inline constexpr int kCApiSymbolCount = 1090;
+inline constexpr int kCApiSymbolCount = 1091;
 
 }  // namespace pyc::rt

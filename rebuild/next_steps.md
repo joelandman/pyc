@@ -16,18 +16,18 @@ item below.
 - General unboxing is **done** — all 16 steps in `rebuild/UNBOXING.md`
   landed. `s += i*j` at `-O2`: 0.007s vs CPython 0.197s (C folds the O(1)
   form, so it is not the right bar for the local shape).
-- The `sum(<single-clause genexpr>)` fusion (`try_lower_fused_genexp` →
-  `lower_genexp_sum`, `lower.cpp:6729`) is **compiled but dead at runtime** —
-  see `FUSION_RUNTIME_FINDING.md` (2026-11-29). The native `<sumcomp>` is
-  generated in the IR and linked into the binary, but its `make_function`/call
-  site is a never-taken branch; the genexpr runs as a real CPython genobject
-  drained by `C:sum`. Output still matches the oracle (I2 holds), but the
-  matmul 1.14× is the generic genexpr+C:sum path, present even with fusion
-  disabled — **not** the fusion lever. Item #1's "unbox the `<sumcomp>`
-  accumulator" has no live loop to build on.
-- Fusion reaches ~1.0×; the loop-only sibling that takes the same captures
-  as parameters and unboxes its `for k in range(N)` to a native int runs
-  ~1.18× (STATUS.md 2026-11-18).
+- The `sum(<single-clause genexpr>)` fusion is reached on a once-called
+  function only for `sum(<the index or an i64 constant> for name in range(...))`
+  with no filter. That body is an i64 accumulator and sets
+  `direct_native`. Measured 2026-11-30, `-O2`, N=20_000_000: pyc
+  0.63–0.66s, CPython 1.19s. The boxed drain (matmul's
+  `A[i][k]*B[k][j]`, any filtered genexp) stays behind warmup: forcing
+  that trampoline on was **3.86s vs CPython 1.21s**. A shadowed `sum`
+  is not fused (`pyc_rt_is_builtin_sum`). Detail:
+  `FUSION_RUNTIME_FINDING.md`.
+- The loop-only sibling that takes the same captures as parameters and
+  unboxes its `for k in range(N)` to a native int runs ~1.18×
+  (STATUS.md 2026-11-18). That sibling is still the bar for item #1.
 - Baseline `verify/perf/baseline.json` re-recorded as the **full set**
   (10 workloads, matmul included) on marvin — the first baseline that can
   show the fusion lever. Fusion-enabled record: `matmul` 1.14×, numeric
@@ -38,37 +38,23 @@ item below.
 Full detail and the open question: `rebuild/STATUS.md`; the design for #1:
 `rebuild/FUSION_UNBOXING.md`.
 
-## 1. Fusion unboxing — the big lever (highest value, correct-risky)
+## 1. Fusion unboxing — index/constant shape landed; matmul element has not
 
-**What:** `lower_genexp_sum` drains the synthetic `<sumcomp>` elt-loop via
-boxed `PyObject_GetIter` + boxed `IterNext` and binds `k` with boxed
-`store_target`, so every step allocates a `PyLong` for `k`. The win is to
-drive that loop's iteration through the **native range path**
-(`is_native_range_for` / `emit_for_range_loop`, which already exists) when
-the genexpr iterates a builtin `range(...)` whose bounds fit i64 — so `k`
-becomes a native i64 counter. The accumulator `.acc` stays boxed for this
-slice.
+**Landed (2026-11-30):** `sum(<name or i64 const> for name in range(...))`
+with one clause and no filter. The index and the accumulator are i64.
+Overflow continues the same sequence as a PyLong from the next index.
+This shape sets `direct_native`. It does **not** call
+`emit_for_range_loop` (that helper restarts the range on deopt).
 
-**Design:** `rebuild/FUSION_UNBOXING.md`. Reuses existing machinery rather
-than a second loop shape. I2 guards in that doc are non-negotiable:
-range guard (I1), overflow deopt (`sadd.with.overflow` without a fit
-proof), borrowed `.0` (the `sum(x for x in range(1000))` segfault), and
-the nested-`sum` fallback.
+**Still open:** an element that is not the index, including matmul's
+`A[i][k]*B[k][j]`. Unboxing only the index leaves a PyLong for every
+product, and the boxed drain stays slower than CPython, so that path
+does not skip warmup.
 
-**Correctness net (DONE WHEN):** `int_stress.py`, the fusion corpus,
-`matmul` at 40/200/300, the two borrow/overflow crashers, and
-`make verify fast --fail-on-silent-wrong` all stay green.
-
-**Open decision — measure first, or go straight to the slice?** The
-design's central hypothesis (the per-step `PyLong`-for-`k` alloc is the
-dominant residual cost) is exactly a hypothesis: the flamegraph cannot
-isolate the hot loop, and the speedup delta is all the evidence. The
-disciplined first move is to **prove or disprove it before touching the
-lock file** (Architect role: draft, do not implement). Concretely, add a
-temporary boxed-vs-native counter toggle (or read the matmul
-flamegraph's top contributors) and measure. If `k`'s alloc is not the
-bottleneck, this effort changes direction rather than spending it. Go
-straight to the smallest slice only if that is preferred.
+**Checked:** `make -C verify fast` 871/871, no impactful difference
+(869 byte-identical). `case_208.py` and `case_209.py` still
+`STDERR_DIFFERS`, as before. Matmul was not re-timed; its element is
+outside this shape. `make -C verify verify` was not re-run.
 
 ## 2. Fill the empty `real-app` perf class
 **Status: DONE (2026-11-28).** `verify/perf.py` declares `REAL_APP`; two

@@ -1,5 +1,14 @@
 # pyc — current state and MVP
 
+**2026-11-30 — i64 `sum(i for i in range(...))` runs on the first call.**
+That shape (and an i64 constant element, no filter) keeps the index and
+the accumulator unboxed, and `direct_native` installs the trampoline at
+creation. Once-called `-O2` `sum(i for i in range(20_000_000))` is
+0.63–0.66s versus CPython 1.19s. The boxed `<sumcomp>` is unchanged and
+still behind warmup (3.86s versus 1.21s); matmul's subscript product is
+that boxed shape. A shadowed `sum` is not fused. Write-up:
+[FUSION_RUNTIME_FINDING.md](FUSION_RUNTIME_FINDING.md).
+
 **Date:** 2026-11-18. Language numbers in the table below are the recorded
 `compiler/baseline-language.json` gate (887/887). The `Lib/test` row is the
 2026-11-07 I6 re-record (`-O0`, sysroot 3.14.7, `--stdlib`), taken after the

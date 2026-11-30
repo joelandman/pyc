@@ -40,3 +40,25 @@ def f():
 
 
 f()
+
+# Non-interned elements and the empty any/all singleton. Three calls so the
+# native <anyallcomp> runs. A double decref of 2**62 aborts; the empty
+# path is the True/False store.
+
+def big_any():
+    return any(2**62 for _ in range(2))
+
+def big_all():
+    return all(2**62 for _ in range(1))
+
+def empty_any():
+    return any(i for i in range(0))
+
+def empty_all():
+    return all(i for i in range(0))
+
+for k in range(3):
+    print("big_any", k, big_any())
+    print("big_all", k, big_all())
+    print("empty_any", k, empty_any())
+    print("empty_all", k, empty_all())

@@ -69,7 +69,8 @@ PyObject* pyc_rt_make_function(const char* name, PycImpl impl,
                                int vararg_slot, int kwarg_slot,
                                PyObject** closure, int nfree, int firstlineno,
                                const int* locs, int nlocs,
-                               const int* jtl, int njtl);
+                               const int* jtl, int njtl,
+                               int direct_native);
 
 // Run a compiled function body from the current eval frame (exec/eval of
 // f.__code__). frame is the current interpreter frame.
@@ -146,6 +147,9 @@ void pyc_rt_gil_ensure(void);
 // 1 and writes *out if o is an exact int that fits in i64; 0 otherwise
 // (bool is rejected: it is an int subclass). No exception on 0.
 int pyc_rt_unbox_int(PyObject* o, int64_t* out);
+// 1 when obj is the current builtins['sum']. Identity, not a name match:
+// a shadowed or rebound sum must take the real call.
+int pyc_rt_is_builtin_sum(PyObject* obj);
 int pyc_rt_range_native(PyObject* callee, PyObject* a0, PyObject* a1, PyObject* a2,
                         int nargs, int64_t* start, int64_t* stop, int64_t* step);
 void pyc_rt_raise_unbound(const char* name);

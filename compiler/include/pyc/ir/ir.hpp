@@ -290,6 +290,12 @@ struct Function {
     // Locals the scope analysis proved hold only Python ints. Codegen
     // keeps them in tagged i64 slots (rebuild/UNBOXING.md).
     std::set<std::string> int_locals;
+    // Skip the two-call ceval warmup and install the native trampoline at
+    // creation. Set only when this function's first call is an i64
+    // `sum(<index or i64 const> for name in range(...))`, whose native body
+    // is faster than the warmup bytecode. Other functions stay on the
+    // warmup so their callers' CALL caches can still specialize.
+    bool direct_native = false;
 
     Value fresh(Type t = {}) { return Value{next_value++, std::move(t)}; }
 };
