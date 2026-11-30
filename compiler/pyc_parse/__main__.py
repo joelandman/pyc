@@ -20,6 +20,7 @@ import marshal
 import types
 
 from .genexp import (collect as collect_genexps, collect_genfuncs,
+                     _scan_regions,
                      GenexpError)
 
 # Comprehension and generator bodies are their own code objects. pyc either
@@ -235,6 +236,7 @@ def main(argv: list[str] | None = None) -> int:
     # fields: the typed AST is generated from CPython's own ASDL and stays
     # faithful to it, so synthetic fields have no place in it.
     try:
+        _scan_regions(tree)
         genexps = collect_genexps(tree, src, args.file) \
                 + collect_genfuncs(tree, src, args.file) \
                 + collect_annotate_consts(compiled)

@@ -54,9 +54,9 @@ def _genexp_nodes(tree: ast.Module) -> list[tuple[ast.GeneratorExp, str, int]]:
                               _enclosing_flags(stack)))
                 visit(ch, stack)
             elif isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                visit(ch, stack + [ch.name, "<locals>"])
+                visit(ch, _region_stack(stack, ch, with_locals=True))
             elif isinstance(ch, ast.ClassDef):
-                visit(ch, stack + [ch.name])
+                visit(ch, _region_stack(stack, ch, with_locals=False))
             elif isinstance(ch, ast.Lambda):
                 visit(ch, stack + ["<lambda>", "<locals>"])
             else:
@@ -247,6 +247,87 @@ def _qualname_of(stack: list[str], name: str) -> str:
     return ".".join(stack + [name]) if stack else name
 
 
+# --- @region("tag") diagnostic markers (rebuild/REGION_FOCUS_DRAFT.md) ------
+#
+# A @region("tag") marks a function's entire subtree: every genexpr and
+# generator-function inside it gets a ``__region__:tag`` component prepended to
+# its co_qualname, so the trace and flamegraph (both key on co_qualname) can
+# isolate it. The marker is compile-time-only: it never runs and is stripped
+# from the runtime code object. Only @region("literal") is recognised; misuse
+# of the reserved name ``region`` is an I1 error, and every other decorator
+# passes through untouched.
+
+_REGION_MARKER_PREFIX = "__region__:"
+
+
+def _region_of(fn):
+    """Tag for the single @region("…") on ``fn``, or None if it has none.
+
+    Misuse of the reserved name ``region`` (wrong arity, a non-literal
+    argument, or a bare ``@region`` with no call) is a named GenexpError, not
+    a guess. Two markers on one function is an error."""
+    tag = None
+    for d in getattr(fn, "decorator_list", None) or []:
+        if isinstance(d, ast.Call):
+            func = d.func
+            if not (isinstance(func, ast.Name) and func.id == "region"):
+                continue  # not our decorator -- a real runtime decorator
+            if len(d.args) != 1 or d.keywords:
+                raise GenexpError(
+                    '@region() takes exactly one string-literal argument')
+            if not (isinstance(d.args[0], ast.Constant)
+                    and isinstance(d.args[0].value, str)):
+                raise GenexpError(
+                    '@region() argument must be a string literal')
+        elif isinstance(d, ast.Name) and d.id == "region":
+            # A bare @region (reserved name, no call) is malformed, not a real
+            # decorator: the tag was meant but the call dropped.
+            raise GenexpError(
+                '@region() is missing its string-literal argument')
+        else:
+            continue
+        if tag is not None:
+            raise GenexpError(
+                f"multiple @region decorators on "
+                f"{getattr(fn, 'name', '?')}; only one is allowed")
+        tag = d.args[0].value
+    return tag
+
+
+def _region_stack(stack, node, with_locals):
+    """Descend stack for ``node``: its @region tag (if any) is prepended so
+    every genexpr/genfunc/lambda inside inherits it. ``with_locals`` mirrors
+    whether that scope emits a ``<locals>`` component, which keeps
+    ``_enclosing_flags`` reading the same ``stack[-1]`` as an untagged build."""
+    tag = _region_of(node)
+    prefix = [_REGION_MARKER_PREFIX + tag] if tag is not None else []
+    tail = ["<locals>"] if with_locals else []
+    return stack + prefix + [node.name] + tail
+
+
+def _region_prefix(stack, node):
+    """(parent_stack, tag) for a generator function: ``parent_stack`` is
+    ``stack`` with the tag prepended, so the node's own qualname and its
+    descendents both inherit it; ``tag`` is returned for callers that need it."""
+    tag = _region_of(node)
+    return (stack + ([_REGION_MARKER_PREFIX + tag] if tag is not None else []),
+            tag)
+
+
+def _scan_regions(tree):
+    """Validate every @region marker in the module up front, so misuse is a
+    named error even on functions with no genexpr/genfunc target. The tag is
+    applied by the genexpr/genfunc walks below; this pass only enforces the
+    rules (single marker, one string-literal arg)."""
+    def visit(node):
+        for ch in ast.iter_child_nodes(node):
+            if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef,
+                               ast.ClassDef)):
+                _region_of(ch)
+            visit(ch)
+    visit(tree)
+
+
 def collect_genfuncs(tree: ast.Module, source: bytes, filename: str) -> list[dict]:
     """One entry per generator FUNCTION, keyed by source position."""
     out: list[dict] = []
@@ -269,6 +350,7 @@ def collect_genfuncs(tree: ast.Module, source: bytes, filename: str) -> list[dic
         for ch in ast.iter_child_nodes(node):
             if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 sub = scope_for(children, ch.name, ch.lineno)
+                parent_stack, _ = _region_prefix(stack, ch)
                 # An `async def` ALWAYS goes to CPython, whether it is a
                 # coroutine or an async generator. await, async for and async
                 # with are all SyntaxErrors outside an async function, so
@@ -280,7 +362,7 @@ def collect_genfuncs(tree: ast.Module, source: bytes, filename: str) -> list[dic
                             f"'{ch.name}' at line {ch.lineno}")
                     frees = list(sub.get_frees())
                     code, frees = _compile_genfunc(
-                        ch, frees, _qualname_of(stack, ch.name),
+                        ch, frees, _qualname_of(parent_stack, ch.name),
                         filename, is_async=True,                       # co_freevars order
                         enclosing_flags=_enclosing_flags(stack),
                         future_flags=future_flags)
@@ -296,7 +378,7 @@ def collect_genfuncs(tree: ast.Module, source: bytes, filename: str) -> list[dic
                             f"'{ch.name}' at line {ch.lineno}")
                     frees = list(sub.get_frees())
                     code, frees = _compile_genfunc(
-                        ch, frees, _qualname_of(stack, ch.name),
+                        ch, frees, _qualname_of(parent_stack, ch.name),
                         filename,                                      # co_freevars order
                         enclosing_flags=_enclosing_flags(stack),
                         future_flags=future_flags)
@@ -305,10 +387,10 @@ def collect_genfuncs(tree: ast.Module, source: bytes, filename: str) -> list[dic
                         "freevars": frees,
                         "code": base64.b64encode(code).decode("ascii"),
                     })
-                visit(ch, sub, stack + [ch.name, "<locals>"])
+                visit(ch, sub, parent_stack + [ch.name, "<locals>"])
             elif isinstance(ch, ast.ClassDef):
                 sub = scope_for(children, ch.name, ch.lineno)
-                visit(ch, sub, stack + [ch.name])
+                visit(ch, sub, _region_stack(stack, ch, with_locals=False))
             else:
                 if isinstance(ch, ast.Lambda):
                     sub = scope_for(children, "lambda", ch.lineno)

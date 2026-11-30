@@ -1,5 +1,12 @@
 # Fusion unboxing — design (plan question A)
 
+> **2026-11-29 measured note:** the matmul 1.14× cited below is *not* from
+> fusion — `FUSION_RUNTIME_FINDING.md` shows the native `<sumcomp>` loop is
+> dead at runtime (the genexpr is drained by `C:sum`). The "residual cost that
+> the `<sumcomp>` cannot unbox `k`" is a cost never paid; this doc's residual
+> analysis analyzes a loop that never runs. Keep the design analysis; treat the
+> perf numbers as "generic genexpr vs CPython", not "fusion vs no fusion".
+
 **Status:** design only. Not implemented. Touching `lower.cpp` here is a
 correct-risky, separate effort (STATUS.md 2026-11-18); the architect drafts,
 the SWE-compiler implements, and every claim is measured before it is stated.

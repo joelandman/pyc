@@ -17,8 +17,14 @@ item below.
   landed. `s += i*j` at `-O2`: 0.007s vs CPython 0.197s (C folds the O(1)
   form, so it is not the right bar for the local shape).
 - The `sum(<single-clause genexpr>)` fusion (`try_lower_fused_genexp` →
-  `lower_genexp_sum`, `lower.cpp:6729`) is **enabled and correct** — it
-  matches the oracle at N=40/200/300 (matmul = 300×300 byte-identical).
+  `lower_genexp_sum`, `lower.cpp:6729`) is **compiled but dead at runtime** —
+  see `FUSION_RUNTIME_FINDING.md` (2026-11-29). The native `<sumcomp>` is
+  generated in the IR and linked into the binary, but its `make_function`/call
+  site is a never-taken branch; the genexpr runs as a real CPython genobject
+  drained by `C:sum`. Output still matches the oracle (I2 holds), but the
+  matmul 1.14× is the generic genexpr+C:sum path, present even with fusion
+  disabled — **not** the fusion lever. Item #1's "unbox the `<sumcomp>`
+  accumulator" has no live loop to build on.
 - Fusion reaches ~1.0×; the loop-only sibling that takes the same captures
   as parameters and unboxes its `for k in range(N)` to a native int runs
   ~1.18× (STATUS.md 2026-11-18).
