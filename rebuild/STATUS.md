@@ -6,7 +6,9 @@ the accumulator unboxed, and `direct_native` installs the trampoline at
 creation. Once-called `-O2` `sum(i for i in range(20_000_000))` is
 0.63–0.66s versus CPython 1.19s. The boxed `<sumcomp>` is unchanged and
 still behind warmup (3.86s versus 1.21s); matmul's subscript product is
-that boxed shape. A shadowed `sum` is not fused. Write-up:
+that boxed shape. Unboxing only the matmul index lost (N=40, forty
+repetitions, 2.78–2.95s versus CPython 0.28–0.31s) and was reverted.
+A shadowed `sum` is not fused. Write-up:
 [FUSION_RUNTIME_FINDING.md](FUSION_RUNTIME_FINDING.md).
 
 **Date:** 2026-11-18. Language numbers in the table below are the recorded

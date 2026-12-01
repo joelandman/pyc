@@ -8,6 +8,11 @@ accumulator, and that function skips warmup. Once-called
 1.19s (result `199999990000000` on both). The boxed `<sumcomp>` is still
 behind warmup: forcing it on was 3.86s versus 1.21s. Matmul's element is
 a product of subscripts, so it is not this shape and still warms up.
+Unboxing only `k` (the float product stayed boxed) was measured on
+2026-11-30 and reverted: N=40, `-O2`, forty repetitions of a named `dot`
+after warmup, checksum `135031160.000000`, pyc 2.78–2.95s versus CPython
+0.28–0.31s. The listcomp form of that lowering also raised
+`UnboundLocalError` on `j` once the enclosing function left warmup.
 A `sum` that is not the builtin is not fused.
 **Rule:** I9 (a claim is measured, or it is not made). Every statement below is
 measured. I2 (no divergence from CPython) is respected throughout — the

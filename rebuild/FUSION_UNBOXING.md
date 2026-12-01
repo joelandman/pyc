@@ -5,7 +5,9 @@
 > at `-O2` is 0.63–0.66s versus 1.19s, and that function skips warmup.
 > The matmul element is `A[i][k]*B[k][j]`, which is not an i64 expression,
 > so that `<sumcomp>` stays boxed and stays behind warmup. The boxed body
-> was 3.86s versus 1.21s. See `FUSION_RUNTIME_FINDING.md`.
+> was 3.86s versus 1.21s. Unboxing only the index, with the product still
+> boxed, was slower still (N=40, forty repetitions, pyc 2.78–2.95s versus
+> CPython 0.28–0.31s) and was reverted. See `FUSION_RUNTIME_FINDING.md`.
 
 **Status:** design only. Not implemented. Touching `lower.cpp` here is a
 correct-risky, separate effort (STATUS.md 2026-11-18); the architect drafts,

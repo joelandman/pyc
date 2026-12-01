@@ -46,10 +46,28 @@ Overflow continues the same sequence as a PyLong from the next index.
 This shape sets `direct_native`. It does **not** call
 `emit_for_range_loop` (that helper restarts the range on deopt).
 
-**Still open:** an element that is not the index, including matmul's
-`A[i][k]*B[k][j]`. Unboxing only the index leaves a PyLong for every
-product, and the boxed drain stays slower than CPython, so that path
-does not skip warmup.
+**Still open, and the index-only slice lost (2026-11-30):** an element
+that is not the index, including matmul's `A[i][k]*B[k][j]`. Three
+forms of one N=40 matmul, checksum `135031160.000000` both sides, `-O2`:
+
+- Once-called bytecode (the sum sits in the listcomp): pyc 0.0069–0.0072s,
+  CPython 0.0065–0.0080s. Within the noise of a 7ms run.
+- Native boxed `<sumcomp>` (named `dot`, timed on the call after warmup):
+  pyc 0.0072–0.0075s, CPython 0.0069–0.0071s.
+- Native `k` as i64, product and accumulator still boxed. Forty repetitions
+  of the named `dot` matmul after two warmup calls: pyc 2.78–2.95s, CPython
+  0.28–0.31s (repeated total `5401246400.000000` both sides). About 10×
+  slower. The same lowering raised `UnboundLocalError` on `j` when the sum
+  lived in `[… for j in range(N)]` and that function left warmup. It was
+  reverted. `direct_native` stays off for this shape. A float accumulator
+  is a later slice, and only for a list of floats.
+
+Trace parity of the i64 sum's first call (one `<sumcomp>` frame) is left
+as it is. No language-corpus test compares those events to CPython's
+`<genexpr>` yields. An ownership checker was not added: `release` must
+still decref a loaded accumulator that was never `mark_owned`, and the
+heap-int lock is `sum(2**62 for _ in range(4))` plus the `any`/`all`
+cases in `genexpr_fusion_builtin.py`.
 
 **Checked:** `make -C verify fast` 871/871, no impactful difference
 (869 byte-identical). `case_208.py` and `case_209.py` still
