@@ -59,8 +59,15 @@ forms of one N=40 matmul, checksum `135031160.000000` both sides, `-O2`:
   0.28–0.31s (repeated total `5401246400.000000` both sides). About 10×
   slower. The same lowering raised `UnboundLocalError` on `j` when the sum
   lived in `[… for j in range(N)]` and that function left warmup. It was
-  reverted. `direct_native` stays off for this shape. A float accumulator
-  is a later slice, and only for a list of floats.
+  reverted. `direct_native` stays off for this shape.
+
+**Rejected (2026-12-01):** do not unbox a vector or a tile by looking at
+loop indices and element side effects, and do not store list-of-lists as
+unboxed arrays or tiles. The partial form (unbox `k`, rebox it for
+`__getitem__`) was the 10× loss above. A new layout would also change list
+and element identity. A scalar `double` accumulator was not measured and is
+not a reason to build that machinery. The decision is written out in
+`FUSION_UNBOXING.md` under "Rejected". The i64 index/constant sum stays.
 
 Trace parity of the i64 sum's first call (one `<sumcomp>` frame) is left
 as it is. No language-corpus test compares those events to CPython's

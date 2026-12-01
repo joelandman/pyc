@@ -35,7 +35,8 @@ Hypothesis to test before coding: the per-step `PyLong` allocation for `k`
 (and the boxed add) is the dominant residual cost. If the flamegraph/trace
 cannot isolate it (the trace is blind to native hot loops, STATUS.md), the
 hypothesis stands only as a hypothesis and the speedup delta is the only
-evidence.
+evidence. Tested 2026-11-30 and rejected: the `PyLong` for `k` was not the
+residual. See "Rejected" below.
 
 ## The change
 
@@ -90,11 +91,41 @@ writing a second loop shape:
 - `make verify fast` still green (`--fail-on-silent-wrong`) — this is the gate
   that would catch a silent regression.
 
-## Recommended slice
+## Rejected (2026-12-01): tiles, vector unboxing, unboxed array layout
 
-Smallest verifiable increment: **range detection + native counter for `k`,
-accumulator stays boxed.** That closes most of the measured gap (the per-step
-`PyLong` for `k`) without touching the accumulator's boxed add. Unboxing the
-accumulator (elt stays boxed) is a separate, later slice — and only after the
-elt's int arithmetic is itself routed through the unboxed path, which is not
-the matmul shape.
+Do not pursue these for the matmul element, or for a similar numeric loop
+over Python lists:
+
+- Unbox a vector or a tile at a time by inspecting loop indices and the side
+  effects of the element computation.
+- Represent a list-of-lists (or any other 2D Python array) as an unboxed
+  array, or as tiles of unboxed arrays.
+
+That work is larger than the gap, and the partial version that was built was
+slower and wrong. The old recommendation in this file — a native counter for
+`k`, accumulator stays boxed — is that partial version. Do not implement it.
+
+Measured, `-O2`, checksum `135031160.000000` both sides. Once-called bytecode
+and the native boxed `<sumcomp>` each sat within the noise of CPython on one
+N=40 matmul (~7ms). Unboxing only `k`, then boxing it again for
+`__getitem__`, with the float product still boxed: forty repetitions, pyc
+2.78–2.95s, CPython 0.28–0.31s. The listcomp form of that lowering raised
+`UnboundLocalError` on `j` once the enclosing function left warmup. Reverted.
+
+What the numbers support:
+
+- A value that never becomes an object can win. That is the landed i64
+  `sum(i for i in range(...))`: 0.63–0.66s versus CPython 1.19s at
+  N=20_000_000. It is not a tile, and it does not apply to a subscript product.
+- Unboxing a value only to hand it to an operation that still requires a
+  `PyObject` adds work. The 10× result above is that case.
+- A Python list has identity, and each element is its own object. Storing the
+  list as an unboxed tile changes `type` and element identity (I2).
+- A sound tile still needs a guard (exact `list`, exact `float`, no aliased
+  store into the tile, left-to-right `sum`) and a boxed fallback. A vector
+  reduction that reassociates the sum changes the last bits of a float sum.
+
+A scalar `double` accumulator over a list of exact floats was not measured.
+It is not a reason to build the tile or the layout. Do not start it, or
+reopen this section, unless a new measurement was asked for. Detail:
+`next_steps.md`, `FUSION_RUNTIME_FINDING.md`.

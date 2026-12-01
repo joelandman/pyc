@@ -13,7 +13,9 @@ Unboxing only `k` (the float product stayed boxed) was measured on
 after warmup, checksum `135031160.000000`, pyc 2.78–2.95s versus CPython
 0.28–0.31s. The listcomp form of that lowering also raised
 `UnboundLocalError` on `j` once the enclosing function left warmup.
-A `sum` that is not the builtin is not fused.
+Vector or tile unboxing, and an unboxed layout for those lists, is
+rejected (2026-12-01, `FUSION_UNBOXING.md`). A `sum` that is not the
+builtin is not fused.
 **Rule:** I9 (a claim is measured, or it is not made). Every statement below is
 measured. I2 (no divergence from CPython) is respected throughout — the
 finding is a perf statement only.

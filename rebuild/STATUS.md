@@ -8,7 +8,8 @@ creation. Once-called `-O2` `sum(i for i in range(20_000_000))` is
 still behind warmup (3.86s versus 1.21s); matmul's subscript product is
 that boxed shape. Unboxing only the matmul index lost (N=40, forty
 repetitions, 2.78–2.95s versus CPython 0.28–0.31s) and was reverted.
-A shadowed `sum` is not fused. Write-up:
+Vector/tile unboxing and an unboxed layout for list-of-lists are rejected
+(`FUSION_UNBOXING.md`, 2026-12-01). A shadowed `sum` is not fused. Write-up:
 [FUSION_RUNTIME_FINDING.md](FUSION_RUNTIME_FINDING.md).
 
 **Date:** 2026-11-18. Language numbers in the table below are the recorded

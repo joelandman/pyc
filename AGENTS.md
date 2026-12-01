@@ -27,6 +27,10 @@ CI compile line is in `.github/actions/setup-pyc/action.yml`.
 - **I5.** No hardcoded expected output. Oracle is the sysroot CPython.
 - **I6.** `Lib/test` pass rate is published and may not regress.
 - **I9.** A claim about this compiler is measured, or it is not made.
+- **Fusion.** Do not unbox a vector or tile of a Python list, and do not
+  give lists an unboxed array layout. Unboxing only the matmul index was a
+  measured loss. The decision is in
+  [rebuild/FUSION_UNBOXING.md](rebuild/FUSION_UNBOXING.md) (Rejected, 2026-12-01).
 
 ## Where to edit
 
