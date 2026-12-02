@@ -8179,12 +8179,14 @@ private:
             ir::Value it0 = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
             emit(ir::Instr{ir::Op::LoadLocal, {}, it0, Ownership::Owned, ".0",
                            0, 0, n.loc, make_landing_pad(n.loc)});
-            // BORROW `.0` (defect-1 fix): the outer frame is the sole owner
-            // of this iterator -- it created it at GetIter and releases it
-            // once at the tail of this function. Claiming ownership here and
-            // emit_decref'd it on the done path twice freed the same
-            // iterator (`sum(x for x in range(1000))` SEGFAULTED). Drive it
-            // via IterNext only; never decref it in this synthetic frame.
+            // pyc_rt_load_local returns a new reference. The parameter slot
+            // is a different reference, owned by the caller, and the caller
+            // drops that one after this call returns. Move the new reference
+            // onto the frame: a pad drops it once, and the done path drops
+            // it once. Leaving it unreleased leaked one iterator per call.
+            // Decref'ing the slot as well was the old double-free.
+            mark_owned(it0); forget(it0);
+            frame_owned_.push_back(it0);
             quiet_locs_ = false;
             const std::uint32_t acc_slot = locals_.find(".acc")->second;
 
@@ -8206,6 +8208,9 @@ private:
                                "", body, done, expr_loc(*gg.iter),
                                make_landing_pad(expr_loc(*gg.iter))});
                 set_block(body);
+                // IterNext returns a new reference. store.local increfs
+                // into the slot and does not consume that reference.
+                mark_owned(item);
                 if (!store_target(*gg.target, item, n.loc)) return false;
                 for (const expr& cond : gg.ifs) {
                     ir::Value t = lower_predicate(cond, &bok);
@@ -8243,8 +8248,11 @@ private:
             in_fused_loop_ = true;
             if (!nest(g, it0)) return {};
             in_fused_loop_ = false;
-            // no pop_back / no emit_decref of it0: it is BORROWED, owned by
-            // the outer frame, which releases it once after the call below.
+            // nest leaves the cursor in sum.done. Drop the load's reference
+            // here, after taking it off the frame so the return's pad does
+            // not drop it a second time.
+            if (!frame_owned_.empty()) frame_owned_.pop_back();
+            emit_decref(it0, n.loc);
             ir::Value ret = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
             emit(ir::Instr{ir::Op::LoadLocal, {}, ret, Ownership::Owned,
                            ".acc", (std::uint32_t)(locals.size() - 1), 0, n.loc,
