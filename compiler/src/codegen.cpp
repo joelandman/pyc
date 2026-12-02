@@ -93,6 +93,10 @@ private:
     std::ostringstream pre_;      // instructions that must precede a call
     std::map<std::size_t, std::string> tail_label_;
     std::size_t cur_block_ = 0;
+    // True while emitting an unwind.* landing pad. Those pads are cold and
+    // there is one per may-raise site, so the untraced location fast path
+    // is a call there. The hot path still stores instr_ptr inline.
+    bool cur_cold_ = false;
     std::size_t cur_fn_ = 0;
     int main_loc_count_ = 0;
     std::vector<std::vector<int>> fn_locs_;
@@ -695,6 +699,7 @@ private:
         // bb0 dominates every later block: a separate alloca entry branches
         // only to bb0, and debugger jumps land on bb labels reached through
         // it. Fixed names, so the discovery pass does not consume tmp_.
+        cur_cold_ = b.label.rfind("unwind.", 0) == 0;
         if (cur_block_ == 0) emit_loc_abi_hoist();
         for (const ir::Instr& in : b.instrs)
             if (in.op != ir::Op::Phi) emit_instr(f, in, is_main);
@@ -814,6 +819,41 @@ private:
         o_ << done << ":\n";
     }
 
+    // The call the fast path takes on a miss or a tracer. Quiet sites only
+    // move the caret. Loud sites can redirect; `from` is the block that
+    // holds the call, and a -2 branches to loc_err before the jump check.
+    // A loud call opens a fresh cont and records it as this block's tail.
+    void emit_loc_call(const ir::Instr& in, bool quiet, const std::string& args,
+                       const std::string& from) {
+        if (quiet) {
+            need("declare void @pyc_rt_set_lasti_q(i32, i32, i32, i32, i32, ptr)");
+            o_ << "  call void @pyc_rt_set_lasti_q(" << args << ")\n";
+            return;
+        }
+        bool be = in.backedge;
+        const char* nm = be ? "pyc_rt_set_lasti_be" : "pyc_rt_set_lasti";
+        need(std::string("declare i32 @") + nm + "(i32, i32, i32, i32, i32, ptr)");
+        std::string r = fresh();
+        o_ << "  " << r << " = call i32 @" << nm << "(" << args << ")\n";
+        std::string jmp = fresh();
+        o_ << "  " << jmp << " = icmp sgt i32 " << r << ", 0\n";
+        std::string origin = from;
+        if (in.loc_err) {
+            std::string err = fresh();
+            o_ << "  " << err << " = icmp eq i32 " << r << ", -2\n";
+            std::string chk2 = "jchk" + std::to_string(tmp_++);
+            o_ << "  br i1 " << err << ", label %bb" << *in.loc_err
+               << ", label %" << chk2 << "\n";
+            o_ << chk2 << ":\n";
+            origin = chk2;
+        }
+        std::string cont = "cont" + std::to_string(tmp_++);
+        o_ << "  br i1 " << jmp << ", label %jumptable, label %" << cont << "\n";
+        o_ << cont << ":\n";
+        tail_label_[cur_block_] = cont;
+        jt_sites_.emplace_back(r, origin);
+    }
+
     void emit_location(const ir::Instr& in, bool quiet) {
         int end_line = in.loc.end_line > 0 ? in.loc.end_line : in.loc.line;
         int slot = (int)fn_locs_[cur_fn_].size() / 4;
@@ -828,6 +868,16 @@ private:
                          + ", i32 " + std::to_string(in.loc.col)
                          + ", i32 " + std::to_string(in.loc.end_col)
                          + ", ptr " + units;
+        // A landing pad runs only when an exception is already raised. The
+        // fast-path CFG is dozens of blocks per instruction, and advance()
+        // in nbody has thousands of those instructions, almost all of them
+        // in pads. Emitting it there made `pyc -O2` of nbody take minutes
+        // and the perf-smoke step killed clang at its 180s compile budget.
+        // The caret still moves: the pad calls, which is the cold path.
+        if (cur_cold_) {
+            emit_loc_call(in, quiet, args, tail_label_[cur_block_]);
+            return;
+        }
         // Steady state with no tracer is a load and two stores. The call
         // remains on a cache miss (the runtime fills the slot) and whenever
         // c_tracefunc is set, including a tracer installed mid-call. A null
