@@ -481,19 +481,18 @@ Probes: `verify/corpus/language/getframemodulename.py`,
    version is an exit-2 error, not a fallback. See workstream S below.
 8. **Lock-file scale.** `lower.cpp` 8155 lines (2026-11-07). Unboxing has
    landed (`UNBOXING.md`, all 16 staged steps).
- 9. **Sync-comp loop var lives in the comp frame, not the enclosing one.**
-    1B (`b22c9d4`) makes the comp's loop var a local of the enclosing function
-    (so a comp-bearing function adopts its real inlined code object), but the
-    native impl still runs the comp as its own frame — the loop var's VALUE is
-    set in the comp frame, leaving the enclosing function's slot NULL. CPython's
-    inlined comp sets the enclosing slot to the last value. This is invisible to
-    normal programs (the loop var is name-unbound either way, so a later `i` is a
-    NameError on both) and to the warmup path (a once-called function runs the
-    adopted code object in ceval, which does set the slot). It only diverges in
-    the debugger's unbound-locals count for a comp function called 2+ times
-    (after warmup closes and the native impl is used): pyc counts the slot as
-    unbound, CPython does not. Closing it requires the native impl to run the
-    comp inline (full PEP 709 inlining), not merely adopt the code object.
+ 9. **Sync comprehensions run in the enclosing frame (PEP 709).** The native
+    impl inlines the loop when every cleared name is already a fast local.
+    CPython 3.14 does not leave the last iteration value in the slot:
+    `LOAD_FAST_AND_CLEAR` saves the previous binding (often NULL), the loop
+    stores into that slot, and both the success path and the exception-table
+    cleanup put the snapshot back. A name bound only by the comp loads as a
+    global afterwards (`NameError`), not as an unbound local. A nested lambda
+    or generator expression that reads the target closes over a fresh cell; a
+    plain element stores a bare value. The cleanup fires one line event per
+    comp, at the comp's line, while the slots still hold the iteration values.
+    Module scope, class bodies, and drained generator expressions stay
+    synthetic frames. Probe: `verify/corpus/language/comp_inline_trace.py`.
 
 ### P2 — product / process
 

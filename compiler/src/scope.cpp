@@ -35,11 +35,43 @@ struct Collector {
     // is every binding that does allocate; ann_only is the rest.
     std::set<std::string> real_bound;
     std::set<std::string> ann_only;
+    // Names bound by an inlined list/set/dict comprehension in this scope.
+    // comp_only is that set minus every name that is also a real binding.
+    std::set<std::string> comp_targets;
+    std::set<std::string> comp_only;
 
     void bind_real(const std::string& id) {
         bound.insert(id);
         real_bound.insert(id);
         ann_only.erase(id);
+        // A later real assignment wins: `i = 7` then `[i for i in ...]` is a
+        // normal local, and the comprehension only borrows the slot.
+        comp_only.erase(id);
+    }
+
+    // PEP 709: the comprehension target occupies a fast slot, but a name that
+    // is not otherwise assigned is not a local for loads. CPython emits
+    // LOAD_GLOBAL / LOAD_NAME for it (NameError), not LOAD_FAST.
+    void bind_comp(const expr& e) {
+        std::visit(ov{
+            [&](const Name& n) {
+                bound.insert(n.id);
+                comp_targets.insert(n.id);
+                if (!real_bound.count(n.id)) comp_only.insert(n.id);
+            },
+            [&](const Tuple& t)   { for (const expr& x : t.elts) bind_comp(x); },
+            [&](const List& l)    { for (const expr& x : l.elts) bind_comp(x); },
+            [&](const Starred& s) { if (s.value) bind_comp(*s.value); },
+            [&](const Attribute&) {}, [&](const Subscript&) {},
+            [&](const BinOp&){}, [&](const BoolOp&){}, [&](const NamedExpr&){},
+            [&](const UnaryOp&){}, [&](const Lambda&){}, [&](const IfExp&){},
+            [&](const Dict&){}, [&](const Set&){}, [&](const ListComp&){},
+            [&](const SetComp&){}, [&](const DictComp&){}, [&](const GeneratorExp&){},
+            [&](const Await&){}, [&](const Yield&){}, [&](const YieldFrom&){},
+            [&](const Compare&){}, [&](const Call&){}, [&](const FormattedValue&){},
+            [&](const JoinedStr&){}, [&](const TemplateStr&){}, [&](const Interpolation&){},
+            [&](const Constant&){}, [&](const Slice&){},
+        }, e.v);
     }
 
     // Only a bare Name binds. `a.b = 1` and `a[0] = 1` mutate an object; they
@@ -112,14 +144,14 @@ struct Collector {
                 // is NOT inlined (it is its own frame), so its target stays in
                 // that frame.
                 [&](const ListComp& n){ for (const comprehension& g : n.generators)
-                                            target(*g.target);
+                                            bind_comp(*g.target);
                                         comp_walrus(n.generators, &*n.elt, nullptr, go); },
                 [&](const SetComp& n){ for (const comprehension& g : n.generators)
-                                          target(*g.target);
+                                          bind_comp(*g.target);
                                       comp_walrus(n.generators, &*n.elt, nullptr, go); },
                 [&](const GeneratorExp& n){ comp_walrus(n.generators, &*n.elt, nullptr, go); },
                 [&](const DictComp& n){ for (const comprehension& g : n.generators)
-                                           target(*g.target);
+                                           bind_comp(*g.target);
                                        comp_walrus(n.generators, &*n.value, &*n.key, go); },
                 [&](const Lambda&){},          // its own scope
                 [&](const Name&){}, [&](const Constant&){},
@@ -882,6 +914,14 @@ std::set<std::string> int_locals(const std::vector<std::string>& params,
                                 const std::set<std::string>& captured) {
     IntCandidates c;
     for (const std::string& n : function_locals(params, body)) c.cand.insert(n);
+    // A comprehension stores whatever the iterator yields into the target
+    // slot, then puts the previous object back. That slot cannot be an i64
+    // side-channel: the saved value is an arbitrary object (or NULL).
+    {
+        Collector binds;
+        binds.block(body);
+        for (const std::string& n : binds.comp_targets) c.cand.erase(n);
+    }
     // A captured name lives in a cell that an inner scope reads through; it
     // cannot also live in a register.
     for (const std::string& n : captured) c.cand.erase(n);
@@ -1168,6 +1208,14 @@ std::set<std::string> nested_reads(const std::vector<stmt>& body) {
 }
 
 // Names a lambda/comprehension body reads, for the same purpose.
+std::set<std::string> comp_only_locals(const std::vector<std::string>& params,
+                                      const std::vector<stmt>& body) {
+    Collector c;
+    c.block(body);
+    for (const std::string& p : params) c.comp_only.erase(p);
+    return c.comp_only;
+}
+
 std::set<std::string> nested_reads_expr(const expr& e) {
     std::set<std::string> out;
     NestedReads nr{out};

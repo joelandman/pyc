@@ -59,11 +59,26 @@ C1 and C2 closed. Unboxing may proceed.
 
 ## Locations — `instr_ptr` for traceback carets
 
-**Status: closed for the probes that failed.** `pyc_rt_set_lasti` points
-`instr_ptr` at a code unit whose line table contains the source span.
-The compiler passes a dense slot. The first visit resolves the unit
-(exact column span, then start column, then line) and stores it; later
-visits are an array load (`adc0c4e`). Eval stubs store unit `8 + slot`
-and do not build that map. The per-line call is still there, which is
-why it remains visible in profiles. Not calling it unless a tracer is
-installed, or an exception pad is recording a traceback, is open.
+**Status: the untraced steady state does not call `pyc_rt_set_lasti`.**
+Each native function has an `i32` table, one entry per location slot.
+Zero means unresolved; a resolved entry is `unit + 1`. The first visit
+of a slot still calls. That call writes the unit it resolved, whether
+the code object is an eval stub or an adopted one (`co_positions`).
+The inline store does not guess `kStubHeaderUnits + slot`. A later
+visit loads the word. If `pyc_rt_tstate` is null, or `c_tracefunc` is
+set (including a tracer installed mid-call), the visit calls, so line
+events, back-edge force, and debugger jumps stay in the runtime.
+Otherwise the IR stores `instr_ptr` and, when a frame object exists,
+`f_lineno`, from the offsets in `pyc_rt_loc_abi`. Quiet sites
+(traceback, `FireException`, `quiet_loc`) use the same store and do
+not fire a line. `__pyc_main` is entered with a null frame argument;
+the store then uses `PyThreadState.current_frame`.
+
+The table is per native function. It is filled against the code object
+of the call that resolved the slot. Probes matched the sysroot:
+`frame_lineno_and_traceback.py`, `traceback_firstline.py`,
+`tb_caught.py`, `loop_line_events.py`, `c_trace_contract.py`,
+`comp_inline_trace.py`. `make -C verify fast` after this change:
+872/872, 870 byte-identical. `STDERR_DIFFERS` remains `case_208.py`
+and `case_209.py`. No new profile. The 2026-10-02 `test_unicodedata.py`
+figure in STATUS is the old per-line call.

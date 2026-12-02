@@ -64,6 +64,9 @@ const char* op_name(Op op) {
         case Op::RangeNext:   return "range.next";
         case Op::RangeBound:  return "range.bound";
         case Op::Nop:         return "nop";
+        case Op::SlotTake:    return "slot.take";
+        case Op::SlotPut:     return "slot.put";
+        case Op::UnwindLine:  return "unwind.line";
     }
     return "?";
 }

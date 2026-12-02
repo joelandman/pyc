@@ -45,6 +45,16 @@ int       pyc_rt_store_global(const char* name, PyObject* v);
 PyObject* pyc_rt_load_local(void* frame, int slot, const char* name);
 void      pyc_rt_store_local(void* frame, int slot, PyObject* v);
 int       pyc_rt_del_local(void* frame, int slot, const char* name);
+// Owned (was_null, obj) snapshot of one fast slot, which is left empty.
+// was_null is True when the slot was NULL; obj is then None and must not
+// be written back. pyc_rt_slot_put is the inverse and does not raise.
+PyObject* pyc_rt_slot_take(void* frame, int slot);
+void      pyc_rt_slot_put(void* frame, int slot, PyObject* snapshot);
+// Park the in-flight exception, fire one LINE event at `line` (a
+// comprehension's exception-table cleanup re-fires even on the raising
+// line), then put the exception back. 0 on success, -2 if the callback
+// raised (its exception stays in flight). Does not move instr_ptr.
+int       pyc_rt_unwind_line(int line);
 
 // Wrap a lowered function as a Python callable.
 // `argnames` is the parameter list, needed so the callee can bind keyword
@@ -326,23 +336,52 @@ const char* pyc_rt_source_file(void);
 void pyc_rt_shutdown(void);
 void pyc_rt_set_lineno(int line);
 void pyc_rt_set_location(int line, int col, int end_col);
+// Byte offsets the untraced location fast path uses. codegen loads these
+// once per function and stores instr_ptr / f_lineno itself; it does not
+// include Python.h, so the offsets live here and are filled with offsetof
+// in frame.cpp. Field order is the LLVM constant's field order.
+// GIL layout only: free-threading's thread-local bytecode base is a
+// different pointer, and frame.cpp refuses that build.
+struct PycLocAbi {
+    long long off_instr;
+    long long off_frame_obj;
+    long long off_exec;
+    long long off_code;
+    long long off_lineno;
+    long long off_trace;
+    long long unit_bytes;
+    unsigned long long ptr_mask;
+    // __pyc_main is entered with a null frame argument; the module frame
+    // lives on the thread state. A function's %frame is that same pointer.
+    long long off_cur;
+};
+extern const PycLocAbi pyc_rt_loc_abi;
+// Set on every frame push to this thread's PyThreadState. The generated
+// body loads it and then c_tracefunc; a null pointer takes the call.
+extern __thread PyThreadState* pyc_rt_tstate;
+
 // Returns the line a debugger jump redirected to (the trace callback set
 // frame.f_lineno and CPython's setter moved instr_ptr), or -1 when no jump
 // happened. A negative other than -1 is -2: the trace callback raised (the
 // setter rejected the jump, or the user trace function failed); the caller
 // must treat it as a failed call and take its error edge.
-int pyc_rt_set_lasti(int slot, int line, int end_line, int col, int end_col);
+// `cache` is the function's unit table (0 = unresolved, else unit + 1).
+// The call writes the slot it resolved. Null skips the write (no slot).
+int pyc_rt_set_lasti(int slot, int line, int end_line, int col, int end_col,
+                     int* cache);
 // Quiet variant: same location update (traceback caret) but never fires a
 // PyTrace_LINE event. Used when the compiler knows the line did not change,
 // which is CPython's rule for suppressing line events. Never jumps: no trace
 // call means nothing can assign f_lineno, so it stays void.
-void pyc_rt_set_lasti_q(int slot, int line, int end_line, int col, int end_col);
+void pyc_rt_set_lasti_q(int slot, int line, int end_line, int col, int end_col,
+                        int* cache);
 
 // Back-edge variant: a loop back edge always produces one LINE event
 // for the re-entered line (CPython fires it at the JUMP when the line is
 // unchanged, at the target's line event when it changes). Same jump contract
 // as pyc_rt_set_lasti.
-int pyc_rt_set_lasti_be(int slot, int line, int end_line, int col, int end_col);
+int pyc_rt_set_lasti_be(int slot, int line, int end_line, int col, int end_col,
+                        int* cache);
 // Fire the LINE event for `line` without a compiler-assigned slot (the unit
 // is resolved from the source coordinates alone). For a point the compiler
 // cannot place a location update at: the `with` line during exception

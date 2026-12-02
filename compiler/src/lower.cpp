@@ -45,6 +45,8 @@ std::set<std::string> all_reads(const std::vector<pyc::ast::stmt>&);
 std::set<std::string> classcell_reads(const std::vector<pyc::ast::stmt>&);
 std::set<std::string> all_writes(const std::vector<pyc::ast::stmt>&);
 std::set<std::string> nested_reads_expr(const pyc::ast::expr&);
+std::set<std::string> comp_only_locals(const std::vector<std::string>&,
+                                      const std::vector<pyc::ast::stmt>&);
 std::set<std::string> walrus_writes(const pyc::ast::expr&);
 }
 
@@ -338,6 +340,23 @@ private:
     // nested reads (a cellvar) or a name inherited from an enclosing function
     // (a freevar). Both are read with cell.get rather than load.local.
     std::map<std::string, std::uint32_t> cells_;
+    // Comprehension targets with no other binding. Outside the comp, a load
+    // is LOAD_GLOBAL / LOAD_NAME (NameError), not a read of the fast slot.
+    std::set<std::string> comp_only_;
+    // Targets of comps currently being lowered inline. Loads of these names
+    // see the fast slot even when the name is comp-only.
+    std::set<std::string> comp_fast_;
+    // One entry per inlined comp, outer first. A landing pad puts every
+    // snapshot back (inner comp first) before it decrefs the owned tuples.
+    struct SlotSnap {
+        std::uint32_t slot = 0;
+        ir::Value token;
+    };
+    struct CompRestore {
+        SourceLoc loc;
+        std::vector<SlotSnap> slots;
+    };
+    std::vector<CompRestore> comp_restores_;
     // Enclosing functions' cell maps, outermost first. A free name resolves by
     // searching outward, which is what makes capture work at any depth.
     std::vector<std::map<std::string, std::uint32_t>> enclosing_cells_;
@@ -548,6 +567,32 @@ private:
         if (fire_exc.value_or(add_tb))
             emit(ir::Instr{ir::Op::FireException, {}, std::nullopt,
                            Ownership::NotAnObject, "", 0, 0, loc, std::nullopt});
+        // Inlined comprehensions swapped fast slots for the loop. Put them
+        // back before this pad drops the snapshot tuples (those tuples are
+        // in owned_). Inner comps are restored first, then the outer one,
+        // so a nested target ends on the value the outermost comp saved.
+        //
+        // CPython's exception-table cleanup is a line start of its own. It
+        // fires one LINE event per comp, at that comp's line, while the
+        // slots still hold the iteration values, and only then STORE_FASTs
+        // the snapshot. A nested comp therefore fires twice: the inner
+        // event sees every loop name, the outer event sees the inner names
+        // already put back. The line is the comp's, not the instruction
+        // that raised (a multi-line comp cleans up on its first line).
+        for (auto rit = comp_restores_.rbegin(); rit != comp_restores_.rend(); ++rit) {
+            if (!rit->slots.empty() && rit->loc.line > 0) {
+                ir::Instr u{ir::Op::UnwindLine, {}, std::nullopt,
+                            Ownership::NotAnObject, "", 0, 0, {}, std::nullopt};
+                u.imm = rit->loc.line;
+                u.has_imm = true;
+                emit(std::move(u));
+            }
+            for (auto sit = rit->slots.rbegin(); sit != rit->slots.rend(); ++sit) {
+                emit(ir::Instr{ir::Op::SlotPut, {sit->token}, std::nullopt,
+                               Ownership::NotAnObject, "", sit->slot, 0, loc,
+                               std::nullopt});
+            }
+        }
         // One decref per ENTRY, not per id. owned_ is a bag, not a set:
         // mark_owned is an unconditional push_back and forget erases the first
         // match and breaks, so two entries mean two references.
@@ -863,6 +908,9 @@ private:
         bool force_boxed_ints;
         std::uint32_t ranges;
         std::vector<std::map<std::string, ir::Value>> type_param_env;
+        std::set<std::string> comp_only;
+        std::set<std::string> comp_fast;
+        std::vector<CompRestore> comp_restores;
     };
 
     FnScope begin_function(const std::string& name,
@@ -874,7 +922,13 @@ private:
                    fin_stack_, handled_stack_, fin_loop_depth_, int_locals_,
                    live_i64_, force_boxed_ints_, range_n_};
         sc.type_param_env = type_param_env_;
+        sc.comp_only = comp_only_;
+        sc.comp_fast = comp_fast_;
+        sc.comp_restores = comp_restores_;
         type_param_env_.clear();
+        comp_only_.clear();
+        comp_fast_.clear();
+        comp_restores_.clear();
         mod_.functions.push_back(
             ir::Function{.name=name, .params=params, .next_value=1});
         fn_idx_ = mod_.functions.size() - 1;
@@ -922,6 +976,9 @@ private:
         force_boxed_ints_ = sc.force_boxed_ints;
         range_n_ = sc.ranges;
         type_param_env_ = sc.type_param_env;
+        comp_only_ = sc.comp_only;
+        comp_fast_ = sc.comp_fast;
+        comp_restores_ = sc.comp_restores;
         return made;
     }
 
@@ -1231,14 +1288,461 @@ private:
         return out;
     }
 
-    // A comprehension is a separate SCOPE in Python 3: its loop variable does
-    // not leak. Inlining it would leak, which is an observable difference, so
-    // it becomes a synthetic function exactly as CPython compiles it. The
-    // iterator is passed as `.0`; captured enclosing locals follow as extra
-    // hidden parameters, which works here because we emit the call ourselves.
+    // Child expressions. Lambda and generator bodies are included; the callers
+    // that must not enter them skip those arms themselves.
+    void each_subexpr(const expr& e, const std::function<void(const expr&)>& go) {
+        std::visit(ov{
+            [&](const Name&) {}, [&](const Constant&) {},
+            [&](const Lambda& n) { go(*n.body); },
+            [&](const ListComp& n) {
+                if (n.elt) go(*n.elt);
+                for (const comprehension& g : n.generators) {
+                    go(*g.iter);
+                    for (const expr& c : g.ifs) go(c);
+                }
+            },
+            [&](const SetComp& n) {
+                if (n.elt) go(*n.elt);
+                for (const comprehension& g : n.generators) {
+                    go(*g.iter);
+                    for (const expr& c : g.ifs) go(c);
+                }
+            },
+            [&](const DictComp& n) {
+                if (n.value) go(*n.value);
+                if (n.key) go(*n.key);
+                for (const comprehension& g : n.generators) {
+                    go(*g.iter);
+                    for (const expr& c : g.ifs) go(c);
+                }
+            },
+            [&](const GeneratorExp& n) {
+                if (n.elt) go(*n.elt);
+                for (const comprehension& g : n.generators) {
+                    go(*g.iter);
+                    for (const expr& c : g.ifs) go(c);
+                }
+            },
+            [&](const BinOp& n) { go(*n.left); go(*n.right); },
+            [&](const BoolOp& n) { for (const expr& v : n.values) go(v); },
+            [&](const UnaryOp& n) { go(*n.operand); },
+            [&](const Compare& n) {
+                go(*n.left);
+                for (const expr& v : n.comparators) go(v);
+            },
+            [&](const Call& n) {
+                go(*n.func);
+                for (const expr& v : n.args) go(v);
+                for (const keyword& k : n.keywords) go(*k.value);
+            },
+            [&](const Attribute& n) { go(*n.value); },
+            [&](const Subscript& n) { go(*n.value); go(*n.slice); },
+            [&](const IfExp& n) { go(*n.test); go(*n.body); go(*n.orelse); },
+            [&](const Tuple& n) { for (const expr& v : n.elts) go(v); },
+            [&](const List& n) { for (const expr& v : n.elts) go(v); },
+            [&](const Set& n) { for (const expr& v : n.elts) go(v); },
+            [&](const Dict& n) {
+                for (const auto& k : n.keys) if (k && *k) go(**k);
+                for (const expr& v : n.values) go(v);
+            },
+            [&](const Starred& n) { if (n.value) go(*n.value); },
+            [&](const Slice& n) {
+                if (n.lower && *n.lower) go(**n.lower);
+                if (n.upper && *n.upper) go(**n.upper);
+                if (n.step && *n.step) go(**n.step);
+            },
+            [&](const NamedExpr& n) {
+                go(*n.value);
+                if (n.target) go(*n.target);
+            },
+            [&](const Await& n) { go(*n.value); },
+            [&](const Yield& n) { if (n.value) go(**n.value); },
+            [&](const YieldFrom& n) { go(*n.value); },
+            [&](const FormattedValue& n) {
+                go(*n.value);
+                if (n.format_spec && *n.format_spec) go(**n.format_spec);
+            },
+            [&](const JoinedStr& n) { for (const expr& v : n.values) go(v); },
+            [&](const TemplateStr& n) { for (const expr& v : n.values) go(v); },
+            [&](const Interpolation& n) {
+                go(*n.value);
+                if (n.format_spec && *n.format_spec) go(**n.format_spec);
+            },
+        }, e.v);
+    }
+
+    void add_unique(std::vector<std::string>& out, std::set<std::string>& seen,
+                    const std::string& name) {
+        if (seen.insert(name).second) out.push_back(name);
+    }
+
+    // Targets of list/set/dict comps nested in `e`, not of `e` itself and not
+    // of anything inside a lambda or generator expression (those frames own
+    // their targets).
+    void collect_inlined_targets(const expr& e, std::vector<std::string>& out,
+                                 std::set<std::string>& seen) {
+        std::visit(ov{
+            [&](const ListComp& n) {
+                for (const comprehension& g : n.generators)
+                    {
+                        std::vector<std::string> t;
+                        collect_target_names(*g.target, t);
+                        for (const std::string& s : t) add_unique(out, seen, s);
+                    }
+                if (n.elt) collect_inlined_targets(*n.elt, out, seen);
+                for (const comprehension& g : n.generators) {
+                    for (const expr& c : g.ifs) collect_inlined_targets(c, out, seen);
+                    collect_inlined_targets(*g.iter, out, seen);
+                }
+            },
+            [&](const SetComp& n) {
+                for (const comprehension& g : n.generators) {
+                    std::vector<std::string> t;
+                    collect_target_names(*g.target, t);
+                    for (const std::string& s : t) add_unique(out, seen, s);
+                }
+                if (n.elt) collect_inlined_targets(*n.elt, out, seen);
+                for (const comprehension& g : n.generators) {
+                    for (const expr& c : g.ifs) collect_inlined_targets(c, out, seen);
+                    collect_inlined_targets(*g.iter, out, seen);
+                }
+            },
+            [&](const DictComp& n) {
+                for (const comprehension& g : n.generators) {
+                    std::vector<std::string> t;
+                    collect_target_names(*g.target, t);
+                    for (const std::string& s : t) add_unique(out, seen, s);
+                }
+                if (n.value) collect_inlined_targets(*n.value, out, seen);
+                if (n.key) collect_inlined_targets(*n.key, out, seen);
+                for (const comprehension& g : n.generators) {
+                    for (const expr& c : g.ifs) collect_inlined_targets(c, out, seen);
+                    collect_inlined_targets(*g.iter, out, seen);
+                }
+            },
+            [&](const Lambda&) {},
+            [&](const GeneratorExp&) {},
+            [&](const Name&) { each_subexpr(e, [&](const expr& c) { collect_inlined_targets(c, out, seen); }); },
+            [&](const Constant&) { each_subexpr(e, [&](const expr& c) { collect_inlined_targets(c, out, seen); }); },
+            [&](const BinOp&) { each_subexpr(e, [&](const expr& c) { collect_inlined_targets(c, out, seen); }); },
+            [&](const BoolOp&) { each_subexpr(e, [&](const expr& c) { collect_inlined_targets(c, out, seen); }); },
+            [&](const UnaryOp&) { each_subexpr(e, [&](const expr& c) { collect_inlined_targets(c, out, seen); }); },
+            [&](const Compare&) { each_subexpr(e, [&](const expr& c) { collect_inlined_targets(c, out, seen); }); },
+            [&](const Call&) { each_subexpr(e, [&](const expr& c) { collect_inlined_targets(c, out, seen); }); },
+            [&](const Attribute&) { each_subexpr(e, [&](const expr& c) { collect_inlined_targets(c, out, seen); }); },
+            [&](const Subscript&) { each_subexpr(e, [&](const expr& c) { collect_inlined_targets(c, out, seen); }); },
+            [&](const IfExp&) { each_subexpr(e, [&](const expr& c) { collect_inlined_targets(c, out, seen); }); },
+            [&](const Tuple&) { each_subexpr(e, [&](const expr& c) { collect_inlined_targets(c, out, seen); }); },
+            [&](const List&) { each_subexpr(e, [&](const expr& c) { collect_inlined_targets(c, out, seen); }); },
+            [&](const Set&) { each_subexpr(e, [&](const expr& c) { collect_inlined_targets(c, out, seen); }); },
+            [&](const Dict&) { each_subexpr(e, [&](const expr& c) { collect_inlined_targets(c, out, seen); }); },
+            [&](const Starred&) { each_subexpr(e, [&](const expr& c) { collect_inlined_targets(c, out, seen); }); },
+            [&](const Slice&) { each_subexpr(e, [&](const expr& c) { collect_inlined_targets(c, out, seen); }); },
+            [&](const NamedExpr&) { each_subexpr(e, [&](const expr& c) { collect_inlined_targets(c, out, seen); }); },
+            [&](const Await&) { each_subexpr(e, [&](const expr& c) { collect_inlined_targets(c, out, seen); }); },
+            [&](const Yield&) { each_subexpr(e, [&](const expr& c) { collect_inlined_targets(c, out, seen); }); },
+            [&](const YieldFrom&) { each_subexpr(e, [&](const expr& c) { collect_inlined_targets(c, out, seen); }); },
+            [&](const FormattedValue&) { each_subexpr(e, [&](const expr& c) { collect_inlined_targets(c, out, seen); }); },
+            [&](const JoinedStr&) { each_subexpr(e, [&](const expr& c) { collect_inlined_targets(c, out, seen); }); },
+            [&](const TemplateStr&) { each_subexpr(e, [&](const expr& c) { collect_inlined_targets(c, out, seen); }); },
+            [&](const Interpolation&) { each_subexpr(e, [&](const expr& c) { collect_inlined_targets(c, out, seen); }); },
+        }, e.v);
+    }
+
+    // Names in `own` that a lambda or generator expression inside `e` reads.
+    // Those need a fresh cell for the duration of the comp (CPython's
+    // MAKE_CELL after LOAD_FAST_AND_CLEAR). Nested comps shadow their targets.
+    void collect_captured(const expr& e, const std::set<std::string>& own,
+                          std::set<std::string> shadow, bool in_closure,
+                          std::set<std::string>& out) {
+        auto params_of = [](const arguments& a, std::set<std::string>& sh) {
+            for (const arg& p : a.posonlyargs) sh.insert(p.arg);
+            for (const arg& p : a.args) sh.insert(p.arg);
+            for (const arg& p : a.kwonlyargs) sh.insert(p.arg);
+            if (a.vararg) sh.insert((*a.vararg)->arg);
+            if (a.kwarg) sh.insert((*a.kwarg)->arg);
+        };
+        auto targets_of = [&](const std::vector<comprehension>& gens,
+                              std::set<std::string>& sh) {
+            for (const comprehension& g : gens) {
+                std::vector<std::string> t;
+                collect_target_names(*g.target, t);
+                for (const std::string& s : t) sh.insert(s);
+            }
+        };
+        std::visit(ov{
+            [&](const Name& n) {
+                if (in_closure && own.count(n.id) && !shadow.count(n.id))
+                    out.insert(n.id);
+            },
+            [&](const Lambda& n) {
+                auto sh = shadow;
+                params_of(*n.args, sh);
+                collect_captured(*n.body, own, std::move(sh), true, out);
+            },
+            [&](const GeneratorExp& n) {
+                auto sh = shadow;
+                targets_of(n.generators, sh);
+                if (n.elt) collect_captured(*n.elt, own, sh, true, out);
+                for (const comprehension& g : n.generators) {
+                    collect_captured(*g.iter, own, sh, true, out);
+                    for (const expr& c : g.ifs)
+                        collect_captured(c, own, sh, true, out);
+                }
+            },
+            [&](const ListComp& n) {
+                auto sh = shadow;
+                targets_of(n.generators, sh);
+                if (n.elt) collect_captured(*n.elt, own, sh, in_closure, out);
+                for (const comprehension& g : n.generators) {
+                    collect_captured(*g.iter, own, sh, in_closure, out);
+                    for (const expr& c : g.ifs)
+                        collect_captured(c, own, sh, in_closure, out);
+                }
+            },
+            [&](const SetComp& n) {
+                auto sh = shadow;
+                targets_of(n.generators, sh);
+                if (n.elt) collect_captured(*n.elt, own, sh, in_closure, out);
+                for (const comprehension& g : n.generators) {
+                    collect_captured(*g.iter, own, sh, in_closure, out);
+                    for (const expr& c : g.ifs)
+                        collect_captured(c, own, sh, in_closure, out);
+                }
+            },
+            [&](const DictComp& n) {
+                auto sh = shadow;
+                targets_of(n.generators, sh);
+                if (n.value) collect_captured(*n.value, own, sh, in_closure, out);
+                if (n.key) collect_captured(*n.key, own, sh, in_closure, out);
+                for (const comprehension& g : n.generators) {
+                    collect_captured(*g.iter, own, sh, in_closure, out);
+                    for (const expr& c : g.ifs)
+                        collect_captured(c, own, sh, in_closure, out);
+                }
+            },
+            [&](const Constant&) { each_subexpr(e, [&](const expr& c) { collect_captured(c, own, shadow, in_closure, out); }); },
+            [&](const BinOp&) { each_subexpr(e, [&](const expr& c) { collect_captured(c, own, shadow, in_closure, out); }); },
+            [&](const BoolOp&) { each_subexpr(e, [&](const expr& c) { collect_captured(c, own, shadow, in_closure, out); }); },
+            [&](const UnaryOp&) { each_subexpr(e, [&](const expr& c) { collect_captured(c, own, shadow, in_closure, out); }); },
+            [&](const Compare&) { each_subexpr(e, [&](const expr& c) { collect_captured(c, own, shadow, in_closure, out); }); },
+            [&](const Call&) { each_subexpr(e, [&](const expr& c) { collect_captured(c, own, shadow, in_closure, out); }); },
+            [&](const Attribute&) { each_subexpr(e, [&](const expr& c) { collect_captured(c, own, shadow, in_closure, out); }); },
+            [&](const Subscript&) { each_subexpr(e, [&](const expr& c) { collect_captured(c, own, shadow, in_closure, out); }); },
+            [&](const IfExp&) { each_subexpr(e, [&](const expr& c) { collect_captured(c, own, shadow, in_closure, out); }); },
+            [&](const Tuple&) { each_subexpr(e, [&](const expr& c) { collect_captured(c, own, shadow, in_closure, out); }); },
+            [&](const List&) { each_subexpr(e, [&](const expr& c) { collect_captured(c, own, shadow, in_closure, out); }); },
+            [&](const Set&) { each_subexpr(e, [&](const expr& c) { collect_captured(c, own, shadow, in_closure, out); }); },
+            [&](const Dict&) { each_subexpr(e, [&](const expr& c) { collect_captured(c, own, shadow, in_closure, out); }); },
+            [&](const Starred&) { each_subexpr(e, [&](const expr& c) { collect_captured(c, own, shadow, in_closure, out); }); },
+            [&](const Slice&) { each_subexpr(e, [&](const expr& c) { collect_captured(c, own, shadow, in_closure, out); }); },
+            [&](const NamedExpr&) { each_subexpr(e, [&](const expr& c) { collect_captured(c, own, shadow, in_closure, out); }); },
+            [&](const Await&) { each_subexpr(e, [&](const expr& c) { collect_captured(c, own, shadow, in_closure, out); }); },
+            [&](const Yield&) { each_subexpr(e, [&](const expr& c) { collect_captured(c, own, shadow, in_closure, out); }); },
+            [&](const YieldFrom&) { each_subexpr(e, [&](const expr& c) { collect_captured(c, own, shadow, in_closure, out); }); },
+            [&](const FormattedValue&) { each_subexpr(e, [&](const expr& c) { collect_captured(c, own, shadow, in_closure, out); }); },
+            [&](const JoinedStr&) { each_subexpr(e, [&](const expr& c) { collect_captured(c, own, shadow, in_closure, out); }); },
+            [&](const TemplateStr&) { each_subexpr(e, [&](const expr& c) { collect_captured(c, own, shadow, in_closure, out); }); },
+            [&](const Interpolation&) { each_subexpr(e, [&](const expr& c) { collect_captured(c, own, shadow, in_closure, out); }); },
+        }, e.v);
+    }
+
+    // PEP 709: run the comp in THIS frame. False means the caller keeps the
+    // synthetic function (module and class bodies have no fast slots here, and
+    // a drained generator expression is its own scope).
+    bool try_inline_comp(const std::vector<comprehension>& gens,
+                         const expr* elt, const expr* key,
+                         const char* kind, const SourceLoc& loc, bool* ok,
+                         const ir::Value& iter, ir::Value* out) {
+        std::vector<std::string> own_names;
+        std::set<std::string> seen;
+        for (const comprehension& c : gens) {
+            std::vector<std::string> t;
+            collect_target_names(*c.target, t);
+            for (const std::string& s : t) add_unique(own_names, seen, s);
+        }
+        std::vector<std::string> clear = own_names;
+        auto nest_targets = [&](const expr& e) {
+            collect_inlined_targets(e, clear, seen);
+        };
+        if (elt) nest_targets(*elt);
+        if (key) nest_targets(*key);
+        for (const comprehension& c : gens) {
+            for (const expr& cond : c.ifs) nest_targets(cond);
+            if (&c != &gens[0]) nest_targets(*c.iter);
+        }
+        for (const std::string& s : clear)
+            if (!locals_.count(s)) return false;
+
+        std::set<std::string> own(own_names.begin(), own_names.end());
+        std::set<std::string> captured;
+        auto cap = [&](const expr& e) {
+            collect_captured(e, own, {}, false, captured);
+        };
+        if (elt) cap(*elt);
+        if (key) cap(*key);
+        for (const comprehension& c : gens) {
+            for (const expr& cond : c.ifs) cap(cond);
+            if (&c != &gens[0]) cap(*c.iter);
+        }
+
+        struct Edit {
+            std::string name;
+            bool added = false;
+            bool removed = false;
+            std::uint32_t slot = 0;
+        };
+        std::vector<Edit> edits;
+        for (const std::string& name : own_names) {
+            if (captured.count(name)) {
+                if (!cells_.count(name)) {
+                    cells_[name] = locals_[name];
+                    edits.push_back(Edit{name, true, false, locals_[name]});
+                }
+            } else if (cells_.count(name)) {
+                edits.push_back(Edit{name, false, true, cells_[name]});
+                cells_.erase(name);
+            }
+        }
+        std::vector<std::string> fast_added;
+        for (const std::string& name : clear) {
+            if (comp_fast_.insert(name).second) fast_added.push_back(name);
+        }
+        comp_restores_.push_back(CompRestore{loc, {}});
+        auto undo = [&]() {
+            for (auto it = edits.rbegin(); it != edits.rend(); ++it) {
+                if (it->added) cells_.erase(it->name);
+                if (it->removed) cells_[it->name] = it->slot;
+            }
+            for (const std::string& name : fast_added) comp_fast_.erase(name);
+            if (!comp_restores_.empty()) comp_restores_.pop_back();
+        };
+
+        for (const std::string& name : clear) {
+            std::uint32_t slot = locals_[name];
+            ir::Value tok = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+            emit(ir::Instr{ir::Op::SlotTake, {}, tok, Ownership::Owned, name,
+                           slot, 0, loc, make_landing_pad(loc)});
+            mark_owned(tok);
+            comp_restores_.back().slots.push_back(SlotSnap{slot, tok});
+        }
+        for (const std::string& name : own_names) {
+            if (!captured.count(name)) continue;
+            ir::Value cell = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+            emit(ir::Instr{ir::Op::CellNew, {}, cell, Ownership::Owned, name,
+                           0, 0, loc, make_landing_pad(loc)});
+            mark_owned(cell);
+            emit(ir::Instr{ir::Op::StoreLocal, {cell}, std::nullopt,
+                           Ownership::NotAnObject, name, locals_[name], 0, loc,
+                           std::nullopt});
+            release(cell, loc);
+        }
+
+        bool bok = true;
+        ir::Value acc;
+        if (std::string(kind) == "list")
+            acc = call_capi_imm("PyList_New", {}, 0, 0, loc, &bok);
+        else if (std::string(kind) == "set")
+            acc = call_capi("PySet_New", {ir::Value{}}, loc, &bok);
+        else
+            acc = call_capi("PyDict_New", {}, loc, &bok);
+        if (!bok) { *ok = false; undo(); return true; }
+        mark_owned(acc);
+
+        std::function<bool(std::size_t, const ir::Value&)> nest =
+            [&](std::size_t gi, const ir::Value& iter_v) -> bool {
+                const comprehension& gg = gens[gi];
+                // FOR_ITER and the following STORE_FAST share the for-clause
+                // line. Stamping the store with the comp's first line makes a
+                // multi-line comp fire that line before the name is bound.
+                const SourceLoc for_loc = expr_loc(*gg.iter);
+                std::uint32_t head = new_block("comp.head");
+                std::uint32_t body = new_block("comp.body");
+                std::uint32_t done = new_block("comp.done");
+                std::uint32_t back = new_block("comp.back");
+                emit(ir::Instr{ir::Op::Br, {}, std::nullopt, Ownership::NotAnObject,
+                               "", head, 0, loc, std::nullopt});
+                set_block(head);
+                ir::Value item = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+                emit(ir::Instr{ir::Op::IterNext, {iter_v}, item, Ownership::Owned,
+                               "", body, done, for_loc,
+                               make_landing_pad(for_loc)});
+                set_block(body);
+                mark_owned(item);
+                if (!store_target(*gg.target, item, for_loc)) return false;
+                bool bk = true;
+                for (const expr& cond : gg.ifs) {
+                    ir::Value t = lower_predicate(cond, &bk);
+                    if (!bk) return false;
+                    std::uint32_t keep = new_block("comp.keep");
+                    emit(ir::Instr{ir::Op::CondBr, {t}, std::nullopt,
+                                   Ownership::NotAnObject, "", keep, back, loc,
+                                   std::nullopt});
+                    set_block(keep);
+                }
+                if (gi + 1 < gens.size()) {
+                    ir::Value sub = lower_expr(*gens[gi + 1].iter, &bk);
+                    if (!bk) return false;
+                    ir::Value subit = call_capi("PyObject_GetIter", {sub}, loc,
+                                                &bk, {sub});
+                    if (!bk) return false;
+                    mark_owned(subit);
+                    if (!nest(gi + 1, subit)) return false;
+                    release(subit, loc);
+                } else {
+                    std::string kk(kind);
+                    if (kk == "list") {
+                        ir::Value v = lower_expr(*elt, &bk);
+                        if (bk) call_capi("PyList_Append", {acc, v}, loc, &bk, {v});
+                    } else if (kk == "set") {
+                        ir::Value v = lower_expr(*elt, &bk);
+                        if (bk) call_capi("PySet_Add", {acc, v}, loc, &bk, {v});
+                    } else {
+                        ir::Value k2 = lower_expr(*key, &bk);
+                        ir::Value v = bk ? lower_expr(*elt, &bk) : ir::Value{};
+                        if (bk) call_capi("PyDict_SetItem", {acc, k2, v}, loc, &bk,
+                                          {k2, v});
+                    }
+                    if (!bk) return false;
+                }
+                emit(ir::Instr{ir::Op::Br, {}, std::nullopt, Ownership::NotAnObject,
+                               "", back, 0, loc, std::nullopt});
+                set_block(back);
+                // The re-entered check is the for line. A same-line body
+                // force-fires here; a line change stays silent and the head
+                // fires instead.
+                emit_backedge(head, for_loc);
+                set_block(done);
+                return true;
+            };
+
+        bok = nest(0, iter);
+        if (!bok) { *ok = false; undo(); return true; }
+        release(iter, loc);
+        for (auto it = comp_restores_.back().slots.rbegin();
+             it != comp_restores_.back().slots.rend(); ++it) {
+            emit(ir::Instr{ir::Op::SlotPut, {it->token}, std::nullopt,
+                           Ownership::NotAnObject, "", it->slot, 0, loc,
+                           std::nullopt});
+            release(it->token, loc);
+        }
+        undo();
+        *ok = true;
+        *out = acc;
+        return true;
+    }
+
+    // A comprehension's loop names occupy fast slots of the enclosing
+    // function, but a name with no other binding does not leak: after the
+    // comp, CPython has put the previous slot contents back (often NULL) and
+    // a bare use is LOAD_GLOBAL. Function bodies run the loop inline so the
+    // trace frame is the enclosing function. Module scope, class bodies, and
+    // drained generator expressions have no such slot and stay synthetic
+    // functions — inlining those would store the loop name as a global.
     ir::Value lower_comp(const std::vector<comprehension>& gens,
                          const expr* elt, const expr* key,
-                         const char* kind, const SourceLoc& loc, bool* ok) {
+                         const char* kind, const SourceLoc& loc, bool* ok,
+                         bool allow_inline = true) {
         const comprehension& g = gens[0];
         if (g.is_async) { *ok = unsupported("async comprehensions", loc); return {}; }
         // `for k, v in pairs` binds several names; collect them all so the
@@ -1270,6 +1774,12 @@ private:
         ir::Value iter = call_capi("PyObject_GetIter", {seq}, expr_loc(*g.iter), ok, {seq});
         if (!*ok) return {};
         mark_owned(iter);
+
+        if (allow_inline) {
+            ir::Value inlined;
+            if (try_inline_comp(gens, elt, key, kind, loc, ok, iter, &inlined))
+                return inlined;
+        }
 
         // A name this comprehension reads is, by that fact alone, a CELL in
         // the enclosing function: nested_reads() treats a comprehension body
@@ -1854,6 +2364,9 @@ private:
         auto outer_force_boxed = force_boxed_ints_;
         auto outer_ranges = range_n_;
         auto outer_tp_env = type_param_env_;
+        auto outer_comp_only = comp_only_;
+        auto outer_comp_fast = comp_fast_;
+        auto outer_comp_restores = comp_restores_;
 
         // *args and **kwargs get their own local slots, after the named
         // parameters and before everything else the body binds.
@@ -1874,10 +2387,17 @@ private:
                 own_locals.end());
         }
         // A local is a CELL variable exactly when something nested reads it.
+        // A name bound ONLY by a comprehension is not a binding for that
+        // purpose: a nested function that mentions it does LOAD_GLOBAL, and
+        // the function body does too. Making it a cell turned that NameError
+        // into "cannot access free variable".
         std::set<std::string> inner = nested_reads(n.body);
+        comp_only_ = comp_only_locals(slotnames, n.body);
+        comp_fast_.clear();
+        comp_restores_.clear();
         std::vector<std::string> cellvars;
         for (const std::string& l : own_locals)
-            if (inner.count(l)) cellvars.push_back(l);
+            if (inner.count(l) && !comp_only_.count(l)) cellvars.push_back(l);
 
         if (std::getenv("PYC_DUMP_INTLOCALS")) {
             std::set<std::string> ints = int_locals(slotnames, n.body, inner);
@@ -2194,6 +2714,9 @@ private:
         force_boxed_ints_ = outer_force_boxed;
         range_n_ = outer_ranges;
         type_param_env_ = outer_tp_env;
+        comp_only_ = outer_comp_only;
+        comp_fast_ = outer_comp_fast;
+        comp_restores_ = std::move(outer_comp_restores);
         if (!ok) return false;
 
         // Bind the callable in the enclosing scope, by the same store path any
@@ -6604,6 +7127,22 @@ private:
             if (*ok) mark_owned(out);
             return out;
         }
+        // comp-only names are fast slots for the comprehension and globals
+        // everywhere else. A load here must not see the slot.
+        const bool comp_slot = comp_fast_.count(id) > 0;
+        if (comp_only_.count(id) && !comp_slot) {
+            if (!class_ns_.empty()) {
+                emit(ir::Instr{ir::Op::LoadClassName, {class_ns_.back()}, out,
+                               Ownership::Owned, id, 0, 0, n.loc,
+                               make_landing_pad(n.loc)});
+            } else {
+                emit(ir::Instr{ir::Op::LoadGlobal, {}, out, Ownership::Owned,
+                               id, 0, 0, n.loc, make_landing_pad(n.loc)});
+            }
+            mark_owned(out);
+            *ok = true;
+            return out;
+        }
         auto cit = cells_.find(id);
         if (cit != cells_.end() && class_ns_.empty()) {
             ir::Value cell = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
@@ -6804,7 +7343,8 @@ private:
         // The outermost iterable is evaluated HERE (this frame), eagerly, so its
         // exception fires at the call site -- exactly as CPython does for the
         // sync GET_ITER before any element is taken (I1).
-        ir::Value colv = lower_comp(n.generators, &*n.elt, nullptr, kind, n.loc, ok);
+        ir::Value colv = lower_comp(n.generators, &*n.elt, nullptr, kind, n.loc, ok,
+                                   /*allow_inline=*/false);
         if (!*ok) return {};
         if (consumer == "list" || consumer == "set") {
             mark_owned(colv);

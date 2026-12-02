@@ -173,6 +173,17 @@ enum class Op {
     // line number (`pass`) records that line. The implicit return must not
     // move f_lineno, and without this marker the line stays on the `if`.
     Nop,
+    // PEP 709 slot swap. SlotTake reads localsplus[`target`], clears it, and
+    // returns an owned 2-tuple (was_null, obj). SlotPut writes that snapshot
+    // back. Neither is a comprehension frame: the loop runs in this function.
+    SlotTake,
+    SlotPut,
+    // Exception-table cleanup of an inlined comprehension. `imm` is the
+    // comp's line. The runtime parks the in-flight exception, fires one
+    // LINE event (even when that line is already current), and puts the
+    // exception back. No source location: a location update would move
+    // instr_ptr before AddTraceback, and the caret belongs to the raise.
+    UnwindLine,
 };
 
 const char* op_name(Op op);

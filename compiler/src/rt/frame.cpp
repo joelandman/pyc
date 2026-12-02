@@ -58,10 +58,46 @@ extern "C" int pyc_rt_gil_maybe_release(void) {
     return 1;
 }
 
+// The generated body reads this instead of calling PyThreadState_Get on
+// every line. Nested enters on the same thread store the same pointer.
+// A null means this thread has not pushed a frame; codegen then calls.
+extern "C" __thread PyThreadState* pyc_rt_tstate = nullptr;
+
+// Offsets for the inline instr_ptr store. static_assert fires in every
+// user program if a header bump moves a field or the stackref tag changes.
+// The fast path masks f_executable.bits with ~Py_TAG_REFCNT, which is the
+// GIL non-debug BITS_TO_PTR_MASKED. Free-threading addresses bytecode
+// through the thread-local copy, not co_code_adaptive.
+#ifndef Py_GIL_DISABLED
+static_assert(sizeof(void*) == 8, "loc fast path stores an 8-byte stackref");
+static_assert(sizeof(int) == 4, "unit cache is an i32 table");
+static_assert(sizeof(_Py_CODEUNIT) == 2, "code unit width");
+static_assert(sizeof(_PyStackRef) == sizeof(uintptr_t), "stackref width");
+static_assert(offsetof(_PyStackRef, bits) == 0, "stackref bits");
+static_assert(sizeof(PycLocAbi) == 72, "PycLocAbi layout");
+static_assert(offsetof(PycLocAbi, ptr_mask) == 56, "PycLocAbi layout");
+static_assert(offsetof(PycLocAbi, off_cur) == 64, "PycLocAbi layout");
+#else
+static_assert(false, "pyc loc fast path is the GIL frame layout");
+#endif
+
+extern "C" const PycLocAbi pyc_rt_loc_abi = {
+    (long long)offsetof(_PyInterpreterFrame, instr_ptr),
+    (long long)offsetof(_PyInterpreterFrame, frame_obj),
+    (long long)offsetof(_PyInterpreterFrame, f_executable),
+    (long long)offsetof(PyCodeObject, co_code_adaptive),
+    (long long)offsetof(PyFrameObject, f_lineno),
+    (long long)offsetof(PyThreadState, c_tracefunc),
+    (long long)sizeof(_Py_CODEUNIT),
+    (unsigned long long)~(uintptr_t)Py_TAG_REFCNT,
+    (long long)offsetof(PyThreadState, current_frame),
+};
+
 extern "C" void* pyc_rt_interp_enter(PyCodeObject* code, PyObject* globals,
                                      PyObject* locals, PyObject* func) {
     if (!code || !globals) return nullptr;
     PyThreadState* ts = PyThreadState_Get();
+    pyc_rt_tstate = ts;
     int size = code->co_framesize;
     if (size < FRAME_SPECIALS_SIZE) size = FRAME_SPECIALS_SIZE;
     _PyInterpreterFrame* f = _PyThreadState_PushFrame(ts, (size_t)size);
@@ -238,6 +274,35 @@ extern "C" void pyc_rt_frame_local_set(void* vp, int slot, PyObject* v) {
     f->localsplus[slot] = v ? PyStackRef_FromPyObjectNew(v) : PyStackRef_NULL;
     PyStackRef_XCLOSE(old);
     if (v && PyCell_Check(v)) mark_cell_kind(f, slot);
+}
+
+// PEP 709 LOAD_FAST_AND_CLEAR / the matching STORE_FAST. The snapshot is an
+// owned 2-tuple so a landing pad can put the slot back before it drops the
+// tuple. A NULL slot is not the same as a slot holding None.
+extern "C" PyObject* pyc_rt_slot_take(void* frame, int slot) {
+    PyObject* old = pyc_rt_frame_local_borrow(frame, slot);
+    int was_null = old ? 0 : 1;
+    PyObject* tup = PyTuple_New(2);
+    if (!tup) return nullptr;
+    PyObject* flag = was_null ? Py_True : Py_False;
+    Py_INCREF(flag);
+    PyTuple_SET_ITEM(tup, 0, flag);
+    PyObject* shown = old ? old : Py_None;
+    Py_INCREF(shown);
+    PyTuple_SET_ITEM(tup, 1, shown);
+    pyc_rt_store_local(frame, slot, nullptr);
+    return tup;
+}
+
+extern "C" void pyc_rt_slot_put(void* frame, int slot, PyObject* snapshot) {
+    if (!snapshot || !PyTuple_Check(snapshot) || PyTuple_GET_SIZE(snapshot) != 2)
+        return;
+    PyObject* flag = PyTuple_GET_ITEM(snapshot, 0);
+    PyObject* obj = PyTuple_GET_ITEM(snapshot, 1);
+    if (flag == Py_True)
+        pyc_rt_store_local(frame, slot, nullptr);
+    else
+        pyc_rt_store_local(frame, slot, obj);
 }
 
 extern "C" int pyc_rt_frame_local_is_null(int slot) {
@@ -626,8 +691,16 @@ static int unit_for_source(PyCodeObject* co, int line, int end_line, int col,
     return legacy;
 }
 
+// 0 in the generated table means "not resolved". The stored value is unit+1.
+// Every writer stores the same unit for a slot, so a plain store is enough.
+static void cache_unit(int* cache, int slot, int unit) {
+    if (!cache || slot < 0 || unit < 0) return;
+    cache[slot] = unit + 1;
+}
+
 static int set_lasti_impl(int slot, int line, int end_line, int col,
-                          int end_col, bool fire, bool force) {
+                          int end_col, bool fire, bool force, bool always = false,
+                          int* cache = nullptr) {
     // slot -1 means "no compiler-assigned slot": the unit is resolved from the
     // source coordinates alone (lookup_loc / unit_for_source) and nothing is
     // cached by slot. Used by pyc_rt_fire_line, which fires a line event at a
@@ -654,6 +727,10 @@ static int set_lasti_impl(int slot, int line, int end_line, int col,
         if (hit >= 0) {
             f->instr_ptr = _PyCode_CODE(co) + hit;
             if (f->frame_obj) f->frame_obj->f_lineno = line;
+            // The IR cache missed (that is why this call ran) or a tracer
+            // has since been cleared. Record the unit so the next untraced
+            // visit stores instr_ptr without calling.
+            cache_unit(cache, slot, hit);
             return -1;
         }
     }
@@ -716,6 +793,10 @@ static int set_lasti_impl(int slot, int line, int end_line, int col,
     }
     if (off >= nunits) off = (int)nunits - 1;
     if (idx) slot_store(idx, slot, off);
+    // Including the keep_instr case: the cached value is this slot's unit,
+    // not the instruction the back edge left in place. An untraced visit
+    // does move instr_ptr, so the unit is what the inline store must write.
+    cache_unit(cache, slot, off);
     // fire=false is the quiet variant: the location update is for the
     // traceback caret (the AddTraceback path and quiet_loc slots), not a
     // line event.
@@ -747,6 +828,11 @@ static int set_lasti_impl(int slot, int line, int end_line, int col,
     // Net: one event per back edge, in both cases, attributed to the check
     // line.
     //
+    // always is the comprehension-cleanup variant (pyc_rt_unwind_line). The
+    // exception-table handler is its own line start, so the cleanup fires
+    // whether or not its line equals the raising instruction. It is not a
+    // back edge: a line change must still fire.
+    //
     // The back edge is stamped with the CHECK line. When it does not fire
     // (the line-changing case) it must NOT move instr_ptr to the check line:
     // the re-entered check slot then compares against the BODY unit it came
@@ -763,8 +849,14 @@ static int set_lasti_impl(int slot, int line, int end_line, int col,
         int pl = 0, pc = 0, pel = 0, pec = 0;
         bool same = PyCode_Addr2Location(co, prev * (int)sizeof(_Py_CODEUNIT),
                                          &pl, &pc, &pel, &pec) && pl == line;
-        do_fire = force ? same : !same;
-        if (force && !do_fire) keep_instr = true;
+        if (always) {
+            do_fire = true;
+        } else if (force) {
+            do_fire = same;
+            if (!do_fire) keep_instr = true;
+        } else {
+            do_fire = !same;
+        }
     }
     if (!keep_instr) {
         f->instr_ptr = _PyCode_CODE(co) + off;
@@ -805,19 +897,22 @@ static int set_lasti_impl(int slot, int line, int end_line, int col,
 }
 
 extern "C" int pyc_rt_set_lasti(int slot, int line, int end_line, int col,
-                                int end_col) {
-    return set_lasti_impl(slot, line, end_line, col, end_col, true, false);
+                                int end_col, int* cache) {
+    return set_lasti_impl(slot, line, end_line, col, end_col, true, false,
+                          false, cache);
 }
 
 extern "C" void pyc_rt_set_lasti_q(int slot, int line, int end_line, int col,
-                                   int end_col) {
-    (void)set_lasti_impl(slot, line, end_line, col, end_col, false, false);
+                                   int end_col, int* cache) {
+    (void)set_lasti_impl(slot, line, end_line, col, end_col, false, false,
+                         false, cache);
 }
 
 // Loop back edge: see the force note in set_lasti_impl.
 extern "C" int pyc_rt_set_lasti_be(int slot, int line, int end_line, int col,
-                                   int end_col) {
-    return set_lasti_impl(slot, line, end_line, col, end_col, true, true);
+                                   int end_col, int* cache) {
+    return set_lasti_impl(slot, line, end_line, col, end_col, true, true,
+                          false, cache);
 }
 
 // Fire the LINE event for `line` at a point the compiler cannot place a
@@ -837,6 +932,33 @@ extern "C" int pyc_rt_fire_line(int line) {
     PyThreadState* ts = PyThreadState_Get();
     if (!ts || !ts->c_tracefunc) return -1;
     return set_lasti_impl(-1, line, line, -1, -1, true, false);
+}
+
+// Comprehension exception-table cleanup. CPython takes the exception out of
+// the thread state before the handler runs, then the handler's first real
+// line fires a LINE event while the fast slots still hold the iteration
+// values, and only then does STORE_FAST put the saved slots back. A LINE
+// event never fires while an exception is set, and the cleanup line often
+// equals the raising line, so neither a normal update nor a back-edge update
+// is the right call. instr_ptr is restored: AddTraceback records the raise,
+// not the cleanup.
+extern "C" int pyc_rt_unwind_line(int line) {
+    if (line < 1) return 0;
+    pyc_rt_gil_ensure();
+    PyThreadState* ts = PyThreadState_Get();
+    if (!ts || !ts->c_tracefunc || ts->tracing) return 0;
+    PyObject* exc = PyErr_GetRaisedException();
+    if (!exc) return 0;
+    _PyInterpreterFrame* f = ts->current_frame;
+    _Py_CODEUNIT* saved = f ? f->instr_ptr : nullptr;
+    int r = set_lasti_impl(-1, line, line, -1, -1, true, false, true);
+    if (f && saved) f->instr_ptr = saved;
+    if (r == -2) {
+        Py_DECREF(exc);
+        return -2;
+    }
+    PyErr_SetRaisedException(exc);
+    return 0;
 }
 
 // The 'exception' trace event. CPython fires it (legacy
