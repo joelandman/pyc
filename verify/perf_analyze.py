@@ -6,8 +6,9 @@
 This is the observation half of the perf plan (question A). For each
 workload's --trace and --flamegraph artifacts it reports:
 
-  * flamegraph frames: self/total sample share per function (the SVG
-    writer's own accounting);
+  * flamegraph frames: self/total sample share per stack frame (the SVG
+    writer's own accounting). A frame label is qualname:line, so one
+    function can appear as several frames;
   * trace accounting: per-function self time, the share of time in C
     slices (cat pyc.ccall, time that leaves generated code), and the
     share outside any window (module level + startup);
@@ -48,8 +49,10 @@ import re
 from collections import Counter
 from pathlib import Path
 
+# The label may contain colons (qualname:line). The suffix is the last
+# ": N samples ..." the writer emits.
 TITLE_RE = re.compile(
-    r"<title>([^:]*): (\d+) samples \(([\d.]+)% self, ([\d.]+)% total\)</title>")
+    r"<title>(.*): (\d+) samples \(([\d.]+)% self, ([\d.]+)% total\)</title>")
 # Frame names can carry XML entities (<module> is &lt;module&gt;).
 UNESC = {"&lt;": "<", "&gt;": ">", "&amp;": "&", "&quot;": '"', "&apos;": "'"}
 

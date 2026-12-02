@@ -176,8 +176,17 @@ Scope notes (measured behaviour, not gaps):
   `sys._current_frames()`: dict tid → frame), `PyFrame_GetBack` (new
   reference; the chain includes the `<module>` frame — verified against
   `sys._getframe` under pyc and the oracle), `frame.f_code` attribute →
-  `PyCodeObject.co_qualname`. (The design doc's `PyFrame_GetCode` does not
-  exist in 3.14; `f_code` is the public route.)
+  `PyCodeObject.co_qualname`, and `PyFrame_GetLineNumber`. (The design
+  doc's `PyFrame_GetCode` does not exist in 3.14; `f_code` is the public
+  route.) Each folded frame is `qualname:line` when the line is positive,
+  otherwise the bare qualname. The line is the `f_lineno` the untraced
+  location path already stores (`instr_ptr` is stored either way). The
+  walker does not write it: `PyFrame_GetLineNumber` stores only when
+  `f_lineno` is `-1`, and pyc frames are `0` or a positive line. A `0`
+  falls through to the code object's line table via `instr_ptr`, still
+  without a store. Two loops in one function are two lines of that one
+  frame. Loops on the same source line share one label. There is no
+  per-iteration probe and no second buffer.
 - Aggregation: `std::map<folded-stack, uint64>` written by the sampler
   thread only; read after `join()`. No locks anywhere.
 - On exit: join, then the **SVG writer** (same TU, no dependencies): tree
@@ -263,10 +272,11 @@ trace; their time shows up in the enclosing native frame's self time
 (measurably: ast_parse's 222.9 ms of "main self" is the unobserved
 `ast.parse` call, its real work visible only as the 521 ms `C:compile`
 slice). The sampling flamegraph sees all of it, because it walks the real
-stack. Whether the silent call path is a deliberate direct-call fast path
-in codegen is an open question — it is plausibly the same mechanism that
-makes the loops fast, and it deserves a dedicated look before anyone
-"fixes" the trace.
+stack, and the frame label carries the current line, so that time splits
+by source line inside the function. Whether the silent call path is a
+deliberate direct-call fast path in codegen is an open question — it is
+plausibly the same mechanism that makes the loops fast, and it deserves
+a dedicated look before anyone "fixes" the trace.
 
 ## 7. Files
 

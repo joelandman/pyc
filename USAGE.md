@@ -418,6 +418,7 @@ pyc hot.py -o hot --trace --flamegraph
 ./hot                                   # clean run: no env vars, no overhead
 PYC_TRACE=hot.ndjson ./hot              # Perfetto trace (Chrome-JSON NDJSON)
 PYC_FLAMEGRAPH=hot.svg ./hot            # 99 Hz sampling -> self-contained SVG
+# Each box is qualname:line (the line the frame was on when sampled).
 PYC_TRACE=hot.ll.json PYC_TRACE_LINES=1 ./hot   # with line events (opt-in)
 ```
 

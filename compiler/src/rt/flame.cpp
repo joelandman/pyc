@@ -9,6 +9,13 @@
 //                               sys._current_frames(): dict tid -> frame)
 //   PyFrame_GetBack(frame)     (new reference)
 //   frame.f_code  attribute -> PyCodeObject.co_qualname (public fields)
+//   PyFrame_GetLineNumber(frame)  -> the line already stored in f_lineno
+// The folded frame is "qualname:line" when the line is positive. The
+// untraced location path writes that field; this walker only reads it.
+// PyFrame_GetLineNumber stores only when f_lineno is -1 (CPython's
+// uncomputed sentinel). pyc frames are 0 or a positive line, so a sample
+// does not write the frame. Two loops in one function show up as two
+// lines of that frame; loops on the same line share one label.
 // The main thread is GIL-blocked while the walk runs, so the chain is
 // quiescent. A signal-based async-signal-safe walker was considered and
 // rejected for v1: it can read frames mid-teardown.
@@ -61,6 +68,32 @@ uint64_t now_ns() {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+// qualname, plus ":" and the current line. The line is a read of the
+// value the location path already stored. A non-positive line (no frame
+// line yet) keeps the bare qualname.
+std::string frame_label(PyFrameObject* f) {
+    const char* q = "?";
+    PyObject* code = PyObject_GetAttrString((PyObject*)f, "f_code");
+    if (code) {
+        PyCodeObject* co = (PyCodeObject*)code;
+        if (co->co_qualname) {
+            const char* u = PyUnicode_AsUTF8(co->co_qualname);
+            if (u) q = u;
+            else PyErr_Clear();
+        }
+    } else {
+        PyErr_Clear();
+    }
+    int line = PyFrame_GetLineNumber(f);
+    std::string label = q;
+    if (line > 0) {
+        label += ':';
+        label += std::to_string(line);
+    }
+    Py_XDECREF(code);
+    return label;
+}
+
 void take_sample() {
     PyObject* frames = _PyThread_CurrentFrames();
     if (!frames) {
@@ -76,17 +109,7 @@ void take_sample() {
             PyFrameObject* f = (PyFrameObject*)fobj;
             PyFrameObject* prev = nullptr;
             while (f && stk.size() < (size_t)kMaxFrames) {
-                PyObject* code = PyObject_GetAttrString((PyObject*)f, "f_code");
-                if (code) {
-                    PyCodeObject* co = (PyCodeObject*)code;
-                    const char* q =
-                        co->co_qualname ? PyUnicode_AsUTF8(co->co_qualname) : nullptr;
-                    stk.emplace_back(q ? q : "?");
-                    Py_DECREF(code);
-                } else {
-                    PyErr_Clear();
-                    stk.emplace_back("?");
-                }
+                stk.push_back(frame_label(f));
                 PyFrameObject* back = PyFrame_GetBack(f);  // new reference
                 Py_XDECREF(prev);
                 prev = back;
@@ -180,16 +203,17 @@ void render(const Node& n, const std::string& name, uint64_t grand_total, int de
     if (w < 1) return;  // sub-pixel: skip (title text would not fit anyway)
     int x = (int)(xfrac * (double)kW);
     int y = H - kPadBottom - (depth + 1) * kRowH;  // root at the bottom
-    std::string nm;
-    xml_escape(nm, name);
-    std::string title = nm;
-    char line[128];
-    std::snprintf(line, sizeof line, "%s: %llu samples (%.1f%% self, %.1f%% total)",
-                  name.c_str(), (unsigned long long)n.self,
+    char stats[96];
+    std::snprintf(stats, sizeof stats, ": %llu samples (%.1f%% self, %.1f%% total)",
+                  (unsigned long long)n.self,
                   grand_total ? 100.0 * (double)n.self / (double)grand_total : 0.0,
                   grand_total ? 100.0 * (double)n.total / (double)grand_total : 0.0);
+    // The frame label may itself contain a colon (qualname:line). The
+    // suffix stays a bounded ": N samples ..." so a reader can split on
+    // the last colon-digit.
+    std::string title_raw = name + stats;
     std::string t2;
-    xml_escape(t2, line);
+    xml_escape(t2, title_raw);
     unsigned hue = fnv1a(name.c_str()) % 360u;
     out += "<g><title>";
     out += t2;
