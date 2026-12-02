@@ -31,6 +31,13 @@ crossing prints red and exits 0. The threshold is a number, not a
 judgement; the variance model's provenance (how many runs it was measured
 over, on which host) is in the file itself and in next_steps.md.
 
+That spread is run-to-run on the host named in the model. It is not a
+cross-host band: the same compiler measures ast_parse at 1.23x on the
+baseline machine and 1.09x on a GitHub runner. When the two records
+come from different host classes, a drop past the same-host spread is a
+warning, and the run fails only past --threshold (the 15% bar). A
+same-class pair keeps the tight spread as a failure.
+
 Exit codes: 0 comparable (alerts may be present); 2 not comparable or
 unreadable records.
 """
@@ -174,7 +181,7 @@ def main() -> int:
               f"{variance_runs} runs on {v['host'].get('name', 'this host')}: "
               f"threshold = max({v['threshold']['absolute_floor']:g}, "
               f"{v['threshold']['spread_multiple']:g}*CV); "
-              f"a workload regressing beyond its threshold fails the gate{RST}")
+              f"{'same host: a workload regressing beyond its threshold fails the gate' if host_same else f'different host class: a drop within ±{args.threshold:.0%} warns, and only a larger drop fails the gate'}{RST}")
     print(f"  {BOLD}{'workload':<15} {'class':<12} {'base sp':>8} "
           f"{'now sp':>8} {'d_sp':>9}{RST}")
 
@@ -198,11 +205,17 @@ def main() -> int:
         col = ""
         if variance_active and w["name"] in var_thresholds:
             thr = var_thresholds[w["name"]]
-            if d_sp < -thr:
+            # Same-host: the characterised spread is the failure bar.
+            # Cross-host: that spread is run-to-run noise on the model's
+            # machine, and the speedup moves further than that between
+            # machines. Fail only past --threshold; a smaller drop warns.
+            fail_thr = thr if host_same else max(thr, args.threshold)
+            if d_sp < -fail_thr:
                 flag = f" {RED}REGRESSION{RST}"
                 failures += 1
                 col = RED
-            elif host_same and abs(d_abs) > args.threshold:
+            elif (host_same and abs(d_abs) > args.threshold) or (
+                    not host_same and d_sp < -thr):
                 flag = f" {RED}ALERT{RST}"
                 alerts += 1
                 col = RED
@@ -228,12 +241,19 @@ def main() -> int:
               f"characterised variance -- the perf gate has FAILED{RST}")
         return 1
     if alerts:
-        what = ("absolute-time drift without a speedup regression "
-                if variance_active else "drift beyond +/-")
-        print(f"  {RED}{alerts} workload(s) {what}"
-              f"{'' if variance_active else f'{args.threshold:.0%}'}{RST} "
-              f"{DIM}(warning: same-machine load moved, pyc kept pace with the "
-              f"oracle -- not a gate failure){RST}")
+        if variance_active and host_same:
+            what = "absolute-time drift without a speedup regression"
+            note = ("same-machine load moved, pyc kept pace with the "
+                    "oracle -- not a gate failure")
+        elif variance_active:
+            what = (f"cross-host speedup drift inside ±{args.threshold:.0%}")
+            note = ("the same-host spread is a warning across machines "
+                    "-- not a gate failure")
+        else:
+            what = f"drift beyond +/-{args.threshold:.0%}"
+            note = "warning only"
+        print(f"  {RED}{alerts} workload(s) {what}{RST} "
+              f"{DIM}({note}){RST}")
     elif not args.quiet:
         print(f"  {DIM}no drift beyond +/-{args.threshold:.0%}{RST}")
     return 0
