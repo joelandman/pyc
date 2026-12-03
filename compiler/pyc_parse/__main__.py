@@ -20,7 +20,7 @@ import marshal
 import types
 
 from .genexp import (collect as collect_genexps, collect_genfuncs,
-                     _scan_regions,
+                     _scan_regions, strip_regions,
                      GenexpError)
 
 # Comprehension and generator bodies are their own code objects. pyc either
@@ -240,10 +240,15 @@ def main(argv: list[str] | None = None) -> int:
         genexps = collect_genexps(tree, src, args.file) \
                 + collect_genfuncs(tree, src, args.file) \
                 + collect_annotate_consts(compiled)
+        # Qualnames are already stamped. Drop the marker before the AST is
+        # lowered, or the enclosing scope calls a name that does not exist.
+        annotations = collect_annotations(tree)
+        func_codes = collect_func_codes(compiled)
+        strip_regions(tree)
     except GenexpError as e:
         json.dump({"schema_version": SCHEMA_VERSION, "error": {
             "kind": "GeneratorExpressionError", "message": str(e),
-            "file": args.file, "line": 0, "col": 0,
+            "file": args.file, "line": e.line, "col": e.col,
         }}, sys.stdout)
         sys.stdout.write("\n")
         return 1
@@ -254,8 +259,8 @@ def main(argv: list[str] | None = None) -> int:
         "feature_version": list(fv) if fv else None,
         "file": args.file,
         "genexps": genexps,
-        "func_codes": collect_func_codes(compiled),
-        "annotations": collect_annotations(tree),
+        "func_codes": func_codes,
+        "annotations": annotations,
         "ast": encode_node(tree),
     }, sys.stdout, indent=args.indent)
     sys.stdout.write("\n")

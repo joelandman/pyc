@@ -160,6 +160,17 @@ Scope notes (measured behaviour, not gaps):
 - Comprehensions produce **no `<listcomp>` slices** — CPython 3.12+
   inlines them (PEP 709); the oracle agrees.
 
+### Region filter
+
+`@region("tag")` is a compile-time marker (`rebuild/REGION_FOCUS_DRAFT.md`).
+It prepends a `__region__:tag` component to the `co_qualname` of generator
+expressions and generator functions under the decorated function, then
+the parser strips the decorator so the program does not call `region`.
+`compiler/tools/pyc_trace_filter.py TAG [TRACE]` keeps the NDJSON events
+whose `name` has that component and closes a leftover `B`. It is not a
+driver flag and it does not change `rt/trace.cpp`. The same qualname is
+what the flamegraph prints, so the tag shows up there too.
+
 ## 5. `--flamegraph`: sampling profiler → SVG
 
 `rt/flame.cpp` (linked only when `--flamegraph`):
@@ -290,6 +301,7 @@ a dedicated look before anyone "fixes" the trace.
 | `compiler/src/driver.cpp` | parses the flags; adds TUs + defines to the per-build link |
 | `.github/workflows/verify.yml` | dormancy + well-formedness gate |
 | `rebuild/INTERFACES.md` | v1.5 |
+| `compiler/tools/pyc_trace_filter.py` | post-process one `@region` tag out of a `--trace` NDJSON file |
 
 `tools/install-pyc.sh` copies `compiler/src/rt` wholesale, so the new cores
 ship with the installed prefix without change. The in-tree `make -C

@@ -29,7 +29,10 @@ _ITER_PARAM = "_pyc_outer_iter"
 
 
 class GenexpError(Exception):
-    pass
+    def __init__(self, message, line=0, col=0):
+        super().__init__(message)
+        self.line = line or 0
+        self.col = col or 0
 
 
 def _genexp_scopes(st, out):
@@ -252,12 +255,27 @@ def _qualname_of(stack: list[str], name: str) -> str:
 # A @region("tag") marks a function's entire subtree: every genexpr and
 # generator-function inside it gets a ``__region__:tag`` component prepended to
 # its co_qualname, so the trace and flamegraph (both key on co_qualname) can
-# isolate it. The marker is compile-time-only: it never runs and is stripped
-# from the runtime code object. Only @region("literal") is recognised; misuse
-# of the reserved name ``region`` is an I1 error, and every other decorator
-# passes through untouched.
+# isolate it. The marker is compile-time-only. strip_regions() removes it from
+# the AST after the qualname walk, so the lowered program does not call it.
+# Only @region("literal") is recognised; misuse of the reserved name ``region``
+# is an I1 error, and every other decorator passes through untouched.
 
 _REGION_MARKER_PREFIX = "__region__:"
+
+
+def _region_diag(node, message):
+    return GenexpError(message, line=getattr(node, "lineno", 0) or 0,
+                       col=(getattr(node, "col_offset", 0) or 0) + 1)
+
+
+def _region_call(d):
+    """The call node if ``d`` is a @region(...) decorator, else None."""
+    if not isinstance(d, ast.Call):
+        return None
+    func = d.func
+    if isinstance(func, ast.Name) and func.id == "region":
+        return d
+    return None
 
 
 def _region_of(fn):
@@ -265,33 +283,71 @@ def _region_of(fn):
 
     Misuse of the reserved name ``region`` (wrong arity, a non-literal
     argument, or a bare ``@region`` with no call) is a named GenexpError, not
-    a guess. Two markers on one function is an error."""
+    a guess. Two markers on one function is an error. The tag is one
+    qualname component, so it cannot contain '.'."""
     tag = None
     for d in getattr(fn, "decorator_list", None) or []:
-        if isinstance(d, ast.Call):
-            func = d.func
-            if not (isinstance(func, ast.Name) and func.id == "region"):
-                continue  # not our decorator -- a real runtime decorator
-            if len(d.args) != 1 or d.keywords:
-                raise GenexpError(
-                    '@region() takes exactly one string-literal argument')
-            if not (isinstance(d.args[0], ast.Constant)
-                    and isinstance(d.args[0].value, str)):
-                raise GenexpError(
-                    '@region() argument must be a string literal')
+        call = _region_call(d)
+        if call is not None:
+            if len(call.args) != 1 or call.keywords:
+                raise _region_diag(
+                    call, '@region() takes exactly one string-literal argument')
+            arg = call.args[0]
+            if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
+                raise _region_diag(
+                    call, '@region() argument must be a string literal')
+            if arg.value == "" or "." in arg.value or "\n" in arg.value or "\r" in arg.value:
+                raise _region_diag(
+                    call, "@region() tag must be one qualname component: "
+                          "a non-empty string with no '.' or newline")
         elif isinstance(d, ast.Name) and d.id == "region":
             # A bare @region (reserved name, no call) is malformed, not a real
             # decorator: the tag was meant but the call dropped.
-            raise GenexpError(
-                '@region() is missing its string-literal argument')
+            raise _region_diag(
+                d, '@region() is missing its string-literal argument')
         else:
             continue
         if tag is not None:
-            raise GenexpError(
-                f"multiple @region decorators on "
-                f"{getattr(fn, 'name', '?')}; only one is allowed")
+            raise _region_diag(
+                d, f"multiple @region decorators on "
+                   f"{getattr(fn, 'name', '?')}; only one is allowed")
         tag = d.args[0].value
     return tag
+
+
+def _region_tags_something(node):
+    """True when ``node``'s subtree gets a tagged qualname.
+
+    The decorated function's own slice is not rewritten (lower.cpp matches
+    ordinary functions by qualname). A marker that hits no generator
+    expression and no generator function would vanish."""
+    if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and _is_generator_body(node)):
+        return True
+    for ch in ast.walk(node):
+        if ch is node:
+            continue
+        if isinstance(ch, ast.GeneratorExp):
+            return True
+        if (isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and _is_generator_body(ch)):
+            return True
+    return False
+
+
+def strip_regions(tree):
+    """Drop every @region marker from decorator lists.
+
+    Call this after the qualname walks. The marker has already been copied
+    into co_qualname; leaving it on the AST would compile a call to a name
+    that does not exist."""
+    for node in ast.walk(tree):
+        decos = getattr(node, "decorator_list", None)
+        if not decos:
+            continue
+        node.decorator_list = [d for d in decos if not (
+            _region_call(d) is not None
+            or (isinstance(d, ast.Name) and d.id == "region"))]
 
 
 def _region_stack(stack, node, with_locals):
@@ -315,15 +371,25 @@ def _region_prefix(stack, node):
 
 
 def _scan_regions(tree):
-    """Validate every @region marker in the module up front, so misuse is a
-    named error even on functions with no genexpr/genfunc target. The tag is
-    applied by the genexpr/genfunc walks below; this pass only enforces the
-    rules (single marker, one string-literal arg)."""
+    """Validate every @region marker in the module up front.
+
+    Misuse is a named error even on a function the later walks do not
+    compile. A well-formed marker that tags nothing is also an error: the
+    decorated function's own qualname is not rewritten, so a marker with no
+    generator expression and no generator function in its subtree would
+    disappear."""
     def visit(node):
         for ch in ast.iter_child_nodes(node):
             if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef,
                                ast.ClassDef)):
-                _region_of(ch)
+                tag = _region_of(ch)
+                if tag is not None and not _region_tags_something(ch):
+                    deco = next(d for d in ch.decorator_list if _region_call(d))
+                    raise _region_diag(
+                        deco,
+                        f"@region({tag!r}) on {ch.name} tags nothing; "
+                        f"no generator expression or generator function "
+                        f"in its subtree")
             visit(ch)
     visit(tree)
 

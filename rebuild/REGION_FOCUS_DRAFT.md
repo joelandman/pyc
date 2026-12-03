@@ -1,25 +1,39 @@
 # Region-focus tooling
 
-**Status (2026-12-02):** the qualname tag is implemented in
-`compiler/pyc_parse/genexp.py`. A `@region("literal")` on a function
-prepends `__region__:tag` to the `co_qualname` of every generator
-expression and generator function in its subtree. Misuse of the name
-`region` is a named `GenexpError`. Measured on a one-function probe:
-the genexpr's qualname is `__region__:checksum.main.<locals>.<genexpr>`.
+**Status (2026-12-03):** implemented. `compiler/pyc_parse/genexp.py`
+prepends a `__region__:tag` qualname component, then `strip_regions()`
+removes the marker from `decorator_list` after the qualname walk and
+before `encode_node`. The lowered program does not call `region`.
+Section 4 option 1, not a runtime builtin.
 
-Still open, and not written down anywhere else:
+The filter is `compiler/tools/pyc_trace_filter.py TAG [TRACE]` (stdin
+when TRACE is omitted). It keeps NDJSON events whose `name` has
+`__region__:TAG` as one component and closes a leftover `B`. Section 5
+option (a). There is no `--trace-filter` flag and `rt/trace.cpp` is
+unchanged.
 
-- The marker is not stripped from the function the compiler lowers.
-  The same probe raises `NameError: name 'region' is not defined`.
-  Section 4 is that decision.
-- There is no trace filter (`--trace-filter` / `tools/pyc_trace_filter.py`).
-  Section 5 is that decision.
-- There is no `verify/corpus/language/region_focus.py`. Section 7 is the
-  plan.
+`compiler/tools/check_region.py` is the qualname, diagnostic, and filter
+probe, and `.github/workflows/verify.yml` runs it. The language file
+`verify/corpus/language/region_focus.py` only prints numbers: CPython
+calls the identity `region` and pyc strips it, and both must agree.
+Printing the tag would be an impactful stdout difference.
 
-`TRACING.md` does not describe `@region`. The flamegraph and the trace
-both key on `co_qualname`, so a tag that survives into the code object
-shows up in both with no extra work.
+Measured qualnames (the spelling below, not `<region:tag>`):
+
+- genexpr: `__region__:checksum.tagged.<locals>.<genexpr>`
+- nested: `__region__:outer.nested.<locals>.__region__:inner.inner.<locals>.<genexpr>`
+- generator function: `__region__:gen.gen`
+
+An ordinary function's own qualname is not rewritten (`lower.cpp`
+matches it by qualname). A generator function's own qualname is.
+A well-formed `@region` whose subtree has no generator expression and
+no generator function is an error, as are an empty tag, a tag
+containing `.` or a newline, a bare `@region`, a non-literal, the
+wrong arity, and two markers on one function. The diagnostic is
+`file:line:col` on the decorator.
+
+The flamegraph and the trace both key on `co_qualname`, so the tag
+shows up in both.
 
 The one concrete, already-measured motivation: two `main.<locals>.<genexpr>`
 slices (matmul-core vs. the checksum `sum(sum(r) for r in C)`) are
@@ -32,10 +46,12 @@ makes them distinct.
 
 ## 1. What it does
 
-A compile-time marker decorator marks a function as a *region*. pyc rewrites
-the `co_qualname` of the decorated function and **all of its descendents**
-(nested functions, lambdas, generator expressions) to carry a region tag, and
-then a trace filter keeps only the slices whose `co_qualname` contains the tag.
+A compile-time marker decorator marks a function as a *region*. pyc
+prepends `__region__:tag` to the `co_qualname` of every generator
+expression and generator function in that subtree. The decorated
+function's own qualname is rewritten only when that function is itself
+a generator. The trace filter keeps slices whose `name` has that
+component.
 
 ```python
 @region("matmul-core")          # marker only; stripped before runtime
@@ -48,8 +64,11 @@ def main():
     print(sum(sum(r) for r in C))   # this <genexpr> inherits "checksum"
 ```
 
-Trace then shows `main.<region:checksum>.<genexpr>` but the matmul-core
-genexpr under a differently-tagged ancestor, so it can be filtered out.
+The checksum genexpr's qualname is
+`__region__:checksum.main.<locals>.<genexpr>`. A matmul-core genexpr
+under a different tag is a different component, so the filter can drop
+it. The `<region:tag>` spelling in earlier notes is not what the
+compiler emits.
 
 ## 2. Why this is cheap to build: what already exists
 
