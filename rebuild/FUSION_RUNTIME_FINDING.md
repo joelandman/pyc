@@ -14,8 +14,8 @@ after warmup, checksum `135031160.000000`, pyc 2.78–2.95s versus CPython
 0.28–0.31s. The listcomp form of that lowering also raised
 `UnboundLocalError` on `j` once the enclosing function left warmup.
 Vector or tile unboxing, and an unboxed layout for those lists, is
-rejected (2026-12-01, `FUSION_UNBOXING.md`). A `sum` that is not the
-builtin is not fused.
+rejected (2026-12-01; the decision is the section "Closed" below). A
+`sum` that is not the builtin is not fused.
 **Rule:** I9 (a claim is measured, or it is not made). Every statement below is
 measured. I2 (no divergence from CPython) is respected throughout — the
 finding is a perf statement only.
@@ -154,21 +154,35 @@ time. `try_lower_fused_genexp` now leaves a local, a cell, or a class-body
 `pyc_rt_is_builtin_sum` sees the current builtin. The iterable is evaluated
 on the taken arm only. `verify/corpus/language/genexpr_fusion_guard.py`.
 
-## Consequence for the docs
+## What the matmul speedup was
 
-- `FUSION_UNBOXING.md` (`matmul` 1.14x *from fusion*; the residual cost being
-  that "the `<sumcomp>` loop cannot unbox `k`") misattributes the win. The
-  measured matmul speedup is the generic genexpr + `C:sum` path beating
-  CPython's — it is present **with fusion disabled**, so it is not the fusion
-  lever. The "unbox `k`" residual cost is a cost the compiler never pays,
-  because the `<sumcomp>` loop never runs.
-- `next_steps.md` item #1 (and the "enable `<sumcomp>` unboxing" plan
-  questions) have no live loop to build on. The fusion lever as currently
-  implemented is not pulling weight.
+The measured matmul speedup is the generic genexpr plus `C:sum` beating
+CPython. It is present with fusion disabled, so it is not the fusion
+lever. A plan that treated "the `<sumcomp>` loop cannot unbox `k`" as
+the residual cost was describing a loop the matmul shape does not run.
 
-## Open
+## Closed
 
-- Unbox the `<sumcomp>` index when the iterable is a guarded builtin
-  `range` (`FUSION_UNBOXING.md`). Re-measure the once-called `sum(range)`
-  case before skipping warmup. The 3.86s vs 1.21s number above is the bar
-  that has to move.
+The i64 index and i64-constant shape landed. It does not call
+`emit_for_range_loop`. Overflow boxes and continues the range from the
+next index. `direct_native` is set only for that shape. Forcing the
+boxed drain onto the trampoline was 3.86s versus CPython 1.21s and is
+not the path.
+
+Do not pursue these for the matmul element, or for a similar numeric
+loop over Python lists:
+
+- Unbox a vector or a tile by inspecting loop indices and the side
+  effects of the element computation.
+- Represent a list-of-lists as an unboxed array, or as tiles of unboxed
+  arrays.
+- Unbox only the index of a subscript product and box it again for
+  `__getitem__`. That partial form was the ~10× loss above, and the
+  listcomp form raised `UnboundLocalError` on `j` once the enclosing
+  function left warmup. It was reverted.
+
+A Python list has identity, and each element is its own object. Storing
+the list as an unboxed tile changes `type` and element identity (I2).
+A scalar `double` accumulator over a list of exact floats was not
+measured. It is not a reason to build the tile or the layout. Do not
+reopen this section unless a new measurement was asked for.

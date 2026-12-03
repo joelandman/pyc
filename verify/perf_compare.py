@@ -29,7 +29,7 @@ Alerts are warnings, not a gate, UNLESS a variance model is supplied
 characterised spread fails the run (exit 1); without it, a threshold
 crossing prints red and exits 0. The threshold is a number, not a
 judgement; the variance model's provenance (how many runs it was measured
-over, on which host) is in the file itself and in next_steps.md.
+over, on which host) is in the model file.
 
 That spread is run-to-run on the host named in the model. It is not a
 cross-host band: the same compiler measures ast_parse at 1.23x on the

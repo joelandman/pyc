@@ -15,7 +15,7 @@ compared at run time; no expected output is stored ([CHARTER I5](rebuild/CHARTER
 | Corpus | Pass rate | |
 |---|---|---|
 | CPython `Lib/test/` | **96.66%** | 376/389 files, measured 2026-11-07 |
-| language + gaps + concurrency | **100%** | 887/887 cases |
+| language + gaps + concurrency | **100%** | 894/894 in `compiler/baseline-language.json` |
 
 `Lib/test` is the north-star metric (CHARTER I6). It may not regress.
 The fraction above is the last `make -C verify metric` record (2026-11-07,
@@ -173,9 +173,11 @@ Flow: target `ast.parse` → JSON → generated `pyc::ast` → SSA IR → LLVM I
 - [rebuild/CHARTER.md](rebuild/CHARTER.md) — product definition and invariants
 - [rebuild/INTERFACES.md](rebuild/INTERFACES.md) — layer contracts
 - [rebuild/AGENT_DIRECTIVES.md](rebuild/AGENT_DIRECTIVES.md) — how to work on it
-- [rebuild/STATUS.md](rebuild/STATUS.md) — current state, MVP, next steps
-- [rebuild/CORRECTNESS.md](rebuild/CORRECTNESS.md) — open correctness work
-- [rebuild/UNBOXING.md](rebuild/UNBOXING.md) — performance (after correctness)
+- [rebuild/STATUS.md](rebuild/STATUS.md) — current baselines, MVP, work log
+- [rebuild/CORRECTNESS.md](rebuild/CORRECTNESS.md) — frames, GIL, remaining diffs
+- [rebuild/UNBOXING.md](rebuild/UNBOXING.md) — landed integer unboxing
+- [rebuild/FUSION_RUNTIME_FINDING.md](rebuild/FUSION_RUNTIME_FINDING.md) — which `sum` shapes run, and which are closed
+- [rebuild/TRACING.md](rebuild/TRACING.md) — `--trace`, `--flamegraph`, `@region`
 - [compiler/README.md](compiler/README.md) — frontend / C-API notes
 - [verify/README.md](verify/README.md) — harness semantics
 - [AGENTS.md](AGENTS.md) — build/test for coding agents

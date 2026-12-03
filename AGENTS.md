@@ -30,7 +30,8 @@ CI compile line is in `.github/actions/setup-pyc/action.yml`.
 - **Fusion.** Do not unbox a vector or tile of a Python list, and do not
   give lists an unboxed array layout. Unboxing only the matmul index was a
   measured loss. The decision is in
-  [rebuild/FUSION_UNBOXING.md](rebuild/FUSION_UNBOXING.md) (Rejected, 2026-12-01).
+  [rebuild/FUSION_RUNTIME_FINDING.md](rebuild/FUSION_RUNTIME_FINDING.md)
+  (Closed, 2026-12-01).
 
 ## Where to edit
 

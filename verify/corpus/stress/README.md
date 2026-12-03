@@ -1,7 +1,7 @@
 # stress — unmapped-construct probes
 
-A focused probe set for constructs that the gated `language/` corpus (728
-cases) does not reach in depth: advanced stdlib (`dataclasses`, `functools`,
+A focused probe set for constructs that the gated `language/` corpus
+does not reach in depth: advanced stdlib (`dataclasses`, `functools`,
 `collections`, `enum`, `abc`, `contextlib`), advanced syntax/semantics
 (`match` class+guard patterns, descriptors, `@dataclass`/`@property`/class
 decorators, metaclasses, `super()`/MRO, `yield from`, `except*`), and common

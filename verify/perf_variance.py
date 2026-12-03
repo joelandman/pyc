@@ -4,10 +4,9 @@
   ./verify/perf_variance.py --records /tmp/perf_var_*.json --json variance.json
   ./verify/perf_variance.py --set smoke --runs 8 --json verify/perf/variance.json
 
-The nightly perf job (metric.yml) has always been warning-only: perf_compare's
-±15% threshold is a single number, not a judgement, and the plan (next_steps
-#3) said the timing gate arrives only once run-to-run variance is
-characterised. This is that characterisation.
+The nightly perf job (metric.yml) was warning-only until this
+characterisation existed: perf_compare's ±15% threshold is a single
+number, not a judgement. This is that characterisation.
 
 What it measures and why it is the right quantity. perf_compare already
 compares the *speedup* (oracle/pyc median), which STATUS.md documents as the

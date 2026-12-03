@@ -28,8 +28,9 @@ loop that still logically owns the listener's protocol produced one thread,
 pyc 0.84s (`cp314`) vs 1.05s (`cp314t`); CPython 0.13s vs 0.21s. PEP 703's
 trade, not a reason to make free-threading the default.
 
-The language gate when C2 landed was **788/788** impactful. It is
-**887/887** now (2026-11-07; `compiler/baseline-language.json`).
+The language gate when C2 landed was **788/788** impactful. The
+2026-11-07 record was 887/887. The current record is
+`compiler/baseline-language.json`.
 
 ## What the GIL actually serialises
 

@@ -250,7 +250,7 @@ def _qualname_of(stack: list[str], name: str) -> str:
     return ".".join(stack + [name]) if stack else name
 
 
-# --- @region("tag") diagnostic markers (rebuild/REGION_FOCUS_DRAFT.md) ------
+# --- @region("tag") diagnostic markers (rebuild/TRACING.md) ------
 #
 # A @region("tag") marks a function's entire subtree: every genexpr and
 # generator-function inside it gets a ``__region__:tag`` component prepended to

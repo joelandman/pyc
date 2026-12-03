@@ -162,14 +162,38 @@ Scope notes (measured behaviour, not gaps):
 
 ### Region filter
 
-`@region("tag")` is a compile-time marker (`rebuild/REGION_FOCUS_DRAFT.md`).
-It prepends a `__region__:tag` component to the `co_qualname` of generator
-expressions and generator functions under the decorated function, then
-the parser strips the decorator so the program does not call `region`.
-`compiler/tools/pyc_trace_filter.py TAG [TRACE]` keeps the NDJSON events
-whose `name` has that component and closes a leftover `B`. It is not a
-driver flag and it does not change `rt/trace.cpp`. The same qualname is
-what the flamegraph prints, so the tag shows up there too.
+`@region("tag")` is a compile-time marker. The parser prepends one
+`__region__:tag` component to the `co_qualname` of every generator
+expression and generator function in the decorated function's subtree,
+then `strip_regions()` removes the decorator before the AST is lowered.
+The program does not call `region`. An ordinary function's own qualname
+is left alone, because lowering matches it by qualname. A generator
+function's own qualname is tagged.
+
+Measured spellings:
+
+- `__region__:checksum.tagged.<locals>.<genexpr>`
+- `__region__:outer.nested.<locals>.__region__:inner.inner.<locals>.<genexpr>`
+- `__region__:gen.gen` for a generator function
+
+The tag is one qualname component: non-empty, no `.` and no newline.
+A bare `@region`, the wrong arity, a non-literal, two markers, or a
+marker whose subtree has no generator is `file:line:col`
+`GeneratorExpressionError`. Other decorators stay.
+
+`compiler/tools/pyc_trace_filter.py TAG [TRACE]` keeps NDJSON events
+whose `name` has `__region__:TAG` as one component and closes a leftover
+`B`. It reads stdin when `TRACE` is omitted. It is not a driver flag
+and it does not change `rt/trace.cpp`. The flamegraph prints the same
+qualname, so the tag shows up there too.
+
+`verify/corpus/language/region_focus.py` prints only numbers. CPython
+calls an identity `region`; pyc strips the marker. Printing the tagged
+qualname would be an impactful stdout difference.
+`compiler/tools/check_region.py` checks the qualnames, the diagnostics,
+and the filter, and the static-check job runs it. The i64
+`sum(i for i in range(...))` shape never runs as a Python generator, so
+a marker that tags only that shape leaves no slice in the trace.
 
 ## 5. `--flamegraph`: sampling profiler → SVG
 

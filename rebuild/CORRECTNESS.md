@@ -39,7 +39,8 @@ SaveThread/RestoreThread was the deadlock: it dropped the GIL on every
 
 ## C3 — remaining language diffs that are not C1/C2
 
-**Status: residual.** Gate corpus **887/887** impactful (2026-11-07).
+**Status: residual.** The gate record is `compiler/baseline-language.json`
+(894/894 impactful). The 887/887 figure is the 2026-11-07 log.
 `STDERR_DIFFERS` does not count against the rate. `frame_lineno_and_traceback.py` and
 `test_with.py` match the sysroot, including caret columns
 (`adc0c4e`). Two language-corpus stderr rows (`case_208.py`,

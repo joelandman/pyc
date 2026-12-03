@@ -1,21 +1,20 @@
 # pyc — current state and MVP
 
-**2026-11-30 — i64 `sum(i for i in range(...))` runs on the first call.**
-That shape (and an i64 constant element, no filter) keeps the index and
-the accumulator unboxed, and `direct_native` installs the trampoline at
-creation. Once-called `-O2` `sum(i for i in range(20_000_000))` is
-0.63–0.66s versus CPython 1.19s. The boxed `<sumcomp>` is unchanged and
-still behind warmup (3.86s versus 1.21s); matmul's subscript product is
-that boxed shape. Unboxing only the matmul index lost (N=40, forty
-repetitions, 2.78–2.95s versus CPython 0.28–0.31s) and was reverted.
-Vector/tile unboxing and an unboxed layout for list-of-lists are rejected
-(`FUSION_UNBOXING.md`, 2026-12-01). A shadowed `sum` is not fused. Write-up:
-[FUSION_RUNTIME_FINDING.md](FUSION_RUNTIME_FINDING.md).
+**2026-12-03.** The table is the committed baselines. Every dated section
+below is the log of the day it was written. A number inside a dated
+section is that day's measurement.
 
-**Date:** 2026-11-18. Language numbers in the table below are the recorded
-`compiler/baseline-language.json` gate (887/887). The `Lib/test` row is the
-2026-11-07 I6 re-record (`-O0`, sysroot 3.14.7, `--stdlib`), taken after the
-`test_signal` longrunning move (see 2026-11-07 entry below).
+| Check | Record |
+|---|---|
+| language + known-gaps + concurrency | `compiler/baseline-language.json`: **894/894** impactful, 892 byte-identical. `STDERR_DIFFERS` only on `case_208.py` and `case_209.py`. |
+| corpus on disk | 873 language + 12 known-gaps + 10 concurrency = **895** files. `region_focus.py` is the file not in the 894 record. An added passing case is baseline-behind, not a regression. |
+| `Lib/test` (I6) | `compiler/baseline-libtest.json`: **376/389 (96.66%)**, `-O0`, sysroot 3.14.7, `--stdlib`, measured 2026-11-07. |
+| i64 `sum` | `sum(i for i in range(...))` and an i64 constant element, no filter, `direct_native`. Once-called `-O2`, N=20_000_000: 0.63–0.66s versus CPython 1.19s. |
+| other `sum` shapes | Boxed `<sumcomp>` forced on: 3.86s versus 1.21s. Unboxing only the matmul index was about 10× slower and was reverted. Tiles and an unboxed list layout are rejected. [FUSION_RUNTIME_FINDING.md](FUSION_RUNTIME_FINDING.md). |
+| `@region` | Stripped before lowering. Filter: `compiler/tools/pyc_trace_filter.py`. [TRACING.md](TRACING.md). |
+
+C1 (frames) and C2 (periodic GIL) are closed. Do not restart fusion
+unboxing of a non-index element, a tile, or an unboxed list layout.
 CHARTER remains binding. §4 product rules were not changed.
 
 ## 2026-11-18 — re-enabled the `sum` genexpr fusion; corrected, ~1.0x (1.18x needs unboxing)
@@ -181,9 +180,8 @@ oracle) so every line of the case now executes and matches the oracle.
 
 The rebuild is on the CHARTER architecture: generated AST, `PyObject*` via
 libpython, C-API protocols, I1 refusals, I5 differential harness, published
-I6. Language + gaps + concurrency is **887/887** impactful. `Lib/test` is
-**376/389 = 96.66%** (`-O0`, sysroot 3.14.7, `--stdlib`), last measured
-2026-11-07. C1 (frames) and C2 (periodic GIL) are closed. A proved
+I6. The language gate and the `Lib/test` row are the table at the top of
+this file. C1 (frames) and C2 (periodic GIL) are closed. A proved
 heap-free loop drops the GIL only when another thread requests it
 ([GIL.md](GIL.md)). All remaining `EXIT_DIFFERS` are root-caused and
 decided (static-libpython inspection deltas, 2026-11-07), refusals are
@@ -196,11 +194,14 @@ matches (`df32461`); the native body still runs. The eval stub remains
 for the module frame, class bodies, comprehensions, and any function
 whose locals do not match.
 
-## Measured now
+## Recorded checks
+
+The language gate is the table at the top. Each row below names the day
+it was measured.
 
 | Check | Result |
 |---|---|
-| language + gaps + concurrency | 887/887 impactful |
+| language + gaps + concurrency | see the table at the top (the 887/887 figure is the 2026-11-07 log) |
 | `Lib/test` (I6) | 376/389 (96.66%), measured 2026-11-07 |
 | I6 composition | 375 clean + 1 `STDERR_DIFFERS`-only = 376 pass |
 | `DID_NOT_COMPILE` | 0 |
@@ -533,7 +534,7 @@ works), and completeness is measured and not gamed. Not: C speed, two
 
 | # | Check | Bar |
 |---|---|---|
-| M1 | `make -C verify verify` | 887/887 impactful; no new silent-wrong |
+| M1 | `make -C verify verify` | no regression against `compiler/baseline-language.json` |
 | M2 | `make -C verify fast` | `--fail-on-silent-wrong` |
 | M3 | CI `ldd` smoke | no `libpython` `DT_NEEDED` |
 | M4 | CI wheel step | NumPy import+run in that binary |
@@ -544,6 +545,10 @@ works), and completeness is measured and not gamed. Not: C speed, two
 vs C.
 
 ## Next steps
+
+The bullets below are the work log. They are not a queue. Performance
+follow-ups this log still calls open (unbox the matmul element, tile the
+lists) are closed in [FUSION_RUNTIME_FINDING.md](FUSION_RUNTIME_FINDING.md).
 
 **Now**
 
@@ -1188,5 +1193,10 @@ drifted). VERSION_TARGETING.md already names the live Tier-1
 sysroot (the `/home/joe/local` reference is dated 2026-08-22); the
 STATUS "Next (MVP completeness)" EXIT_DIFFERS/test_dis items are marked
 done/closed; compiler/README's refusal list is corrected; UNBOXING.md's
-"Steps 1–3 landed" header now reads all sixteen; GIL/CORRECTNESS carry
-the 887/887 gate figure; NOTES.md's immediate state is current.
+"Steps 1–3 landed" header now reads all sixteen. The language-gate
+figure those notes cite is the baseline file named at the top of this
+file. `NOTES.md`, `next_steps.md`, `FUSION_UNBOXING.md`,
+`REGION_FOCUS_DRAFT.md`, and `PIP_AND_ENVIRONMENT.md` were removed
+2026-12-03: each one still described work the tree had already landed
+or rejected. The decisions that still bind are in
+`FUSION_RUNTIME_FINDING.md` and `TRACING.md`.
