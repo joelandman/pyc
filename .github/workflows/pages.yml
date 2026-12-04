@@ -1,0 +1,57 @@
+# Build the docs site (MkDocs + Material) and publish it to GitHub Pages.
+#
+# Served at https://joelmanman.github.io/pyc/ from the `devel` branch.
+#
+# Two jobs on purpose: the build job never needs Pages permissions, and the
+# deploy job runs in the `github-pages` environment so the browser-redirect
+# safety is enforced. A single job with permissions on both would over-privilege
+# the build.
+#
+# Material for MkDocs is a free, open-source theme (MIT). The nightly `metric`
+# job already proves the toolchain; this one only builds static HTML, so it is
+# fast and independent of the compiler build.
+name: Pages
+
+on:
+  push:
+    branches: [devel]
+  workflow_dispatch:
+
+# Build only needs to read sources; Pages write is granted per-job below.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Install MkDocs + Material
+        run: pip install mkdocs "mkdocs-material"
+
+      - name: Build static site
+        run: mkdocs build --site-dir site
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          # Uploaded artifact lives in the deployment environment; the source
+          # tree keeps no generated output (see .gitignore: /site/).
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    permissions:
+      pages: write            # to deploy to Pages
+      id-token: write         # to confirm the deployment identity
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
