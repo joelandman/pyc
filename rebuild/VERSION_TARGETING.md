@@ -199,3 +199,59 @@ A sysroot is keyed by **(version, ABI, link tier)**:
   never load C-extension wheels — see CHARTER I7.
 - **`cp314t` free-threaded** — a distinct ABI with distinct wheel tags,
   requiring its own build. Not a flag that can be added later.
+
+## Local sysroot verification: the gcc LTO gotcha
+
+Building a sysroot locally (or using one already built on CI) works end to end
+for `pyc` — the compiler emits LLVM IR and links with the clang/lld toolchain.
+The one thing that breaks **locally** is the build script's own `verify` step,
+which re-links a small C program with `gcc`:
+
+    lto1: fatal error: bytecode stream in file '…/libpython3.14.a'
+          generated with LTO version 13.1 instead of the expected 14.0
+    error: Tier-1 link failed
+
+Why it happens, measured:
+
+- The static `libpython3.14.a` carries LLVM **bitcode** (fat-LTO, the mode
+  CPython's `--enable-optimizations` uses). A sysroot built on CI embeds
+  clang-13-era bitcode (LTO plugin version "13.1").
+- The local `gcc` (14.2) `lto1` only accepts LTO plugin version "14.0".
+  Reading 13.1 as 14.0 is not supported, so the embed probe and the wheel
+  probe both fail to link.
+- **A local rebuild does NOT fix it.** clang-22 (the only clang on this
+  machine) has dropped `-flto=fat` entirely, and its thin-LTO bitcode is also
+  unreadable by gcc-14 (verified: "file format not recognized"). No local clang
+  produces bitcode the local gcc accepts. This is an environment mismatch, not
+  a sysroot defect.
+- **`pyc` itself is unaffected.** Compiled binaries link with clang/lld, so a
+  numpy-carrying sysroot is fully usable locally even though the script's
+  `gcc` probe will not pass. On CI the toolchain is consistent and the probe
+  passes, so `--require-wheel` is a real gate there.
+
+### Workarounds
+
+The `verify` step is a build-time sanity check; the sysroot is usable without
+it. Do not treat the probe's exit 1 as a broken build.
+
+1. **Use the sysroot directly (primary).** Build (or reuse) the sysroot, then
+   run `pyc` against it with `--sysroot`. The build's `build_install` completes
+   and produces a complete sysroot before `verify` runs; only that last probe
+   fails. `--force` is required if the prefix already exists.
+
+       ./tools/build-python-sysroot.sh --with-wheel --force
+       # exit 1 here is the known gcc probe; the sysroot on disk is complete.
+       SR="$HOME/opt/py-sysroots/cp314-3.14.7-tier1"
+       ./compiler/tools/pyc prog.py -O0 -o prog --sysroot "$SR"
+       ./prog          # runs; loads numpy from the sysroot
+
+2. **Confirm a sysroot without the gcc probe.** Import the wheel in the
+   sysroot's own interpreter, and compile+run a program against it. Both use the
+   clang/lld path, so neither needs gcc:
+
+       "$SR/bin/python3.14" -c "import numpy as np; print(np.__version__)"
+       ./compiler/tools/pyc prog.py -O0 --sysroot "$SR" && ./prog
+
+3. **For a genuine probe (CI / matching toolchain).** On any machine whose
+   `gcc` can read the sysroot's bitcode, `--require-wheel` is a hard gate and
+   passes. Locally this is not reproducible (see above); rely on 1 or 2.

@@ -26,6 +26,13 @@
 #   ./tools/build-python-sysroot.sh --wheel-version SPEC     # pin PKG==SPEC for reproducible wheel tests
 #   ./tools/build-python-sysroot.sh --no-wheel-check       # skip (offline / fast)
 #   ./tools/build-python-sysroot.sh --check-deps
+#
+#   NOTE: the built-in `verify` probe re-links a tiny C program with `gcc`, and
+#   on a machine whose gcc cannot read a sysroot's clang-LTO bitcode (a sysroot
+#   built on CI embeds clang-13 bitcode; local gcc 14 + clang-22's missing
+#   -flto=fat) the embed/wheel probe fails to link. The sysroot is still usable
+#   with pyc --sysroot; see rebuild/VERSION_TARGETING.md (Local sysroot
+#   verification: the gcc LTO gotcha). The CI toolchain passes this probe.
 #   ./tools/build-python-sysroot.sh --dry-run
 #
 set -euo pipefail
