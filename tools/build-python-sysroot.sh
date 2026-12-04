@@ -22,6 +22,8 @@
 #   ./tools/build-python-sysroot.sh --debug                # cp314d, Py_REF_DEBUG
 #   ./tools/build-python-sysroot.sh --verify-only --prefix DIR
 #   ./tools/build-python-sysroot.sh --require-wheel        # fail unless a wheel loads
+#   ./tools/build-python-sysroot.sh --with-wheel[=PKG]       # build a sysroot that carries PKG (default numpy); advisory, never fatal
+#   ./tools/build-python-sysroot.sh --wheel-version SPEC     # pin PKG==SPEC for reproducible wheel tests
 #   ./tools/build-python-sysroot.sh --no-wheel-check       # skip (offline / fast)
 #   ./tools/build-python-sysroot.sh --check-deps
 #   ./tools/build-python-sysroot.sh --dry-run
@@ -58,6 +60,15 @@ WHEEL_VERIFIED=""
 WHEEL_CHECK=1
 WHEEL_REQUIRED=0
 WHEEL_PKG="numpy"
+# Pin the package: pip installs PKG==WHEEL_VERSION when set (empty = latest).
+# A pinned wheel test is reproducible; an unpinned one follows PyPI.
+WHEEL_VERSION=""
+# WITH_WHEEL marks an explicit wheel-carrying sysroot. The wheel check is on by
+# default (so every online build carries the default package); this flag makes
+# that intent salient and documents that this sysroot exists to test wheels.
+# It is advisory -- it never fails the build. Combine with --require-wheel for
+# a hard gate.
+WITH_WHEEL=0
 
 # ------------------------------------------------------------------- usage --
 
@@ -87,6 +98,13 @@ while [[ $# -gt 0 ]]; do
     --keep-build)    KEEP_BUILD=1; shift;;
     --no-wheel-check) WHEEL_CHECK=0; shift;;
     --require-wheel) WHEEL_REQUIRED=1; shift;;
+    --with-wheel)
+        WITH_WHEEL=1
+        # --with-wheel installs the default package (numpy); --with-wheel PKG installs PKG.
+        # The optional argument is only consumed when it looks like a value
+        # (not another flag). The shift count matches what was consumed.
+        if (( $# >= 2 )) && [[ ! "$2" =~ ^-- ]]; then WHEEL_PKG="$2"; shift 2; else shift; fi ;;
+    --wheel-version) WHEEL_VERSION="${2:?--wheel-version needs X.Y.Z}"; shift 2;;
     --wheel-package) WHEEL_PKG="${2:?--wheel-package needs a name}"; shift 2;;
     -h|--help)       usage;;
     *)               die "unknown option: $1 (try --help)";;
@@ -556,6 +574,7 @@ verify_wheel() {
   fi
 
   step "Verifying C-extension wheel support (${WHEEL_PKG})"
+  (( WITH_WHEEL )) && info "  wheel-carrying sysroot: ${WHEEL_PKG}${WHEEL_VERSION:+==$WHEEL_VERSION} (advisory; --require-wheel makes this a gate)"
   local py="$PREFIX/bin/python${XY}"
   # Pinned to the tree's own libpython (see write_manifest): an unpinned
   # `pip install` would install into the HOST's prefix if the launcher
@@ -566,7 +585,7 @@ verify_wheel() {
   # No network is an environment problem, not a sysroot defect, so this warns
   # by default. --require-wheel makes it fatal; that is what CI should use.
   if ! "${py_own[@]}" -m pip install --quiet --no-input --disable-pip-version-check \
-        "$WHEEL_PKG" >/dev/null 2>&1; then
+        "${WHEEL_PKG}${WHEEL_VERSION:+==$WHEEL_VERSION}" >/dev/null 2>&1; then
     (( WHEEL_REQUIRED )) && die "cannot install '$WHEEL_PKG' into the sysroot"
     warn "cannot install '$WHEEL_PKG' (offline?) — wheel support UNVERIFIED"
     warn "  re-run with --require-wheel where it must be proven"
