@@ -19,9 +19,12 @@ compared at run time; no expected output is stored ([CHARTER I5](rebuild/CHARTER
 
 `Lib/test` is the north-star metric (CHARTER I6). It may not regress.
 The fraction above is the last `make -C verify metric` record (2026-11-07,
-see `rebuild/STATUS.md`). The residual 13 non-passes are decided design
-deltas, an oracle-side timeout, an oracle-unstable coin flip, and one
-runtime-measured jitter line — none a compiler defect.
+see `rebuild/STATUS.md`). The residual is 14 non-clean files: 13 fail the
+pass rate (2 decided design deltas, an oracle-side timeout, one
+measurement-line `STDOUT_DIFFERS` that is the one possible real divergence,
+and 9 oracle-unstable coin-flips) plus 1 file (`test_frame`) that passes the
+rate but is non-clean on a `STDERR_DIFFERS`-only diff. None is a compiler
+defect.
 
 Python frames (C1b): compiled functions, the module body, and class bodies
 push `_PyInterpreterFrame` on the thread datastack, so `locals()` /

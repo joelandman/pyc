@@ -168,8 +168,7 @@ matmul falls back to the real CPython generator.
   frame instead of emitting a nested function. Until then the fallback is
   correct (correctness > perf, per the A3 contract), and the retained
   correctness fixes mean a later effort can enable this safely.
-</newString>
-<parameter=oldString>
+
 **Corpus:** language + gaps + concurrency is **869/869 = 100%** impactful
 (867 byte-identical; 2 non-impactful `STDERR_DIFFERS`), unchanged from the
 pre-fusion gate. `genexpr_fusion_builtin.py` lost its `len()`-over-a-generator
@@ -781,16 +780,21 @@ lists) are closed in [FUSION_RUNTIME_FINDING.md](FUSION_RUNTIME_FINDING.md).
   ~67s under CPython and ~66s under pyc on this 32-core box (measured
   2026-11-07, both exit 0, `OK (skipped=4)`), which straddles the 30s + 60s
   budget on the 4-core runner. Not a hang.
-  (4) **B4 — the I6 ceiling is now stated.** Of the 14 non-passing files:
-  2 are the accepted static-libpython inspection deltas (above, plus
-  `test_sys`), 2 are wall-clock budget artifacts (`test_runpy` oracle side;
-  `test_signal` fixed in (3)), and 10 are `ORACLE_UNSTABLE` programs that
+  (4) **B4 — the I6 ceiling is now stated.** Of the 14 non-clean files
+  (13 that fail the pass rate, plus `test_frame` which passes the rate but
+  is non-clean on a `STDERR_DIFFERS`-only diff): 2 are the accepted
+  static-libpython inspection deltas (above, plus `test_sys`, both
+  `EXIT_DIFFERS`); 1 is an oracle-side timeout (test_runpy — the *oracle*
+  does not finish within the 600 s longrunning budget while the subject
+  exits 0); 1 is a measurement-line `STDOUT_DIFFERS` that is the one
+  possible real divergence (test_signal, wall-clock bound, added to the
+  longrunning group in (3)); and 9 are `ORACLE_UNSTABLE` programs that
   print a coin flip — pids, ports, unseeded `random`, temp paths, thread
-  order (`test_fork1`, `test_imaplib`, `test_logging`, `test_pty`,
-  `test_socketserver`, `test_sort`, `test_ssl`, `test_thread`,
-  `test_threading`, `test_zipimport_support`). I5a counts those against the
-  rate on purpose; they cannot be compiler-fixed without violating the
-  contract, so the published number has a ceiling below 100%.
+  order (`test_fork1`, `test_imaplib`, `test_pty`, `test_socketserver`,
+  `test_sort`, `test_ssl`, `test_thread`, `test_threading`,
+  `test_zipimport_support`). I5a counts those against the rate on purpose;
+  they cannot be compiler-fixed without violating the contract, so the
+  published number has a ceiling below 100%.
   (5) **B5 verified — release publishing is healthy.** `pack-pyc` and
   `metric` nightlies green four consecutive days (2026-11-04…07) and both
   assets re-uploaded 2026-11-07 (`pyc-linux-x86_64.tar.xz` 626 KB,

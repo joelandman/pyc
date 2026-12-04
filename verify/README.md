@@ -33,6 +33,18 @@ stays green forever while the gap to real Python never narrows.
 ./verify/measure_compare.py --baseline b.json --current out.json
 ```
 
+> **The I6 gate is defined at `-O0`.** Run the metric with `--pyc-flag=-O0`
+> (the `metric` Makefile target and CI `metric.yml` do this by hand; the default
+> `--pyc-flag` is `[]`, i.e. pyc's unflagged build). A bare
+> `./verify/measure_run.py --libtest` with no `-O` flag compiles at pyc's
+> default optimisation, which is dramatically slower on large files —
+> `Lib/test/test_ssl.py` (5737 lines) **times out and reports `DID_NOT_COMPILE`**
+> under that default (>4 min) even though it is clean at `-O0` (~50 s). That is a
+> compile-default-flag artifact, not a correctness regression, but it is an easy
+> misread. Any comparison that is meant to reproduce the published I6 number must
+> pass `--pyc-flag=-O0`, because baselines are keyed to the flags they were
+> recorded under (`compiler/baseline-libtest.json` is `-O0`).
+
 Two programs, and the split is the point. `measure_run.py` **measures** and
 writes down what it saw. `measure_compare.py` **compares** two of those
 records. Nothing in the measuring half forms an opinion about what a
