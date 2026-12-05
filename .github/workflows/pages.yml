@@ -13,8 +13,9 @@
 name: Pages
 
 on:
-  push:
-    branches: [3.14.7]
+  # Deliberately manual-only: enabling the `push` trigger would fire the
+  # deploy job on every push and fail until Pages is enabled for this branch.
+  # Dispatch this workflow to deploy once Pages is turned on.
   workflow_dispatch:
 
 # Build only needs to read sources; Pages write is granted per-job below.
