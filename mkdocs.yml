@@ -1,0 +1,43 @@
+site_name: pyc
+site_description: >-
+  pyc compiles Python into native, self-contained Tier-1 binaries that match
+  CPython.
+site_url: https://joelandman.github.io/pyc/
+repo_url: https://github.com/joelandman/pyc
+repo_name: joelandman/pyc
+edit_uri: edit/devel/docs/
+
+theme:
+  name: material
+  custom_dir: overrides
+  features:
+    - navigation.instant
+    - navigation.top
+    - navigation.tracking
+    - content.code.copy
+    - toc.follow
+    - header.skip
+  palette:
+    - scheme: default
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/weather-night
+        name: Dark mode
+    - scheme: slate
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/weather-sunny
+        name: Light mode
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.superfences
+
+plugins:
+  - search
