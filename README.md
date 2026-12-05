@@ -189,4 +189,5 @@ Flow: target `ast.parse` → JSON → generated `pyc::ast` → SSA IR → LLVM I
 
 ## License
 
-Apache License 2.0 — see [LICENSE](LICENSE).
+Dual-licensed, like CPython 3.14+: either the Python Software Foundation
+License Version 2 *or* the Zero-Clause BSD License — see [LICENSE](LICENSE).
