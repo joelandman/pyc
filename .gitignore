@@ -3,6 +3,7 @@ build_debug/
 build_asan/
 /pyc
 /compiler/tools/pyc
+/site/
 
 a.out
 a.out.*
