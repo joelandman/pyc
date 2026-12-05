@@ -9,6 +9,7 @@ edit_uri: edit/devel/docs/
 
 theme:
   name: material
+  custom_dir: overrides
   features:
     - navigation.instant
     - navigation.top
