@@ -5,7 +5,7 @@ matching CPython at runtime. No `libpython` to ship, no runtime to bundle.
 
 <a class="md-button md-button--primary" href="#what-it-does">How it works</a>
 <a class="md-button" href="https://github.com/joelandman/pyc/blob/devel/USAGE.md">Quick start</a>
-<a class="md-button" href="{{ repo_url }}">On GitHub</a>
+<a class="md-button" href="https://github.com/joelandman/pyc">On GitHub</a>
 
 ---
 
