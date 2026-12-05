@@ -455,6 +455,78 @@ ldd wheel | grep -i libpython                       # -> (nothing)
 Verified end to end in CI on every push (numpy import, output equal to the
 sysroot CPython, no libpython `DT_NEEDED`).
 
+### 8.1 Full-app example: compiling glances
+
+The numpy example above is the whole model. Compiling a multi-module
+application just means the "third-party package" is an app and its
+dependencies instead of one import: glances itself, `psutil` (a C extension),
+`packaging`, `defusedxml`. You **generate** the sysroot this binary links
+against — you don't ship a full sysroot. The copy below is produced on demand
+from the pristine published sysroot; only that copy plus the binary travel
+together:
+
+```bash
+# 1. generate the sysroot copy: clone the pristine sysroot and repoint its
+#    manifest at the copy (the primary stays pristine). This is the only
+#    setup a fresh machine needs to reproduce the binary.
+SRC=$HOME/opt/py-sysroots/cp314-3.14.7-tier1
+DST=$SRC-glances
+cp -a "$SRC" "$DST"
+sed -i "s|$SRC|$DST|g" "$DST/pyc-sysroot.json"
+
+# 2. install the app (and its deps) into the copy's site-packages
+"$DST/bin/python3.14" -m pip install glances
+
+# 3. an entry point identical in shape to /usr/bin/glances
+cat > entry.py <<'PY'
+import re
+import sys
+from glances import main
+if __name__ == "__main__":
+    sys.argv[0] = re.sub(r"(-script\.pyw|\.exe)?$", "", sys.argv[0])
+    sys.exit(main())
+PY
+
+# 4. compile against the generated copy
+export PYC_SYSROOT="$DST"
+pyc entry.py -o glances.x
+```
+
+Result (`glances.x`, ~32 MB) is a single-file binary:
+
+```bash
+$ ldd glances.x | grep -i libpython        # -> (nothing): libpython is static
+$ glances.x --version
+   Glances version: 5.0.0
+   Glances API version: 5
+   PsUtil version: 7.2.2
+```
+
+`glances.x` with no args launches the standalone TUI — it needs a TTY, exactly
+as the original does (a non-interactive smoke test is `--version`).
+
+Runtime contract (verified):
+
+- No env vars, runs from any directory.
+- `libpython` is statically linked — no `DT_NEEDED`. The only thing outside
+  the binary is the sysroot copy `pyc` was built against: it bakes the
+  compile-time sysroot path into the binary, and at run time it looks **next
+  to the executable, then that baked-in path** for `lib/python3.14` (the
+  stdlib) and the site-packages wheels. If the copy is missing it refuses
+  cleanly rather than guessing:
+
+  ```
+  $ glances.x --version         # after "$DST" is moved away
+  pyc: no Python 3.14 standard library found for this binary.
+    searched: next to the executable, then the compile-time sysroot .../glances
+    fix: copy the sysroot's lib/python3.14 next to the binary, or set PYTHONHOME
+  ```
+
+Notes: `argcomplete` is imported lazily (shell completion), not at import, so
+it can be left out of the copy. This is the documented way to ship an app with
+third-party C-extension wheels: one self-contained binary plus the sysroot copy
+it was built against.
+
 ---
 
 ## 9. Troubleshooting
