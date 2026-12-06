@@ -185,6 +185,7 @@ Flow: target `ast.parse` → JSON → generated `pyc::ast` → SSA IR → LLVM I
 - [rebuild/TRACING.md](rebuild/TRACING.md) — `--trace`, `--flamegraph`, `@region`
 - [compiler/README.md](compiler/README.md) — frontend / C-API notes
 - [verify/README.md](verify/README.md) — harness semantics
+- [performance.md](performance.md) — CPython vs pyc optimize sweep (`-O0`..`-O3`)
 - [AGENTS.md](AGENTS.md) — build/test for coding agents
 
 ## License

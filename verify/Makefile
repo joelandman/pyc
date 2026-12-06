@@ -44,7 +44,7 @@ else
 ORACLE_ARGS := --sysroot $(SYSROOT)
 endif
 
-.PHONY: fast verify metric accept hook clean perf perf-full
+.PHONY: fast verify metric accept hook clean perf perf-full perf-table
 
 ## Seconds. The developer inner loop: language corpus, fail only on a silent
 ## wrong answer. That check needs no baseline -- exit 0 with the wrong stdout
@@ -113,6 +113,28 @@ perf-full:
 	  $(ORACLE_ARGS)
 	@$(CURDIR)/perf_compare.py --current $(CURDIR)/perf-full.json \
 	  --baseline $(CURDIR)/perf/baseline.json || true
+
+PERF_TABLE_FLAGS ?= --levels "-O0 -O1 -O2 -O3" --runs 7
+## The optimize-sweep (performance-table) set. Heavy, deterministic programs --
+## one per class the table reports -- each sized so a single CPython run lands
+## in the ~60-180 s band. Unlike `perf`, this sweeps pyc across every
+## optimization level (-O0 .. -O3): one compile and --runs timed runs per side,
+## PER LEVEL, so it is the slow target. Like `metric`, it is report-only
+## (perf_compare is report-only here; alerts are warnings until run-to-run
+## variance is characterised), so the gate stays closed.
+##
+## It takes its own --levels (not PYCFLAGS / PERF_FLAGS): the sweep is the
+## point -- one column per level -- and the comparability key keys on the per
+## level compile flags. --json writes the record; --emit-table writes the
+## workloads x levels Markdown table (verify/perf-table.md) that this section of
+## the site embeds. --no-artifacts keeps it to the timing the table publishes.
+perf-table:
+	@$(CURDIR)/perf_run.py --set perf_table $(PERF_TABLE_FLAGS) \
+	  --json $(CURDIR)/perf-table.json --emit-table $(CURDIR)/perf-table.md \
+	  --no-artifacts $(ORACLE_ARGS)
+	@echo "  report-only (like metric): $(CURDIR)/perf-table.json"
+	@echo "  and $(CURDIR)/perf-table.md. Splice perf-table.md into"
+	@echo "  docs/performance.md between the PERF_TABLE markers to publish it."
 
 ## Pre-push hook: runs the fast gate, refuses a push that introduces a P0.
 hook:

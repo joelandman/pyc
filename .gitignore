@@ -23,6 +23,9 @@ perf-smoke.json
 perf-smoke-art/
 perf-full.json
 perf-full-art/
+verify/perf-table.json
+verify/perf-table.md
+verify/perf-table-artifacts/
 
 /c.err
 /c.out

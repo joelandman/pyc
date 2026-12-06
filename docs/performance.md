@@ -1,0 +1,117 @@
+# Performance
+
+Native binaries, CPython-matching: the question this page answers is *how
+much faster*. The table below is the answer, measured side by side — pyc
+against the same program under sysroot CPython, run on the same machine.
+
+There is one honesty clause in how the number is produced, and it is the whole
+point. **The oracle is CPython.** Every cell is a wall-clock measurement taken
+just now, not a prediction, and not a comparison against a stored baseline or a
+hand-written expectation (`CHARTER I5`, `I9`). A cell that reads slower than
+CPython is a slower cell, reported as one — the optimize sweep measures where
+`pyc` wins, where it is flat, and where it loses, and all three are shown.
+
+---
+
+### Optimize sweep — CPython vs pyc across `-O0`..`-O3`
+
+This is the table. Rows are workloads; the **CPython (s)** column is the
+reference (the oracle is the *same* program each level, so its median is the
+number the ratio divides by); each `-O<n>` column shows pyc's median wall-clock
+and its speedup over CPython on that level.
+
+| workload | class | CPython (s) | O0 | O1 | O2 | O3 |
+| --- | --- | --- | --- | --- | --- | --- |
+| **pidigits** | numeric | 96 | 84s · 1.14× | 85s · 1.13× | 89s · 1.08× | 85s · 1.13× |
+| **matmul** | numeric | 127 | 114s · 1.12× | 108s · 1.11× | 105s · 1.15× | 105s · 1.13× |
+| **spectralnorm** | numeric | 92 | 82s · 1.12× | 86s · 1.06× | 86s · 1.06× | 84s · 1.10× |
+| **nqueens** | pure-python | 64 | 58s · 1.10× | 55s · 1.16× | 57s · 1.12× | 55s · 1.16× |
+| **ast_parse** | pure-python | 68 | 73s · 0.94× | 73s · 0.94× | 73s · 0.93× | 72s · 0.95× |
+| **decimal_pi** | c-bound | 141 | 141s · 1.00× | 141s · 1.00× | 141s · 1.00× | 141s · 1.00× |
+
+[PERF_TABLE:END]
+
+---
+
+### How the table is measured
+
+Every number in the table is the **median of 7 timed runs** (odd, so the median
+is a real sample, not an average of two) per side, with one warm-up run
+discarded. Each side is a whole-process wall clock — startup included, on
+**both** sides, so it is a fair apples-to-apples. pyc is compiled once per
+optimization level; the level's flags enter the measurement, so the `-O0`
+column really was built with `-O0` and the `-O3` column with `-O3`.
+
+Three things make the column-to-column comparison sound:
+
+1. **Same machine, both sides.** pyc and CPython run on the same box, back to
+   back, alternating runs. A machine-invariant quantity — the speedup ratio —
+   is what the table publishes, not an absolute time that depends on which
+   CPU happened to be warm.
+2. **Same interpreter, both sides.** The oracle is the *sysroot* CPython that
+   `pyc` actually embeds (`--sysroot`), never whatever `python3` happens to be
+   on `PATH`. Compiling against one Python and comparing to another measures
+   two different installations.
+3. **Same program, both sides.** No expected output is stored. The two sides
+   are also cross-checked against each other: if pyc's stdout or exit status
+   diverges from CPython's on a workload, it is flagged `MISMATCH`, because a
+   timing comparison over a *wrong* program is a coin flip (`CHARTER I9`). A
+   speedup over a wrong answer is not a speedup.
+
+The record (JSON) for the whole run — pyc binary, oracle version, host, git
+revision, and every per-level stat — is written alongside the table; the table
+is the human-readable slice of that record.
+
+### The workloads
+
+Six deterministic programs, one per performance class the sweep distinguishes:
+
+| Workload | Class | What it exercises |
+|---|---|---|
+| `pidigits` | numeric | Big-integer arithmetic, growing operands (the spigot produces one more digit per step). The unboxing target |
+| `matmul` | numeric | Type-stable float triple loop; the cost-dominating inner loop where narrowing pays |
+| `spectralnorm` | numeric | Repeated `O(N²)` float passes; the call/float loop |
+| `nqueens` | pure-python | Bitmask backtracking; call depth and combinatorial branching |
+| `ast_parse` | pure-python | `ast.parse` of generated source; every AST node is a constructor call, so native dispatch is the win |
+| `decimal_pi` | c-bound | `decimal` (C `_decimal`) Chudnovsky series; the honest floor pyc is compared against the C runtime |
+
+A workload is a real program with a **pinned, deterministic input** — fixed
+constants in the source, or input built in memory from fixed patterns. No
+workload reads the clock, uses unseeded randomness, or touches the network: a
+nondeterministic program is a coin flip in a trend line, and a coin flip is how
+a compiler earns a wrong reputation (`CHARTER I5`, `I9`).
+
+### Sizing
+
+Each workload is sized so that **a single CPython run lands in the ~60–180 s
+band** (target ~120 s). That is large enough that process startup is a small
+fraction of the measurement, and the per-level difference between pyc and
+CPython is well above the run-to-run noise floor. They are a separate set from
+the fast smoke/full perf sets — kept out of their baselines and variance model,
+which were characterised at one-to-two seconds.
+
+### Options and links
+
+| What | Where |
+|---|---|
+| Benchmark runner (per-level sweep + table emitter) | [`verify/perf_run.py`](https://github.com/joelandman/pyc/blob/devel/verify/perf_run.py) |
+| Workload set registry | [`verify/perf.py`](https://github.com/joelandman/pyc/blob/devel/verify/perf.py) |
+| Run/load/compare perf records | [`verify/perf_compare.py`](https://github.com/joelandman/pyc/blob/devel/verify/perf_compare.py) |
+| Perf workloads (this table) | [`verify/perf/table/`](https://github.com/joelandman/pyc/blob/devel/verify/perf/table/) |
+| Makefile target | `make -C verify perf-table` (see [`verify/Makefile`](https://github.com/joelandman/pyc/blob/devel/verify/Makefile)) |
+
+**Compile options.** The sweep sweeps pyc's optimization level, `-O0`..`-O3`
+(the four the compiler supports). The level is passed to `pyc` as its own flag
+(`-O0`, …, `-O3`), exactly as a user would invoke the compiler; the column is
+the build that flag produced.
+
+**Run options.** `make -C verify perf-table` passes `--levels "-O0 -O1 -O2
+-O3" --runs 7` to `verify/perf_run.py`, with `--json` for the record and
+`--emit-table` for the Markdown above. It is report-only (like `make metric`):
+it never gates on the table, because the alerts are warnings until run-to-run
+variance is characterised. The per-workload compile/run timeouts, the oracle,
+and the artifacts directory are all explicit flags on that command.
+
+<sub>Measured against CPython 3.14.7 on this machine. Re-run
+`make -C verify perf-table` for the current numbers — the table here is spliced
+from that command's output.</sub>

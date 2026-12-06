@@ -63,6 +63,22 @@ Progress is reported as a pass rate over CPython's own `Lib/test`:
   not masked. See [`STATUS.md`](https://github.com/joelandman/pyc/blob/devel/rebuild/STATUS.md)
   for the current accounting.
 
+## How pyc performs
+
+| workload | class | CPython (s) | O0 | O1 | O2 | O3 |
+| --- | --- | --- | --- | --- | --- | --- |
+| **pidigits** | numeric | 96 | 84s · 1.14× | 85s · 1.13× | 89s · 1.08× | 85s · 1.13× |
+| **matmul** | numeric | 127 | 114s · 1.12× | 108s · 1.11× | 105s · 1.15× | 105s · 1.13× |
+| **spectralnorm** | numeric | 92 | 82s · 1.12× | 86s · 1.06× | 86s · 1.06× | 84s · 1.10× |
+| **nqueens** | pure-python | 64 | 58s · 1.10× | 55s · 1.16× | 57s · 1.12× | 55s · 1.16× |
+| **ast_parse** | pure-python | 68 | 73s · 0.94× | 73s · 0.94× | 73s · 0.93× | 72s · 0.95× |
+| **decimal_pi** | c-bound | 141 | 141s · 1.00× | 141s · 1.00× | 141s · 1.00× | 141s · 1.00× |
+
+[PERF_TABLE:END]
+
+The full picture — how every number is measured, the workloads, and the
+compile/run options — is at [Performance](performance.md).
+
 ## MVP gates
 
 Release readiness is six measurable gates, all green:

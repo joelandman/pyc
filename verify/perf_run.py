@@ -24,6 +24,15 @@ Per workload:
     and an SVG flamegraph (TRACING.md). Artifacts are measurements, not
     correctness evidence: the traced/flame runs are not in the timed set.
 
+Optimization-level sweep (--levels): pass two or more levels (e.g.
+--levels "-O0 -O1 -O2 -O3") to compile each workload once per level and
+record a per-level stats map instead of a single result. The record schema
+is unchanged (pyc-perf/1); the per-level data sits under rec["sweep"]
+and rec["levels"]. --emit-table writes the workloads x levels performance
+table (markdown, each cell a measured median) to the given .md path, so the
+make target can splice it into the docs page and README. pyc only supports
+-O0 .. -O3; an out-of-range level is a configuration error (exit 2).
+
 Exit codes: 0 all workloads clean; 1 JSON written but at least one workload
 flagged (DID_NOT_COMPILE / RUN_FAILED / MISMATCH / ALL_TIMED_OUT); 2
 configuration error, no JSON.
@@ -143,34 +152,40 @@ class Runner:
         if not self.quiet:
             print(*a)
 
-    def compile(self, src: Path, out: Path, extra: list[str]) -> dict:
+    def compile(self, src: Path, out: Path, extra: list[str],
+                flags: tuple[str, ...]) -> dict:
         env = child_env()
         t0 = time.perf_counter()
         p = subprocess.run([str(self.pyc), str(src), "-o", str(out),
-                            *self.pyc_flags, *extra],
+                            *flags, *extra],
                            capture_output=True, text=True,
                            timeout=self.compile_timeout, env=env)
         el = time.perf_counter() - t0
         return {"ok": p.returncode == 0, "elapsed": el,
                 "stderr": p.stderr[-400:] if p.returncode else ""}
 
-    def workload(self, w: perf_mod.Workload) -> dict:
+    def time_one_level(self, w: perf_mod.Workload,
+                       level_flags: tuple[str, ...]) -> dict:
+        """Compile w once at a single optimization level; 1 warm-up + ``runs``
+        timed runs per side (alternated); median + p25/p75; one --trace and
+        one --flamegraph artifact. Returns the level's stats dict (status,
+        pyc, oracle, speedup, mismatch, artifacts, ...). Shared by the
+        single-level path (``workload``) and the optimize-sweep
+        (``workload_levels``) so both sides measure identically.
+
+        ``level_flags`` is the list passed to ``pyc`` for this level's build
+        (e.g. ("--O2",)); the record stores it so perf_compare can key on it.
+        """
         cwd = Path(tempfile.mkdtemp(prefix=f"pyc-perf-{w.name}-"))
         env = child_env()
         env["TMPDIR"] = env["TEMP"] = env["TMP"] = str(cwd)
-        record = {
-            "name": w.name, "cls": w.cls, "path": w.relpath,
-            "argv": list(w.argv), "timeout": w.timeout,
-            "content_sha": w.content_sha,
-            "flags": list(self.pyc_flags),
-        }
         plain = self.build / f"{w.name}"
-        c = self.compile(w.path, plain, [])
-        record["compile_s"] = c["elapsed"]
+        c = self.compile(w.path, plain, [], level_flags)
+        entry = {"level": level_flags[0], "compile_s": c["elapsed"]}
         if not c["ok"]:
-            record.update(status="DID_NOT_COMPILE", compile_err=c["stderr"])
+            entry.update(status="DID_NOT_COMPILE", compile_err=c["stderr"])
             self._log(f"  {BOLD}{w.name}{RST} {RED}DID_NOT_COMPILE{RST}")
-            return record
+            return entry
 
         sides = {"pyc": [str(plain), *w.argv],
                  "oracle": [str(self.oracle), str(w.path), *w.argv]}
@@ -178,10 +193,10 @@ class Runner:
             r = _timed_run(sides[side], cwd=cwd, env=env,
                            timeout=w.timeout * 2)  # warmup may hit a cold cache
             if r["timed_out"] or r["exit"] != 0:
-                record.update(status="RUN_FAILED",
-                              fail=f"{side} warmup exit={r['exit']} "
-                                   f"timeout={r['timed_out']}")
-                return record
+                entry.update(status="RUN_FAILED",
+                             fail=f"{side} warmup exit={r['exit']} "
+                                  f"timeout={r['timed_out']}")
+                return entry
 
         samples: dict[str, list[float]] = {"pyc": [], "oracle": []}
         timeouts: dict[str, int] = {"pyc": 0, "oracle": 0}
@@ -212,44 +227,70 @@ class Runner:
         sp = stat("pyc")
         so = stat("oracle")
         if not sp["times"] or not so["times"]:
-            record.update(status="ALL_TIMED_OUT", pyc=sp, oracle=so)
+            entry.update(status="ALL_TIMED_OUT", pyc=sp, oracle=so)
             self._log(f"  {BOLD}{w.name}{RST} {YEL}ALL_TIMED_OUT{RST}")
-            return record
+            return entry
         speedup = so["median"] / sp["median"]
         mismatch = (sp["exit"] != so["exit"] or
                     last["pyc"]["stdout"] != last["oracle"]["stdout"])
-        record.update(pyc=sp, oracle=so, speedup=round(speedup, 3),
-                      mismatch=mismatch,
-                      status="MISMATCH" if mismatch else "OK")
+        entry.update(pyc=sp, oracle=so, speedup=round(speedup, 3),
+                     mismatch=mismatch,
+                     status="MISMATCH" if mismatch else "OK")
 
         art: dict[str, str] = {}
         if self.artifacts_dir is not None:
             ad = self.artifacts_dir / w.name
             ad.mkdir(parents=True, exist_ok=True)
             instr = self.build / f"{w.name}.instr"
-            ci = self.compile(w.path, instr, ["--trace", "--flamegraph"])
+            ci = self.compile(w.path, instr, ["--trace", "--flamegraph"],
+                              level_flags)
             if ci["ok"]:
                 te = dict(env)
                 te["PYC_TRACE"] = str(ad / f"{w.name}.trace.ndjson")
                 r = _timed_run([str(instr), *w.argv], cwd=cwd, env=te,
                                timeout=w.timeout)
-                if not r["timed_out"] and (ad / f"{w.name}.trace.ndjson").exists():
+                if (not r["timed_out"]
+                        and (ad / f"{w.name}.trace.ndjson").exists()):
                     art["trace"] = f"{w.name}/{w.name}.trace.ndjson"
                 fe = dict(env)
                 fe["PYC_FLAMEGRAPH"] = str(ad / f"{w.name}.flame.svg")
                 r = _timed_run([str(instr), *w.argv], cwd=cwd, env=fe,
                                timeout=w.timeout)
-                if not r["timed_out"] and (ad / f"{w.name}.flame.svg").exists():
+                if (not r["timed_out"]
+                        and (ad / f"{w.name}.flame.svg").exists()):
                     art["flame"] = f"{w.name}/{w.name}.flame.svg"
-            record["compile_instr_s"] = ci["elapsed"]
-        record["artifacts"] = art
+            entry["compile_instr_s"] = ci["elapsed"]
+        entry["artifacts"] = art
 
         flag = f" {RED}MISMATCH{RST}" if mismatch else ""
         self._log(f"  {BOLD}{w.name:<14}{RST} {w.cls:<12} "
                   f"{so['median']:>9.3f}s {sp['median']:>9.3f}s  "
                   f"{BOLD}{speedup:6.2f}x{RST}"
                   f" {DIM}p25-p75 {sp['p25']:.3f}-{sp['p75']:.3f}{RST}{flag}")
-        return record
+        return entry
+
+    def workload(self, w: perf_mod.Workload) -> dict:
+        """Single-level compatibility entry point: the record shape is the
+        original per-workload dict, so perf_compare and the existing CI gate
+        consume a sweep record unchanged when --levels is a single value."""
+        entry = self.time_one_level(w, self.pyc_flags)
+        rec = {"name": w.name, "cls": w.cls, "path": w.relpath,
+               "argv": list(w.argv), "timeout": w.timeout,
+               "content_sha": w.content_sha,
+               "flags": list(self.pyc_flags)}
+        rec.update(entry)
+        return rec
+
+    def workload_levels(self, w: perf_mod.Workload,
+                        levels: tuple[str, ...]) -> dict:
+        """Sweep entry point: one dict per workload carrying a per-level stats
+        map (level -> time_one_level). No record-level stats, so a multi-level
+        sweep cannot be mistaken for a single-level perf_compare record."""
+        return {"name": w.name, "cls": w.cls, "path": w.relpath,
+                "argv": list(w.argv), "timeout": w.timeout,
+                "content_sha": w.content_sha,
+                "levels": {lvl: self.time_one_level(w, (lvl,))
+                           for lvl in levels}}
 
     def close(self) -> None:
         import shutil
@@ -292,6 +333,93 @@ def report(rec: dict) -> int:
     return 0
 
 
+def fmt_sec(x: float | None) -> str:
+    """One fixed-width cell: a time, or an em dash when there was none."""
+    return "\u2014" if x is None else f"{x:.0f}"
+
+
+def emit_table(rec: dict) -> str:
+    """The workloads x levels performance table (CHARTER I9 -- every cell is a
+    measured median, not a prediction). Rows are workloads; columns are the
+    optimization levels. The CPython column is the reference (the oracle is the
+    same program each level, so its median is the baseline the ratio divides
+    by); each level cell shows pyc's median wall-clock and its speedup vs that
+    reference. A workload that did not compile at a level shows an em dash.
+
+    This is plain Markdown, so it drops straight into a docs page and renders
+    on GitHub Pages; the make target splices it into the markers there.
+    """
+    levels = rec["levels"]
+    workloads = rec["sweep"]["workloads"]
+    header = "| workload | class | CPython (s) | "
+    header += " | ".join(f"{lvl.lstrip('-')}" for lvl in levels) + " |"
+    sep = "| --- | --- | --- |" + " --- |" * len(levels)
+    rows = [header, sep]
+    for w in workloads:
+        per = w["levels"]
+        ref = None
+        for lvl in levels:
+            entry = per.get(lvl, {})
+            if entry.get("status") == "OK":
+                ref = entry["oracle"]["median"]
+                break
+        cells = []
+        for lvl in levels:
+            entry = per.get(lvl, {})
+            if entry.get("status") != "OK":
+                cells.append("\u2014")
+                continue
+            pyc = entry["pyc"]["median"]
+            speedup = entry["speedup"]
+            cells.append(f"{fmt_sec(pyc)}s \u00b7 {speedup:.2f}\u00d7")
+        rows.append(
+            f"| **{w['name']}** | {w['cls']} | {fmt_sec(ref)} | "
+            + " | ".join(cells) + " |")
+    return "\n".join(rows)
+
+
+def report_sweep(rec: dict) -> int:
+    """Console table for a multi-level sweep: one line per workload per level,
+    so each optimization level's pyc wall-clock and speedup read down its own
+    column. Returns the process exit code (1 if any level of any workload was
+    flagged)."""
+    levels = rec["levels"]
+    workloads = rec["sweep"]["workloads"]
+    print()
+    print(f"{BOLD}real-world performance (sweep){RST}  "
+          f"{DIM}schema {SCHEMA}, levels {' '.join(levels)}{RST}")
+    print(f"  pyc    {rec['pyc']['binary']}")
+    print(f"  oracle {rec['oracle']['path']}  {rec['oracle']['version']}")
+    print(f"  host   {rec['host']['class']}/{rec['host']['name']} "
+          f"{DIM}git {rec['git']['sha'][:10] if rec['git']['sha'] else '?'}{RST}")
+    print()
+    n_bad = 0
+    for w in workloads:
+        per = w["levels"]
+        print(f"{BOLD}{w['name']:<14}{RST} {DIM}{w['cls']:<12}{RST}")
+        for lvl in levels:
+            entry = per.get(lvl, {})
+            status = entry.get("status")
+            if status != "OK":
+                n_bad += 1
+                detail = entry.get("compile_err", entry.get("fail", ""))
+                print(f"    {DIM}{lvl:>4}{RST}  {RED}{status}{RST} "
+                      f"{DIM}{detail[-100:] or ''}{RST}")
+                continue
+            sp, so = entry["pyc"]["median"], entry["oracle"]["median"]
+            speedup = entry["speedup"]
+            mark = f" {RED}MISMATCH{RST}" if entry["mismatch"] else ""
+            print(f"    {DIM}{lvl:>4}{RST}  {so:>9.3f}s {sp:>9.3f}s  "
+                  f"{BOLD}{speedup:6.2f}x{RST}{mark}")
+    if rec.get("artifacts_dir"):
+        print(f"\n  artifacts  {rec['artifacts_dir']}")
+    print()
+    if n_bad:
+        print(f"  {RED}{n_bad} (workload, level) pairs flagged{RST}")
+        return 1
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -302,6 +430,12 @@ def main() -> int:
     ap.add_argument("--pyc-flag", action="append", default=None,
                     help="compile flag for the timed build (repeatable; "
                          "default -O2). These enter the comparability key.")
+    ap.add_argument("--levels", default=None,
+                    help="optimization levels to sweep, as a space-separated "
+                         "quoted string (e.g. -O0 -O1 -O2 -O3). Default: the "
+                         "single pyc flag, i.e. one column. Pass >=2 levels "
+                         "to emit a per-level performance-table record. pyc "
+                         "only supports -O0 .. -O3.")
     ap.add_argument("--runs", type=int, default=7,
                     help="timed runs per side (default 7; odd, so the median "
                          "is a real sample)")
@@ -313,6 +447,9 @@ def main() -> int:
     ap.add_argument("--no-artifacts", action="store_true",
                     help="skip the --trace/--flamegraph builds and runs")
     ap.add_argument("--json", type=Path, default=None)
+    ap.add_argument("--emit-table", type=Path, default=None,
+                    help="write the workloads x levels performance table to "
+                         "this .md path (multi-level sweeps only)")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()
 
@@ -321,6 +458,19 @@ def main() -> int:
     # key drifted (caught on the first make-perf run). The default is
     # applied here instead, where it cannot be appended to.
     pyc_flags = tuple(args.pyc_flag) if args.pyc_flag else ("-O2",)
+
+    # The comparability key keys on exactly the flags the timed build used.
+    # For a single-level run that is the pyc flag (default -O2); for a sweep
+    # it is each optimization level, one build per column. --levels is a
+    # space-separated quoted string (argparse cannot otherwise take -O0).
+    levels = tuple(args.levels.split()) if args.levels else pyc_flags
+    if len(levels) > 1:
+        for lvl in levels:
+            if lvl not in ("-O0", "-O1", "-O2", "-O3"):
+                print(f"error: unsupported optimization level '{lvl}'; "
+                      "pyc supports -O0 .. -O3", file=sys.stderr)
+                return 2
+    n_levels = len(levels)
 
     pyc = args.pyc or find_pyc()
     if pyc is None:
@@ -365,11 +515,20 @@ def main() -> int:
                     compile_timeout=args.compile_timeout,
                     quiet=args.quiet)
     if not args.quiet:
-        print(f"{BOLD}perf{RST} set={args.set} runs={args.runs} "
-              f"warmup={args.warmup} pyc={' '.join(pyc_flags)}")
+        header = (f"{BOLD}perf{RST} set={args.set} runs={args.runs} "
+                  f"warmup={args.warmup} pyc={' '.join(pyc_flags)}")
+        if n_levels > 1:
+            header += f"  {DIM}(sweep over levels: {' '.join(levels)}){RST}"
+        print(header)
     rec_workloads = []
     for w in workloads:
-        rec_workloads.append(runner.workload(w))
+        # Single-level -> the record-shape perf_compare consumes; multi-level
+        # -> a per-level stats map (a sweep is compared level by level, never
+        # as one flattened record).
+        if n_levels > 1:
+            rec_workloads.append(runner.workload_levels(w, levels))
+        else:
+            rec_workloads.append(runner.workload(w))
     runner.close()
     elapsed = time.perf_counter() - t_start
 
@@ -387,13 +546,26 @@ def main() -> int:
         "elapsed_s": round(elapsed, 1),
         "artifacts_dir": str(runner.artifacts_dir) if not args.no_artifacts
         and runner.artifacts_dir else None,
-        "workloads": rec_workloads,
     }
+    if n_levels > 1:
+        rec["levels"] = list(levels)
+        rec["sweep"] = {"workloads": rec_workloads}
+    else:
+        rec["workloads"] = rec_workloads
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps(rec, indent=2) + "\n")
         if not args.quiet:
             print(f"  record   {args.json}")
+
+    if n_levels > 1:
+        if args.emit_table:
+            table = emit_table(rec)
+            args.emit_table.parent.mkdir(parents=True, exist_ok=True)
+            args.emit_table.write_text(table + "\n")
+            if not args.quiet:
+                print(f"  table    {args.emit_table}")
+        return report_sweep(rec)
     return report(rec)
 
 

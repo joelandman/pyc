@@ -23,6 +23,10 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 WORKLOADS_DIR = Path(__file__).resolve().parent / "perf" / "workloads"
+# The optimize-sweep (performance-table) set: heavy, deterministic programs
+# sized so a single CPython run lands in the ~60-180 s band. Kept separate
+# from SMOKE/FULL so that set's baselines and variance model are untouched.
+TABLE_DIR = Path(__file__).resolve().parent / "perf" / "table"
 CORPROG = Path(__file__).resolve().parent / "corpus" / "programs"
 
 # Class names, as used in STATUS.md's table:
@@ -94,7 +98,27 @@ FULL: list[Workload] = SMOKE + [
              pinned_files=("verify/corpus/realapp/idna",)),
 ]
 
-SETS: dict[str, list[Workload]] = {"smoke": SMOKE, "full": FULL}
+# The optimize-sweep (performance-table) set. Six deterministic programs, one
+# per class the table reports: numeric (bigint / float-loop / type-stable
+# float), pure-python (combinatorial / call-dense parser), c-bound (decimal).
+# Each is sized so a single CPython run lands in the ~60-180 s band, and each
+# runs the same program under every optimization level (-O0..-O3) the sweep
+# measures. timeout=300 gives headroom over the 180 s band (the harness uses
+# the workload's timeout as the per-run budget, x2 for the warm-up).
+PERF_TABLE: list[Workload] = [
+    Workload("pidigits", NUMERIC, TABLE_DIR / "pidigits.py", timeout=300.0),
+    Workload("matmul", NUMERIC, TABLE_DIR / "matmul.py", timeout=300.0),
+    Workload("spectralnorm", NUMERIC, TABLE_DIR / "spectralnorm.py",
+             timeout=300.0),
+    Workload("nqueens", PURE_PYTHON, TABLE_DIR / "nqueens.py", timeout=300.0),
+    Workload("ast_parse", PURE_PYTHON, TABLE_DIR / "ast_parse.py",
+             timeout=300.0),
+    Workload("decimal_pi", C_BOUND, TABLE_DIR / "decimal_pi.py",
+             timeout=300.0),
+]
+
+SETS: dict[str, list[Workload]] = {"smoke": SMOKE, "full": FULL,
+                                    "perf_table": PERF_TABLE}
 
 
 def pin_hash(workloads: list[Workload]) -> str:
