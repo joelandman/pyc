@@ -146,10 +146,15 @@ PyObject* pyc_rt_class_prepare(PyObject* meta, PyObject* name,
 // The periodic check CPython's interpreter loop performs: run pending signal
 // handlers, and offer the GIL to any thread waiting for it. Called at every
 // loop head. Returns -1 if a handler raised, so Ctrl-C propagates.
+// pyc_rt_periodic_due owns the 2048 counter and does not run handlers.
+// 1 means this tick should publish then call pyc_rt_handle_pending.
+int pyc_rt_periodic_due(void);
 int pyc_rt_periodic(void);
 int pyc_rt_handle_pending(void);
 int pyc_rt_gil_release(void);
 int pyc_rt_gil_acquire(void);
+// 1 if another thread set the GIL drop-request bit. Does not drop the GIL.
+int pyc_rt_gil_drop_requested(void);
 // 1 if the GIL was dropped (another thread set the drop-request bit), 0 if
 // it stayed held. The request-only gate for GIL-free loop bodies.
 int pyc_rt_gil_maybe_release(void);

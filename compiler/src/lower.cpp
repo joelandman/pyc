@@ -289,15 +289,15 @@ private:
     std::map<std::string, ir::Value> live_i64_;
     std::map<std::string, std::pair<std::int64_t, std::int64_t>> int_bounds_;
     std::vector<std::optional<std::int64_t>> loop_trips_;
+    // Proved range of a `for i in range(...)` index. The for assigns that
+    // name, so the pre-loop bound is not put back when the scope ends: a
+    // const-range proof stays, and without one the name keeps no bound.
+    // loop_trips_ applies only while the body is lowered.
     struct RangeBoundScope {
         Lowerer& L;
-        std::string name;
-        std::optional<std::pair<std::int64_t, std::int64_t>> saved;
-        RangeBoundScope(Lowerer& l, std::string n, bool have,
+        RangeBoundScope(Lowerer& l, const std::string& name, bool have,
                         std::int64_t lo, std::int64_t hi, std::int64_t trip)
-            : L(l), name(std::move(n)) {
-            auto it = L.int_bounds_.find(name);
-            if (it != L.int_bounds_.end()) saved = it->second;
+            : L(l) {
             if (have) {
                 L.int_bounds_[name] = {lo, hi};
                 L.loop_trips_.push_back(trip);
@@ -308,8 +308,19 @@ private:
         }
         ~RangeBoundScope() {
             if (!L.loop_trips_.empty()) L.loop_trips_.pop_back();
-            if (saved) L.int_bounds_[name] = *saved;
-            else L.int_bounds_.erase(name);
+        }
+    };
+    // Boxed clone / deopt re-lowers the same statements and must not publish
+    // the bound map it mutates while doing that.
+    struct BoundSave {
+        Lowerer& L;
+        std::map<std::string, std::pair<std::int64_t, std::int64_t>> bounds;
+        std::vector<std::optional<std::int64_t>> trips;
+        explicit BoundSave(Lowerer& l)
+            : L(l), bounds(l.int_bounds_), trips(l.loop_trips_) {}
+        ~BoundSave() {
+            L.int_bounds_ = std::move(bounds);
+            L.loop_trips_ = std::move(trips);
         }
     };
     bool force_boxed_ints_ = false;
@@ -5915,6 +5926,18 @@ private:
         const Call& rc = std::get<Call>(n.iter->v);
         bool have_rb = const_range_bounds(rc, &rlo, &rhi, &rtrip);
         RangeBoundScope rbs{*this, tn.id, have_rb, rlo, rhi, rtrip};
+        // The range proof is real for this index only when the body does not
+        // assign it. Every other name the loop writes loses its pre-loop
+        // bound for the body and after the loop; nothing restores it.
+        std::set<std::string> body_w = all_writes(n.body);
+        std::set<std::string> else_w = all_writes(n.orelse);
+        const bool index_proof = have_rb && !body_w.count(tn.id);
+        if (!index_proof) body_w.insert(tn.id);
+        if (n.iter) {
+            for (const std::string& id : walrus_writes(*n.iter))
+                if (!(index_proof && id == tn.id)) body_w.insert(id);
+        }
+        drop_int_bounds(body_w);
         auto slot = locals_.find(tn.id);
         std::uint32_t boxed = 0;
         if (clone) {
@@ -6002,6 +6025,7 @@ private:
                 auto saved_live = live_i64_;
                 auto saved_fo = frame_owned_;
                 auto saved_own = owned_;
+                BoundSave keep_bounds{*this};
                 force_boxed_ints_ = true;
                 live_i64_.clear();
                 for (const stmt& s2 : n.body) if (!lower_stmt(s2)) return false;
@@ -6045,7 +6069,13 @@ private:
         if (!frame_owned_.empty()) frame_owned_.pop_back();
         emit_decref(it, iterloc);
         live_i64_ = live_at_pred;
+        // A bound installed while lowering the body is not true on the
+        // else path (the body may not have run) or after the loop.
+        drop_int_bounds(body_w);
+        drop_int_bounds(else_w);
         for (const stmt& s2 : n.orelse) if (!lower_stmt(s2)) return false;
+        drop_int_bounds(body_w);
+        drop_int_bounds(else_w);
         if (!terminated())
             emit(ir::Instr{ir::Op::Br, {}, std::nullopt, Ownership::NotAnObject,
                            "", after, 0, SourceLoc{}, std::nullopt});
@@ -6064,6 +6094,18 @@ private:
     bool lower_for_over_iter(ir::Value it, const For& n, std::uint32_t after) {
         const Name* tn = n.target ? std::get_if<Name>(&n.target->v) : nullptr;
         std::string skip = tn ? tn->id : std::string{};
+        std::set<std::string> body_w = all_writes(n.body);
+        std::set<std::string> else_w = all_writes(n.orelse);
+        if (n.target) {
+            std::vector<std::string> tnames;
+            collect_target_names(*n.target, tnames);
+            body_w.insert(tnames.begin(), tnames.end());
+        }
+        if (n.iter)
+            for (const std::string& id : walrus_writes(*n.iter)) body_w.insert(id);
+        // No range proof for this index. The pre-loop bound does not
+        // describe the target, or any other name the loop writes.
+        drop_int_bounds(body_w);
         // Same line attribution as the range path: check/setup/exit on the
         // iterable's line, break and after-exit edges line-less.
         const SourceLoc iterloc = expr_loc(*n.iter);
@@ -6114,7 +6156,11 @@ private:
         if (!frame_owned_.empty()) frame_owned_.pop_back();
         emit_decref(it, iterloc);
         live_i64_ = live_at_pred;
+        drop_int_bounds(body_w);
+        drop_int_bounds(else_w);
         for (const stmt& s2 : n.orelse) if (!lower_stmt(s2)) return false;
+        drop_int_bounds(body_w);
+        drop_int_bounds(else_w);
         if (!terminated())
             emit(ir::Instr{ir::Op::Br, {}, std::nullopt, Ownership::NotAnObject,
                            "", after, 0, SourceLoc{}, std::nullopt});
@@ -6152,10 +6198,22 @@ private:
         return true;
     }
 
+    void drop_int_bounds(const std::set<std::string>& names) {
+        for (const std::string& nm : names) int_bounds_.erase(nm);
+    }
+
     bool lower_while(const While& n) {
         auto outer_live = live_i64_;
         std::set<std::string> test_reads = nested_reads_expr(*n.test);
         std::set<std::string> test_walrus = walrus_writes(*n.test);
+        // `i = 0` records {0,0}. An augassign in the body updates the SSA
+        // value and not that bound, so a later `i * i` was proved to fit
+        // and emitted `mul nsw` with no overflow edge. A pre-loop proof
+        // does not describe a name this loop writes, inside or after it.
+        std::set<std::string> body_w = all_writes(n.body);
+        std::set<std::string> else_w = all_writes(n.orelse);
+        body_w.insert(test_walrus.begin(), test_walrus.end());
+        drop_int_bounds(body_w);
         // CPython attributes the while's check and natural exit to the
         // CONDITION's line; break/continue carry their own (finish_jump's
         // GIL acquire is CPython's line-carrying NOP), the break and
@@ -6220,7 +6278,11 @@ private:
 
         set_block(done);
         live_i64_ = live_at_pred;
+        drop_int_bounds(body_w);
+        drop_int_bounds(else_w);
         for (const stmt& s2 : n.orelse) if (!lower_stmt(s2)) return false;
+        drop_int_bounds(body_w);
+        drop_int_bounds(else_w);
         if (!terminated())
             emit(ir::Instr{ir::Op::Br, {}, std::nullopt, Ownership::NotAnObject,
                            "", after, 0, SourceLoc{}, std::nullopt});
@@ -6749,14 +6811,17 @@ private:
         auto saved_live = live_i64_;
         force_boxed_ints_ = true;
         live_i64_.clear();
-        for (std::size_t fi = body_stk_.size(); fi > 0; --fi) {
-            const auto& body = *body_stk_[fi - 1];
-            for (std::size_t k = stmt_idx_[fi - 1] + 1; k < body.size(); ++k)
-                if (!lower_stmt(body[k])) {
-                    force_boxed_ints_ = saved_fb;
-                    live_i64_ = saved_live;
-                    return false;
-                }
+        {
+            BoundSave keep_bounds{*this};
+            for (std::size_t fi = body_stk_.size(); fi > 0; --fi) {
+                const auto& body = *body_stk_[fi - 1];
+                for (std::size_t k = stmt_idx_[fi - 1] + 1; k < body.size(); ++k)
+                    if (!lower_stmt(body[k])) {
+                        force_boxed_ints_ = saved_fb;
+                        live_i64_ = saved_live;
+                        return false;
+                    }
+            }
         }
         force_boxed_ints_ = saved_fb;
         emit(ir::Instr{ir::Op::Br, {}, std::nullopt, Ownership::NotAnObject,
@@ -6774,7 +6839,10 @@ private:
         auto saved_fo = frame_owned_;
         auto saved_own = owned_;
         live_i64_.clear();
-        if (!lower_boxed()) return false;
+        {
+            BoundSave keep_bounds{*this};
+            if (!lower_boxed()) return false;
+        }
         emit(ir::Instr{ir::Op::Br, {}, std::nullopt, Ownership::NotAnObject,
                        "", after, 0, loc, std::nullopt});
         force_boxed_ints_ = false;

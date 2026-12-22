@@ -268,7 +268,9 @@ private:
                 o_ << "  " << p << ".v = alloca i64\n";
                 o_ << "  " << p << ".b = alloca ptr\n";
                 o_ << "  " << p << ".s = alloca i8\n";
+                o_ << "  " << p << ".d = alloca i8\n";
                 o_ << "  store i8 0, ptr " << p << ".s\n";
+                o_ << "  store i8 0, ptr " << p << ".d\n";
                 o_ << "  store ptr null, ptr " << p << ".b\n";
             }
             for (int r = 0; r < nrange; ++r) {
@@ -916,6 +918,10 @@ private:
         emit_loc_fast_store(in.loc.line, unit, ts);
         o_ << "  br label %" << cont << "\n";
         o_ << slow << ":\n";
+        // Cache miss or a tracer. The frame is about to be read. The inline
+        // fast store does not publish. Cold pads never reach this block.
+        std::string slow_at = emit_publish_int_locals(false);
+        if (slow_at.empty()) slow_at = slow;
         if (quiet) {
             need("declare void @pyc_rt_set_lasti_q(i32, i32, i32, i32, i32, ptr)");
             o_ << "  call void @pyc_rt_set_lasti_q(" << args << ")\n";
@@ -942,7 +948,7 @@ private:
         o_ << "  " << r << " = call i32 @" << nm << "(" << args << ")\n";
         std::string jmp = fresh();
         o_ << "  " << jmp << " = icmp sgt i32 " << r << ", 0\n";
-        std::string origin = slow;
+        std::string origin = slow_at;
         if (in.loc_err) {
             std::string err = fresh();
             o_ << "  " << err << " = icmp eq i32 " << r << ", -2\n";
@@ -976,6 +982,7 @@ private:
             case Op::ConstStr:  emit_const_use(in, 's'); break;
             case Op::ConstBytes: emit_const_use(in, 'b'); break;
             case Op::AddTraceback: {
+                observe();
                 need("declare void @pyc_rt_add_traceback(ptr, ptr, ptr, i32)");
                 // One code object per site, built once and reused: a raise
                 // inside a loop must not rebuild it.
@@ -993,6 +1000,8 @@ private:
                 // leaves the callback's error in flight), so the return is
                 // only a diagnostic and needs no error edge -- this always
                 // runs inside a landing pad, which has no sub-pad of its own.
+                // Cold: observe() does not publish (exception already set).
+                observe();
                 need("declare i32 @pyc_rt_trace_exception()");
                 o_ << "  call i32 @pyc_rt_trace_exception()\n";
                 break;
@@ -1003,6 +1012,7 @@ private:
                 // NOP at a compound-statement header.
                 break;
             case Op::MakeGenFunc: {
+                observe();
                 need("declare ptr @pyc_rt_make_genfunc(ptr, i64, ptr, ptr, ptr, ptr)");
                 std::string cache = "@.gfcache" + std::to_string(genexp_n_++);
                 genexp_caches_.push_back(cache + " = internal global ptr null");
@@ -1017,6 +1027,7 @@ private:
                 break;
             }
             case Op::MakeGenexp: {
+                observe();
                 need("declare ptr @pyc_rt_make_genexp(ptr, i64, ptr, ptr, ptr)");
                 // One cache slot per call site: the code object is unmarshalled
                 // once, not on every evaluation of the expression.
@@ -1047,6 +1058,7 @@ private:
                 o_ << "  " << v(*in.result) << " = call ptr @pyc_rt_ellipsis()\n";
                 break;
             case Op::LoadGlobal: {
+                observe();
                 need("declare ptr @pyc_rt_load_global_obj(ptr)");
                 std::string nm = name_ptr(in.text);
                 o_ << "  " << v(*in.result)
@@ -1060,6 +1072,7 @@ private:
                 o_ << "  " << v(*in.result) << " = select i1 true, ptr null, ptr null\n";
                 break;
             case Op::LoadClassName:
+                observe();
                 need("declare ptr @pyc_rt_load_classname(ptr, ptr, ptr)");
                 o_ << "  " << v(*in.result) << " = call ptr @pyc_rt_load_classname(ptr "
                    << v(in.args[0]) << ", ptr " << cstr(in.text)
@@ -1068,6 +1081,7 @@ private:
                 check(in, v(*in.result), true);
                 break;
             case Op::StoreGlobal: {
+                observe();
                 need("declare i32 @pyc_rt_store_global_obj(ptr, ptr)");
                 std::string nm = name_ptr(in.text);
                 std::string r = fresh();
@@ -1081,12 +1095,14 @@ private:
                     emit_int_load_boxed(in);
                     break;
                 }
+                observe();
                 need("declare ptr @pyc_rt_load_local(ptr, i32, ptr)");
                 o_ << "  " << v(*in.result) << " = call ptr @pyc_rt_load_local(ptr %frame, i32 "
                    << in.target << ", ptr " << cstr(in.text) << ")\n";
                 check(in, v(*in.result), true);
                 break;
             case Op::DelLocal: {
+                observe();
                 need("declare i32 @pyc_rt_del_local(ptr, i32, ptr)");
                 std::string r = fresh();
                 o_ << "  " << r << " = call i32 @pyc_rt_del_local(ptr %frame, i32 "
@@ -1100,6 +1116,7 @@ private:
                     emit_int_store_boxed(in);
                     break;
                 }
+                observe();
                 need("declare void @pyc_rt_store_local(ptr, i32, ptr)");
                 o_ << "  call void @pyc_rt_store_local(ptr %frame, i32 " << in.target
                    << ", ptr " << v(in.args[0]) << ")\n";
@@ -1116,6 +1133,7 @@ private:
             case Op::LookupMethod: emit_lookup_method(in); break;
             case Op::CallObject: emit_call(in); break;
             case Op::IsTrue: {
+                observe();
                 need("declare i32 @PyObject_IsTrue(ptr)");
                 o_ << "  " << v(*in.result) << " = call i32 @PyObject_IsTrue(ptr "
                    << v(in.args[0]) << ")\n";
@@ -1136,6 +1154,7 @@ private:
                 break;
             }
             case Op::DelGlobal: {
+                observe();
                 need("declare i32 @pyc_rt_del_global(ptr)");
                 o_ << "  " << v(*in.result) << " = call i32 @pyc_rt_del_global(ptr "
                    << cstr(in.text) << ")\n";
@@ -1143,6 +1162,7 @@ private:
                 break;
             }
             case Op::CellNew: {
+                observe();
                 // Wrap PyCell_New so the allocation happens while the current
                 // frame reads as "incomplete" (owner = INTERPRETER), matching
                 // CPython's MAKE_CELL-before-RESUME. tracemalloc then skips this
@@ -1155,6 +1175,7 @@ private:
                 break;
             }
             case Op::CellGet: {
+                observe();
                 need("declare ptr @pyc_rt_cell_get(ptr, ptr, i32)");
                 o_ << "  " << v(*in.result) << " = call ptr @pyc_rt_cell_get(ptr "
                    << v(in.args[0]) << ", ptr " << cstr(in.text)
@@ -1163,6 +1184,7 @@ private:
                 break;
             }
             case Op::CellSet: {
+                observe();
                 need("declare i32 @pyc_rt_cell_set(ptr, ptr, ptr)");
                 std::string r = fresh();
                 o_ << "  " << r << " = call i32 @pyc_rt_cell_set(ptr " << v(in.args[0])
@@ -1186,6 +1208,7 @@ private:
                 break;
             }
             case Op::Unpack: {
+                observe();
                 need("declare ptr @pyc_rt_unpack(ptr, i64)");
                 o_ << "  " << v(*in.result) << " = call ptr @pyc_rt_unpack(ptr "
                    << v(in.args[0]) << ", i64 " << in.imm << ")\n";
@@ -1193,6 +1216,7 @@ private:
                 break;
             }
             case Op::Raise: {
+                observe();
                 need("declare i32 @pyc_rt_raise(ptr)");
                 std::string r = fresh();
                 o_ << "  " << r << " = call i32 @pyc_rt_raise(ptr "
@@ -1202,6 +1226,7 @@ private:
                 break;
             }
             case Op::BuildClass: {
+                observe();
                 // args: bases, ns, meta, kwds. The last two are null for a
                 // plain `class C:` -- PyObject_Call treats a null kwds as no
                 // keywords, so no separate path is needed for that case.
@@ -1215,6 +1240,7 @@ private:
                 break;
             }
             case Op::ImportModule: {
+                observe();
                 if (in.imm) {
                     // __import__(name, NULL, NULL, NULL, 0) returns the
                     // top-level package, which is what `import a.b` binds.
@@ -1232,6 +1258,7 @@ private:
                 break;
             }
             case Op::IterNext: {
+                observe();
                 need("declare ptr @PyIter_Next(ptr)");
                 need("declare ptr @PyErr_Occurred()");
                 o_ << "  " << v(*in.result) << " = call ptr @PyIter_Next(ptr "
@@ -1272,6 +1299,7 @@ private:
                 break;
             }
             case Op::MakeFunction: {
+                observe();
                 need("declare ptr @pyc_rt_make_function(ptr, ptr, i32, i32, i32, i32, ptr, ptr, ptr, i32, i32, ptr, i32, i32, ptr, i32, ptr, i32, i32)");
                 need("declare i32 @pyc_rt_stash_marshal(ptr, i64)");
                 std::size_t ti = (std::size_t)in.imm;
@@ -1328,6 +1356,7 @@ private:
                 break;
             }
             case Op::Return:
+                observe();
                 if (is_main) o_ << "  ret i32 0\n";
                 else if (!in.args.empty()) o_ << "  ret ptr " << v(in.args[0]) << "\n";
                 else { need("declare ptr @pyc_rt_none()");
@@ -1336,6 +1365,7 @@ private:
                        o_ << "  ret ptr " << n << "\n"; }
                 break;
             case Op::ReturnErr:
+                observe();
                 o_ << (is_main ? "  ret i32 -1\n" : "  ret ptr null\n");
                 break;
             case Op::I64Const:
@@ -1378,6 +1408,7 @@ private:
             case Op::Nop:
                 break;
             case Op::SlotTake:
+                observe();
                 need("declare ptr @pyc_rt_slot_take(ptr, i32)");
                 o_ << "  " << v(*in.result)
                    << " = call ptr @pyc_rt_slot_take(ptr %frame, i32 "
@@ -1392,6 +1423,9 @@ private:
             case Op::UnwindLine:
                 // Same contract as FireException: the return is diagnostic
                 // and this only runs inside a pad, which has no sub-pad.
+                // Cold: the line event runs after the runtime parks the
+                // exception. The raising op already published.
+                observe();
                 need("declare i32 @pyc_rt_unwind_line(i32)");
                 o_ << "  call i32 @pyc_rt_unwind_line(i32 " << (int)in.imm
                    << ")\n";
@@ -1409,6 +1443,7 @@ private:
         o_ << "  br i1 " << unb << ", label %" << ublk << ", label %" << have << "\n";
         o_ << ublk << ":\n";
         need("declare void @pyc_rt_raise_unbound(ptr)");
+        emit_publish_int_locals(false);
         o_ << "  call void @pyc_rt_raise_unbound(ptr " << cstr(in.text) << ")\n";
         o_ << "  br label %bb" << (in.on_error ? *in.on_error : 0) << "\n";
     }
@@ -1442,8 +1477,12 @@ private:
         o_ << "  " << ok << " = call i32 @pyc_rt_unbox_int(ptr " << b
            << ", ptr %int.scratch)\n";
         o_ << "  " << ok1 << " = icmp eq i32 " << ok << ", 1\n";
+        std::string fail = "ifail" + std::to_string(tmp_++);
         o_ << "  br i1 " << ok1 << ", label %" << fromb
-           << ", label %bb" << in.target_else << "\n";
+           << ", label %" << fail << "\n";
+        o_ << fail << ":\n";
+        emit_publish_int_locals(false);
+        o_ << "  br label %bb" << in.target_else << "\n";
         o_ << fromb << ":\n";
         std::string vb = fresh();
         o_ << "  " << vb << " = load i64, ptr %int.scratch\n";
@@ -1452,6 +1491,7 @@ private:
         o_ << "  " << v(*in.result) << " = phi i64 [ " << vf << ", %" << fast
            << " ], [ " << vb << ", %" << fromb << " ]\n";
         o_ << "  br label %bb" << in.target << "\n";
+        tail_label_[cur_block_] = join;
     }
 
     void emit_int_store_i64(const ir::Instr& in) {
@@ -1468,10 +1508,12 @@ private:
         o_ << "  br i1 " << exp << ", label %" << fast << ", label %" << slow << "\n";
         o_ << fast << ":\n";
         o_ << "  store i64 " << v(in.args[0]) << ", ptr " << p << ".v\n";
+        o_ << "  store i8 1, ptr " << p << ".d\n";
         o_ << "  br label %" << join << "\n";
         o_ << slow << ":\n";
         o_ << "  store i64 " << v(in.args[0]) << ", ptr " << p << ".v\n";
         o_ << "  store i8 1, ptr " << p << ".s\n";
+        o_ << "  store i8 1, ptr " << p << ".d\n";
         need("declare void @pyc_rt_decref(ptr)");
         std::string old = fresh();
         o_ << "  " << old << " = load ptr, ptr " << p << ".b\n";
@@ -1479,7 +1521,6 @@ private:
         o_ << "  call void @pyc_rt_decref(ptr " << old << ")\n";
         o_ << "  br label %" << join << "\n";
         o_ << join << ":\n";
-        emit_frame_store_i64(in.target, v(in.args[0]));
         tail_label_[cur_block_] = join;
     }
 
@@ -1498,6 +1539,82 @@ private:
         o_ << "  call void @pyc_rt_decref(ptr " << bp << ")\n";
     }
 
+    // Mirror dirty i64 slots into the frame. Same unchecked
+    // PyLong_FromLongLong sequence as emit_frame_store_i64. Direct calls
+    // only: store_local / decref must not re-enter observe().
+    // Cold pads skip: an exception is already set, and the raise or call
+    // that started the unwind already published.
+    // Returns the continuation label when this splits the block, else "".
+    // set_tail records that continuation as the IR block's exit so a later
+    // branch is the predecessor phis name. A side edge passes false.
+    std::string emit_publish_int_locals(bool set_tail) {
+        if (cur_cold_) return {};
+        const ir::Function& f = m_.functions[cur_fn_];
+        if (f.int_locals.empty()) return {};
+        std::string cont;
+        bool split = false;
+        for (std::size_t s = 0; s < f.locals.size(); ++s) {
+            if (!f.int_locals.count(f.locals[s])) continue;
+            split = true;
+            std::string p = islot((std::uint32_t)s);
+            std::string d = fresh(), dirty = fresh();
+            std::string pub = "ipub" + std::to_string(tmp_++);
+            std::string nxt = "inxt" + std::to_string(tmp_++);
+            o_ << "  " << d << " = load i8, ptr " << p << ".d\n";
+            o_ << "  " << dirty << " = icmp eq i8 " << d << ", 1\n";
+            o_ << "  br i1 " << dirty << ", label %" << pub
+               << ", label %" << nxt << "\n";
+            o_ << pub << ":\n";
+            std::string iv = fresh();
+            o_ << "  " << iv << " = load i64, ptr " << p << ".v\n";
+            emit_frame_store_i64((std::uint32_t)s, iv);
+            o_ << "  store i8 0, ptr " << p << ".d\n";
+            o_ << "  br label %" << nxt << "\n";
+            o_ << nxt << ":\n";
+            cont = nxt;
+        }
+        if (!split) return {};
+        if (set_tail) tail_label_[cur_block_] = cont;
+        return cont;
+    }
+
+    void observe() { emit_publish_int_locals(true); }
+
+    static bool capi_skips_publish(const std::string& n) {
+        return n == "pyc_rt_incref" || n == "pyc_rt_decref"
+            || n == "pyc_rt_unbox_int" || n == "pyc_rt_gil_acquire"
+            || n == "pyc_rt_gil_release" || n == "pyc_rt_gil_ensure";
+    }
+
+    // gate() == 0: result is 0 and nothing is published. Otherwise publish
+    // (GIL still held), then call body() and use its i32. check() keeps
+    // the error edge the IR already has.
+    void emit_gated_observe_i32(const ir::Instr& in, const char* gate,
+                                const char* body, const char* tag) {
+        need(std::string("declare i32 @") + gate + "()");
+        need(std::string("declare i32 @") + body + "()");
+        std::string bit = fresh(), z = fresh();
+        std::string go = std::string(tag) + "go" + std::to_string(tmp_++);
+        std::string skip = std::string(tag) + "sk" + std::to_string(tmp_++);
+        std::string join = std::string(tag) + "jn" + std::to_string(tmp_++);
+        o_ << "  " << bit << " = call i32 @" << gate << "()\n";
+        o_ << "  " << z << " = icmp eq i32 " << bit << ", 0\n";
+        o_ << "  br i1 " << z << ", label %" << skip << ", label %" << go << "\n";
+        o_ << go << ":\n";
+        std::string at = emit_publish_int_locals(false);
+        if (at.empty()) at = go;
+        std::string r = fresh();
+        o_ << "  " << r << " = call i32 @" << body << "()\n";
+        o_ << "  br label %" << join << "\n";
+        o_ << skip << ":\n";
+        o_ << "  br label %" << join << "\n";
+        o_ << join << ":\n";
+        o_ << "  " << v(*in.result) << " = phi i32 [ " << r << ", %" << at
+           << " ], [ 0, %" << skip << " ]\n";
+        tail_label_[cur_block_] = join;
+        check(in, v(*in.result), false);
+    }
+
     void emit_int_unbox(const ir::Instr& in) {
         need("declare i32 @pyc_rt_unbox_int(ptr, ptr)");
         std::string ok = fresh(), ok1 = fresh();
@@ -1505,8 +1622,12 @@ private:
         o_ << "  " << ok << " = call i32 @pyc_rt_unbox_int(ptr " << v(in.args[0])
            << ", ptr %int.scratch)\n";
         o_ << "  " << ok1 << " = icmp eq i32 " << ok << ", 1\n";
+        std::string miss = "umiss" + std::to_string(tmp_++);
         o_ << "  br i1 " << ok1 << ", label %" << take
-           << ", label %bb" << in.target_else << "\n";
+           << ", label %" << miss << "\n";
+        o_ << miss << ":\n";
+        emit_publish_int_locals(false);
+        o_ << "  br label %bb" << in.target_else << "\n";
         o_ << take << ":\n";
         o_ << "  " << v(*in.result) << " = load i64, ptr %int.scratch\n";
         o_ << "  br label %bb" << in.target << "\n";
@@ -1535,8 +1656,12 @@ private:
         std::string exp = fresh();
         o_ << "  " << exp << " = call i1 @llvm.expect.i1(i1 " << ov
            << ", i1 false)\n";
-        o_ << "  br i1 " << exp << ", label %bb" << in.target_else
+        std::string box = "ibox" + std::to_string(tmp_++);
+        o_ << "  br i1 " << exp << ", label %" << box
            << ", label %bb" << in.target << "\n";
+        o_ << box << ":\n";
+        emit_publish_int_locals(false);
+        o_ << "  br label %bb" << in.target_else << "\n";
     }
 
     void emit_int_neg(const ir::Instr& in) {
@@ -1551,8 +1676,12 @@ private:
         std::string exp = fresh();
         o_ << "  " << exp << " = call i1 @llvm.expect.i1(i1 " << ov
            << ", i1 false)\n";
-        o_ << "  br i1 " << exp << ", label %bb" << in.target_else
+        std::string box = "ineg" + std::to_string(tmp_++);
+        o_ << "  br i1 " << exp << ", label %" << box
            << ", label %bb" << in.target << "\n";
+        o_ << box << ":\n";
+        emit_publish_int_locals(false);
+        o_ << "  br label %bb" << in.target_else << "\n";
     }
 
     void emit_int_cmp(const ir::Instr& in) {
@@ -1636,6 +1765,7 @@ private:
         o_ << "  br label %" << join << "\n";
         o_ << join << ":\n";
         emit_frame_store_boxed(in.target, v(in.args[0]));
+        o_ << "  store i8 0, ptr " << p << ".d\n";
         tail_label_[cur_block_] = join;
     }
 
@@ -1716,6 +1846,17 @@ private:
     }
 
     void emit_capi(const ir::Instr& in) {
+        if (in.text == "pyc_rt_periodic") {
+            emit_gated_observe_i32(in, "pyc_rt_periodic_due",
+                                   "pyc_rt_handle_pending", "p");
+            return;
+        }
+        if (in.text == "pyc_rt_gil_maybe_release") {
+            emit_gated_observe_i32(in, "pyc_rt_gil_drop_requested",
+                                   "pyc_rt_gil_maybe_release", "g");
+            return;
+        }
+        if (!capi_skips_publish(in.text)) observe();
         bool ptr_ret = (in.result_ownership == Ownership::Owned
                      || in.result_ownership == Ownership::Borrowed
                      || in.result_ownership == Ownership::AlwaysNull);
@@ -1801,6 +1942,7 @@ private:
     }
 
     void emit_lookup_method(const ir::Instr& in) {
+        observe();
         need("declare ptr @pyc_rt_lookup_method(ptr, ptr, ptr)");
         std::string arr = hoisted_alloca(1);
         method_slot_[in.result->id] = arr;
@@ -1815,6 +1957,7 @@ private:
     }
 
     void emit_call(const ir::Instr& in) {
+        observe();
         // "meth" / "methkw:" is a call whose callee was LookupMethod. The
         // self slot is null when the attribute was not an unbound method.
         bool method = false;

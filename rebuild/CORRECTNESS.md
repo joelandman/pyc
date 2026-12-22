@@ -54,9 +54,126 @@ Do not start "drive `Lib/test` under unittest" here. That is a completeness
 increment and **will lower** the published I6 number; it is not a
 correctness fix.
 
+## C4 — native `i * j` wraps instead of becoming a bignum
+
+**Status: closed.** Files: `compiler/src/lower.cpp` only.
+
+`i = 0` records `int_bounds_[i] = {0,0}`. `try_aug_int` updates the SSA
+value and does not update that bound. A later `i * i` still sees `{0,0}`,
+so `emit_int_rvalue` sets `IntMulOvf.text = "nsw"`. Codegen then emits
+`mul nsw` with no overflow branch. Clang `-O2` deletes the following
+checked add and boxes the wrapped product with `PyLong_FromLongLong`.
+
+Native code runs on the third call of a function (`kWarmupCalls = 2` in
+`compiler/src/rt/support.cpp`). The first two calls are ceval and match.
+The third call of `verify/corpus/language/int_aug_mul_overflow.py` prints
+`-2199023255551` instead of `(2**40 - 1) ** 2`. Do not change the warmup.
+
+**Fix.** A bound recorded before a loop does not describe the values
+inside or after that loop. Before lowering a `while` or `for` body, drop
+`int_bounds_` for every name the loop writes, and do not restore the
+pre-loop bound when the loop ends. The `for`-range index bound installed
+by `RangeBoundScope` is a real proof for that index; leave it in place.
+After this, `expr_i64_bounds` must not call a product of those names a
+fit, and `emit_int_rvalue` must not set `nsw` on it. The existing
+`llvm.smul.with.overflow` deopt and the boxed redo stay. Do not turn the
+fitting loop into a boxed loop to make the probe pass.
+
+**Also in this fix, nothing else.** Do not defer `PyLong_FromLongLong`
+on `IntStore`. That mirror is why a fitting native `s += i * j` is still
+about as slow as ceval; it is the next slice, and it has to keep
+`int_frame_observe.py` matching. Do not edit `codegen.cpp` or
+`support.cpp`.
+
+**Done.** `int_aug_mul_overflow.py` matches the sysroot on all three
+prints at `-O0` and `-O2`. `int_aug_mul_fit.py` and `int_frame_observe.py`
+still match. `make -C verify fast`: 876/876 impactful, 874 byte-identical.
+The two `STDERR_DIFFERS` rows are the existing `case_208.py` /
+`case_209.py`. A pre-loop `{0,0}` bound is dropped for every name a
+`while` or `for` writes, and it is not restored when the loop ends. The
+const-range `for` index proof stays. The product uses
+`llvm.smul.with.overflow` and the boxed redo.
+
+## C5 — int locals stay unboxed until something can observe them
+
+**Status: closed.** Files: `compiler/src/codegen.cpp`,
+`compiler/src/rt/support.cpp`, `compiler/src/rt/frame.cpp`,
+`compiler/include/pyc/rt/support.hpp`.
+
+`emit_int_store_i64` writes the i64 slot and then always calls
+`PyLong_FromLongLong` plus `pyc_rt_store_local`. On a fitting native
+`s += i * j` (third call, n=2000, `-O2`, LTO off) that mirror is the
+cost: about 0.11s versus CPython 0.13s. The multiply is already an
+unboxed overflow op (C4). Do not box the local on the steady path.
+
+**Fix.** An `IntStore` of an i64 updates the slot and a per-slot dirty
+flag. It does not call `PyLong_FromLongLong`. Publish dirty slots by
+the existing `PyLong_FromLongLong` + `pyc_rt_store_local` +
+`pyc_rt_decref` sequence, then clear the flag. Publish only at an
+observe point:
+
+- Before a call that can run Python or read the frame (`emit_call`,
+  `LookupMethod`, `IsTrue`, `IterNext`, `Unpack`, `Raise`, imports,
+  class build, and any other emitted libpython / `pyc_rt_*` call).
+- On the untraced `set_lasti` slow path (cache miss or a tracer),
+  before the call. The inline fast store does not publish. Cold
+  landing pads do not publish: an exception is already set, and the
+  raise or call that started the unwind already published.
+- On `Return` and `ReturnErr`.
+- On the boxed edge of an int overflow, negation, or failed unbox,
+  before leaving the unboxed op.
+- Before `pyc_rt_handle_pending`, and only on the tick that runs
+  handlers. `pyc_rt_periodic` stays every 2048 (`kWarmupCalls` is
+  unrelated; do not change it). Split the counter into
+  `pyc_rt_periodic_due`, which uses that same counter and does not
+  run handlers. Codegen emits due, publishes only when it returns 1,
+  then `pyc_rt_handle_pending`. The i32 result and the error edge stay
+  what `pyc_rt_periodic` returns today. Do not publish on the 2047
+  ticks that return 0.
+- Before `pyc_rt_gil_maybe_release`, and only when
+  `pyc_rt_gil_drop_requested` says another thread set the drop bit.
+  Publish, then call `maybe_release`, while the GIL is still held.
+  When the bit is clear the result is 0 and nothing is published.
+  `pyc_rt_gil_acquire` does not publish.
+
+A publish uses the same unchecked `PyLong_FromLongLong` as
+`emit_frame_store_i64` does today. A boxed `StoreLocal` of an int
+local still writes the frame and clears the dirty flag, because the
+object it stores is the value.
+
+These calls do not publish and must not grow a `PyLong_FromLongLong`:
+`pyc_rt_incref`, `pyc_rt_decref`, `pyc_rt_unbox_int`,
+`pyc_rt_gil_acquire`, `pyc_rt_gil_release`, and the publish sequence
+itself.
+
+`del` of a name drops it from `int_locals` in `scope.cpp`. Do not
+build a delete path for this slice.
+
+**Also in this fix, nothing else.** Do not edit `lower.cpp`. Do not
+mark more loops GIL-free, and do not drop the GIL around a publish.
+Do not emit `nsw` without a fit proof. Do not change the two-call
+warmup. Do not unbox floats or lists. A fitting inner loop with no
+tracer, no call, and no waiting thread must not call
+`PyLong_FromLongLong` on its backedge.
+
+**Done.** An `IntStore` writes the i64 and a dirty flag. Publish runs
+only at an observe: a call that can run Python, the `set_lasti` slow
+path, return, the overflow edge, `pyc_rt_periodic_due` when it returns
+1, and `pyc_rt_gil_drop_requested` when another thread set the drop
+bit. The five probes match at `-O0` and `-O2`. `make -C verify fast`:
+878/878 impactful, 876 byte-identical. `make -C verify verify`:
+900/900 impactful, 898 byte-identical. The two `STDERR_DIFFERS` rows
+are still `case_208.py` / `case_209.py`. On this host, five wall-clock
+runs of a 3-call `kern(2000)` at `-O2` with LTO off: pyc 0.05s (one
+cold run 0.07s) versus CPython 0.13–0.15s. The same program before
+this slice was about 0.11s versus 0.13s. The steady backedge does not
+call `PyLong_FromLongLong`.
+
 ## Order
 
-C1 and C2 closed. Unboxing may proceed.
+C1, C2, C4, and C5 are closed. Unboxing may proceed only on top of a
+multiply that deopts when the product does not fit in i64. Float
+temporaries are the next performance slice. Do not unbox list storage.
 
 ## Locations — `instr_ptr` for traceback carets
 

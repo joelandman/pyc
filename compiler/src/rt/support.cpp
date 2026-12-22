@@ -1570,10 +1570,15 @@ extern "C" void pyc_rt_raise_unbound(const char* name) {
 // (_PY_GIL_DROP_REQUEST_BIT), via _Py_HandlePending. Unconditional
 // SaveThread/RestoreThread fixed thread_starvation and deadlocked
 // test_logging. HandlePending is the request-only path (C2).
-extern "C" int pyc_rt_periodic(void) {
+extern "C" int pyc_rt_periodic_due(void) {
     static thread_local unsigned n = 0;
     if (++n < 2048) return 0;
     n = 0;
+    return 1;
+}
+
+extern "C" int pyc_rt_periodic(void) {
+    if (!pyc_rt_periodic_due()) return 0;
     return pyc_rt_handle_pending();
 }
 

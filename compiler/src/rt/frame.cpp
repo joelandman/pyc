@@ -50,10 +50,15 @@ extern "C" int pyc_rt_handle_pending(void) {
 // the per-iteration preemption the unconditional drop used to give. Returns
 // 1 if the GIL was dropped (the existing pyc_rt_gil_acquire sites must run),
 // 0 if it stayed held.
+extern "C" int pyc_rt_gil_drop_requested(void) {
+    return _Py_eval_breaker_bit_is_set(PyThreadState_Get(),
+                                      _PY_GIL_DROP_REQUEST_BIT)
+               ? 1
+               : 0;
+}
+
 extern "C" int pyc_rt_gil_maybe_release(void) {
-    if (!_Py_eval_breaker_bit_is_set(PyThreadState_Get(),
-                                     _PY_GIL_DROP_REQUEST_BIT))
-        return 0;
+    if (!pyc_rt_gil_drop_requested()) return 0;
     pyc_rt_gil_release();
     return 1;
 }
