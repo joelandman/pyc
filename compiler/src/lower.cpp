@@ -3793,11 +3793,13 @@ private:
             if (!b->left || !b->right) return false;
             if (std::holds_alternative<Div>(b->op.v))
                 return is_div_operand(*b->left) && is_div_operand(*b->right);
-            if (!std::holds_alternative<Add>(b->op.v)
-                && !std::holds_alternative<Sub>(b->op.v)
-                && !std::holds_alternative<Mult>(b->op.v))
-                return false;
-            return is_float_leaf(*b->left) && is_float_leaf(*b->right);
+            // ** operands are leaves, not div operands: no sitofp of an int.
+            if (std::holds_alternative<Add>(b->op.v)
+                || std::holds_alternative<Sub>(b->op.v)
+                || std::holds_alternative<Mult>(b->op.v)
+                || std::holds_alternative<Pow>(b->op.v))
+                return is_float_leaf(*b->left) && is_float_leaf(*b->right);
+            return false;
         }
         return false;
     }
@@ -4031,6 +4033,66 @@ private:
         return true;
     }
 
+    // Same shape as div: exactness misses and a domain miss share one slow
+    // block. The fast edge is FloatPow. The boxed call is PyNumber_Power or
+    // PyNumber_InPlacePower with a None modulus. Ints are not operands.
+    bool emit_float_pow(const char* sym, FVal lhs, FVal rhs, FVal* out,
+                        const SourceLoc& loc) {
+        std::uint32_t fast = new_block("flt.pow.fast");
+        std::uint32_t slow = new_block("flt.pow.slow");
+        std::uint32_t dok = new_block("flt.pow.ok");
+        std::uint32_t done = new_block("flt.pow.done");
+        std::vector<ir::Value> oks;
+        if (!lhs.dbl_ready()) oks.push_back(lhs.ok);
+        if (!rhs.dbl_ready()) oks.push_back(rhs.ok);
+        branch_all_ok(oks, fast, slow, loc);
+        set_block(fast);
+        ir::Value fd = cur()->fresh(ir::Type{ir::Type::Kind::Float64, {}});
+        ir::Instr pw{ir::Op::FloatPow, {lhs.dbl, rhs.dbl}, fd,
+                     Ownership::NotAnObject, "", 0, 0, loc, std::nullopt};
+        pw.target = dok;
+        pw.target_else = slow;
+        emit(std::move(pw));
+        set_block(dok);
+        fast_drop(lhs, loc);
+        fast_drop(rhs, loc);
+        ir::Value fok = emit_i32(1, loc);
+        ir::Value fnul = emit_null(loc);
+        emit_br(done, loc);
+        set_block(slow);
+        bool ok = true;
+        call_capi("pyc_rt_gil_acquire", {}, loc, &ok);
+        if (!ok) return false;
+        ir::Value lo = materialize(lhs, loc, &ok);
+        if (!ok) return false;
+        ir::Value ro = materialize(rhs, loc, &ok);
+        if (!ok) return false;
+        ir::Value none = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+        emit(ir::Instr{ir::Op::ConstNone, {}, none, Ownership::Owned, "",
+                       0, 0, loc, std::nullopt});
+        mark_owned(none);
+        ir::Value boxed = call_capi(sym, {lo, ro, none}, loc, &ok, {lo, ro, none});
+        if (!ok) return false;
+        mark_owned(boxed);
+        ir::Value sok = emit_i32(0, loc);
+        ir::Value z = emit_f64(0.0, loc);
+        std::uint32_t slow_from = static_cast<std::uint32_t>(blk_);
+        emit_br(done, loc);
+        set_block(done);
+        out->pure = false;
+        out->always_obj = false;
+        out->from_int = false;
+        out->int_ready = false;
+        out->ok = emit_kind_phi(ir::Type::Kind::Bool, Ownership::NotAnObject,
+                                {fok, sok}, {dok, slow_from}, loc);
+        out->dbl = emit_kind_phi(ir::Type::Kind::Float64, Ownership::NotAnObject,
+                                 {fd, z}, {dok, slow_from}, loc);
+        out->obj = emit_kind_phi(ir::Type::Kind::Boxed, Ownership::Owned,
+                                 {fnul, boxed}, {dok, slow_from}, loc);
+        forget(boxed);
+        return true;
+    }
+
     bool emit_const_int_fval(std::int64_t v, FVal* out, const SourceLoc& loc) {
         out->pure = false;
         out->always_obj = false;
@@ -4209,6 +4271,15 @@ private:
                 if (!emit_div_operand(*b->right, &rhs, loc)) return false;
                 return emit_float_div("PyNumber_TrueDivide", lhs, rhs, out, loc);
             }
+            if (std::holds_alternative<Pow>(b->op.v)) {
+                if (!b->left || !b->right) return false;
+                if (!is_float_leaf(*b->left) || !is_float_leaf(*b->right))
+                    return false;
+                FVal lhs, rhs;
+                if (!emit_fval(*b->left, &lhs, loc)) return false;
+                if (!emit_fval(*b->right, &rhs, loc)) return false;
+                return emit_float_pow("PyNumber_Power", lhs, rhs, out, loc);
+            }
             ir::Op op;
             const char* sym = nullptr;
             if (std::holds_alternative<Add>(b->op.v)) {
@@ -4308,6 +4379,8 @@ private:
         if (!locals_.count(nm->id)) return false;
         if (std::holds_alternative<Div>(n.op.v))
             return is_div_operand(*n.value);
+        if (std::holds_alternative<Pow>(n.op.v))
+            return is_float_leaf(*n.value);
         if (!std::holds_alternative<Add>(n.op.v)
             && !std::holds_alternative<Sub>(n.op.v)
             && !std::holds_alternative<Mult>(n.op.v))
@@ -4334,6 +4407,14 @@ private:
             if (!emit_div_operand(*n.target, &lhs, n.loc)) return false;
             if (!emit_div_operand(*n.value, &rhs, n.loc)) return false;
             if (!emit_float_div("PyNumber_InPlaceTrueDivide", lhs, rhs, &q, n.loc))
+                return false;
+            return store_float_val(nm->id, it->second, q, n.loc);
+        }
+        if (std::holds_alternative<Pow>(n.op.v)) {
+            FVal lhs, rhs, q;
+            if (!emit_fval(*n.target, &lhs, n.loc)) return false;
+            if (!emit_fval(*n.value, &rhs, n.loc)) return false;
+            if (!emit_float_pow("PyNumber_InPlacePower", lhs, rhs, &q, n.loc))
                 return false;
             return store_float_val(nm->id, it->second, q, n.loc);
         }

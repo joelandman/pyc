@@ -346,18 +346,73 @@ and `-O2`, and `int_aug_mul_overflow.py` still matches at `-O2`.
 `make -C verify verify`: 914/914 impactful, 912 byte-identical, 3
 cases ahead of the 911 baseline, nothing regressed. That run is now
 `compiler/baseline-language.json`. The two `STDERR_DIFFERS` rows are
-still `case_208.py` and `case_209.py`. No nbody timing was taken.
+still `case_208.py` and `case_209.py`. A later hal9k `-O2` smoke of this commit was nbody
+1.294s versus 1.735s (1.34×) and spectralnorm 1.100s versus 1.460s
+(1.33×).
+
+## C9 — exact float `**`
+
+**Status: closed.** Files: `compiler/include/pyc/ir/ir.hpp`,
+`compiler/src/ir.cpp`, `compiler/src/scope.cpp`,
+`compiler/src/lower.cpp`, `compiler/src/codegen.cpp`,
+`compiler/tools/check_ir_wellformed.py`.
+
+`mag = dt * ((dx*dx + dy*dy + dz*dz) ** -1.5)` does not select `mag`.
+`**` is not a float expression, so the power is `PyNumber_Power` and
+the name is dropped. `dx`, `dy`, and `dz` are already float locals.
+
+CPython 3.14.7 `float_pow` (`Objects/floatobject.c` at tag v3.14.7)
+handles the non-finite cases itself, then calls libm `pow` only for a
+finite positive base other than 1. Measured on this sysroot: a positive
+finite power such as `(1.25**2 + 0.5**2 + 0.25**2) ** -1.5` is a float;
+`1e308 ** 2` and `1e-300 ** -1.5` raise `OverflowError` whose text is
+the errno message; `1e-300 ** 2` is `+0.0` with no exception;
+`0.0 ** -1.5` and `(-0.0) ** -1.5` raise `ZeroDivisionError: zero to a
+negative power`; `(-0.0) ** 3.0` keeps the sign; `nan ** 0` and
+`1.0 ** nan` are `1.0`; `2.0 ** nan` is nan; `2.0 ** inf` and
+`inf ** 2.0` are successful infinities; `(-2.0) ** -1.5` is complex;
+`(-2.0) ** 3` is the float `-8.0`; `2 ** 10` and `(-2) ** 3` stay
+`int`. A subclass that overrides `__pow__` or `__rpow__` must run
+that method. `pow(x, y, z)` is a call, not this operator.
+
+**Fix.** `**` of two exact floats may stay a machine double when the
+runtime guards match `float_pow`'s libm domain.
+
+- Both operands are exact floats, by the same unbox as `+` (`PyFloat_CheckExact`). A slot leaf unboxes. An int local, a const int, a cell, and a free name are not power operands. No `sitofp`. `2 ** 10` stays `PyNumber_Power`.
+- `FloatPow` is a terminator, same shape as `FloatDiv`: `target` is the double, `target_else` is the boxed `PyNumber_Power` (third argument `None`). `**=` uses `PyNumber_InPlacePower` on that edge. Publish dirty slots on the else edge before the boxed call.
+- Guards, with no `fast`, `nnan`, `ninf`, `nsz`, or `reassoc` flag. Base `fcmp ogt` `+0.0` (this rejects NaN, `+0.0`, and `-0.0`). Exponent is finite (`ord`, and `fabs` is not inf). Base `fcmp oeq` `1.0` yields the double `1.0` and does not call `pow`. Otherwise call libm `pow` (`declare double @pow(double, double)`), not `llvm.pow`: LLVM will not set `errno`, and clang's `-fno-math-errno` drops it. Do not read `errno`. After `pow`, a NaN or an infinity takes `target_else`. Any other result, including `+0.0` from underflow, is the value. Non-finite inputs never reach `pow`; the boxed call returns their infinities and their `1.0` results.
+- The power is a float expression when both operands are float expressions or slot leaves under the C8 leaf rule. The result may be a float local, including `s **= e`. `advance` then selects `mag`. A negative base, a zero base, and an overflow stay on the boxed call, so the stored value may be a complex or the call may raise. The unpack target stays an object.
+- Add `float.pow` to the wellformed terminator regex. The regex must list every `ir::is_terminator` operator, including the float terminators it already omitted.
+
+**Also in this fix, nothing else.** Do not unbox list or tuple storage.
+Do not change `//` or `%`. Do not inline. Do not change the call ABI,
+the warmup, or which loops are GIL-free. Do not emit `nsw` changes.
+A failed guard is the boxed number protocol, never a wrong value.
+
+**Done.** `FloatPow` requires an exact-float base ordered-greater than
+`+0.0` and a finite exponent. A base of `1.0` yields `1.0` without
+calling `pow`. Otherwise the call is libm `pow` with no fast-math
+flags. A NaN or an infinity result publishes dirty slots and calls
+`PyNumber_Power` (or `PyNumber_InPlacePower` for `**=`) with a `None`
+modulus. `floatlocals kern: dx dy dz mag`. `advance` selects
+`b1m b2m dx dy dz mag`. The `-O2` LLVM of `float_pow_mag.py` contains
+`call double @pow` and no `llvm.pow`. The three probes match the
+sysroot at `-O0` and `-O2`, and `int_aug_mul_overflow.py` still matches
+at `-O2`. `make -C verify fast`: 895/895 impactful, 893 byte-identical.
+`make -C verify verify`: 917/917 impactful, 915 byte-identical, 3 cases
+ahead of the 914 baseline, nothing regressed. The two `STDERR_DIFFERS`
+rows are still `case_208.py` and `case_209.py`. The baseline was not
+refreshed. No nbody timing was taken.
 
 ## Order
 
-C1, C2, C4, C5, C6, C7, and C8 are closed. Unboxing may proceed only
-on top of a multiply that deopts when the product does not fit in i64.
-Do not unbox list storage. Do not turn `**` into a libm call without
-a proof that it matches CPython. Exact `/` is `fdiv` after the
-zero-divisor check, not a libm call. A direct double return from
-`mat` is still open: it has to keep `mat`'s frame on tracebacks and
-tracers. The subscript updates `v1[0] -= dx * b2m` still box, because
-the augmented target is not a float local.
+C1, C2, C4, C5, C6, C7, C8, and C9 are closed. Unboxing may proceed only
+on top of a multiply that deopts when the product
+does not fit in i64. Do not unbox list storage. Exact `/` is `fdiv`
+after the zero-divisor check, not a libm call. A direct double return
+from `mat` is still open: it has to keep `mat`'s frame on tracebacks
+and tracers. The subscript updates `v1[0] -= dx * b2m` still box,
+because the augmented target is not a float local.
 
 ## Locations — `instr_ptr` for traceback carets
 

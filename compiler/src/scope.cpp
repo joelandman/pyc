@@ -945,12 +945,12 @@ std::set<std::string> int_locals(const std::vector<std::string>& params,
 // Float locals: every binding is a float expression, and the name is not a
 // parameter, a cell, a comprehension target, or an int local. A float
 // expression is a ConstFloat, a float-local name, unary +/− of one, + − *
-// of leaves, or `/` of div operands. A leaf is a const float, a float
-// local, a call, a subscript, or any other local slot of this function
-// (parameter, unpack target). An int local is not a leaf: + − * must not
-// sitofp. A cell, a free name, and a comp-only name are not leaves. `//`,
-// `%`, and `**` drop the name. A function that reads
-// locals/vars/eval/exec/dir gets none.
+// of leaves, `/` of div operands, or `**` of two leaves. A leaf is a const
+// float, a float local, a call, a subscript, or any other local slot of
+// this function (parameter, unpack target). An int local is not a leaf and
+// not a power operand: no sitofp. A const int, a cell, a free name, and a
+// comp-only name are not power operands. `//` and `%` drop the name. A
+// function that reads locals/vars/eval/exec/dir gets none.
 namespace {
 // Every integer in this closed range is an exact double. Same bound as lowering.
 constexpr long long kI64ExactDouble = 9007199254740992LL;
@@ -997,11 +997,12 @@ struct FloatCandidates {
             if (!b->left || !b->right) return false;
             if (std::holds_alternative<Div>(b->op.v))
                 return is_div_operand(*b->left) && is_div_operand(*b->right);
-            if (!std::holds_alternative<Add>(b->op.v)
-                && !std::holds_alternative<Sub>(b->op.v)
-                && !std::holds_alternative<Mult>(b->op.v))
-                return false;
-            return is_leaf(*b->left) && is_leaf(*b->right);
+            if (std::holds_alternative<Add>(b->op.v)
+                || std::holds_alternative<Sub>(b->op.v)
+                || std::holds_alternative<Mult>(b->op.v)
+                || std::holds_alternative<Pow>(b->op.v))
+                return is_leaf(*b->left) && is_leaf(*b->right);
+            return false;
         }
         return false;
     }
@@ -1020,8 +1021,9 @@ struct FloatCandidates {
         return is_float(e);
     }
 
-    // Call, Subscript, and a local slot are leaves of + − *. A bare slot
-    // name is not a float expression: only the arithmetic result can be.
+    // Call, Subscript, and a local slot are leaves of + − * and **. A bare
+    // slot name is not a float expression: only the arithmetic result can be.
+    // An int local is not a leaf. A const int is not a power operand.
     bool is_leaf(const expr& e) const {
         if (std::holds_alternative<Call>(e.v) || std::holds_alternative<Subscript>(e.v))
             return true;
@@ -1069,6 +1071,10 @@ struct FloatCandidates {
                 if (!nm || !cand.count(nm->id)) return;
                 if (std::holds_alternative<Div>(n.op.v)) {
                     if (!n.value || !is_div_operand(*n.value)) drop(nm->id);
+                    return;
+                }
+                if (std::holds_alternative<Pow>(n.op.v)) {
+                    if (!n.value || !is_leaf(*n.value)) drop(nm->id);
                     return;
                 }
                 if (!float_aug(n.op) || !n.value || !is_float(*n.value)) drop(nm->id);

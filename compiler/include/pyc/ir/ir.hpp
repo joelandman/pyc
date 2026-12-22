@@ -184,18 +184,21 @@ enum class Op {
     // exception back. No source location: a location update would move
     // instr_ptr before AddTraceback, and the caret belongs to the raise.
     UnwindLine,
-    // Float locals (C6/C7). Fast path is exact floats only. FloatLoad,
-    // FloatUnbox, and FloatDiv are terminators: `target` is the double,
-    // `target_else` is the already-evaluated boxed operand. FloatDiv's
-    // else edge is an ordered-equal zero divisor (both signs; NaN is not).
-    // Add/Sub/Mul/Neg/FromI64 are plain IEEE ops (no fast-math flags) and
-    // are not terminators. IntBox is the deopt of an i64 operand.
+    // Float locals (C6/C7/C9). Fast path is exact floats only. FloatLoad,
+    // FloatUnbox, FloatDiv, and FloatPow are terminators: `target` is the
+    // double, `target_else` is the already-evaluated boxed operand.
+    // FloatDiv's else edge is an ordered-equal zero divisor (both signs;
+    // NaN is not). FloatPow's else edge is outside libm pow's domain:
+    // base not greater than +0, a non-finite exponent, or a NaN/inf
+    // result. Add/Sub/Mul/Neg/FromI64 are plain IEEE ops (no fast-math
+    // flags) and are not terminators. IntBox is the deopt of an i64 operand.
     F64Const,        // machine double; `text` is an LLVM hex float, or bits:<signed>
     FloatLoad,       // slot in `imm`; result double on the fast edge
     FloatUnbox,      // args[0] boxed; result double on the fast edge
     FloatStore,      // args[0] is double, `target` is the slot
     FloatAdd, FloatSub, FloatMul,
     FloatDiv,        // terminator: target = fdiv, target_else = zero divisor
+    FloatPow,        // terminator: target = in-domain double, target_else = boxed
     FloatNeg,        // unary minus; one double arg
     FloatFromI64,    // sitofp of an i64 already in [-2**53, 2**53]
     IntBox,          // i64 -> owned PyLong (deopt of an int operand)
@@ -218,7 +221,7 @@ inline bool is_terminator(Op op) {
         || op == Op::IntAddOvf || op == Op::IntSubOvf
         || op == Op::IntMulOvf || op == Op::IntNegOvf || op == Op::RangeNext
         || op == Op::FloatLoad || op == Op::FloatUnbox
-        || op == Op::FloatDiv;
+        || op == Op::FloatDiv || op == Op::FloatPow;
 }
 
 struct Instr {

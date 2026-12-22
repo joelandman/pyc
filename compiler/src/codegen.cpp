@@ -371,6 +371,7 @@ private:
             case ir::Op::FloatLoad:
             case ir::Op::FloatUnbox:
             case ir::Op::FloatDiv:
+            case ir::Op::FloatPow:
                 out.push_back(in.target);
                 out.push_back(in.target_else);
                 break;
@@ -1482,6 +1483,9 @@ private:
             case Op::FloatDiv:
                 emit_float_div(in);
                 break;
+            case Op::FloatPow:
+                emit_float_pow(in);
+                break;
             case Op::FloatNeg:
                 o_ << "  " << v(*in.result) << " = fneg double "
                    << v(in.args[0]) << "\n";
@@ -1926,6 +1930,83 @@ private:
         o_ << fdivb << ":\n";
         o_ << "  " << v(*in.result) << " = fdiv double " << v(in.args[0])
            << ", " << v(in.args[1]) << "\n";
+        o_ << "  br label %bb" << in.target << "\n";
+    }
+
+    // CPython float_pow calls libm pow only for a finite positive base other
+    // than 1 and a finite exponent. No fast/nnan/ninf/nsz/reassoc. @pow, not
+    // llvm.pow: the intrinsic does not set errno, and we do not read errno.
+    // A NaN or an infinity result takes the else edge; the boxed call raises
+    // or returns the special value. +0 from underflow is a result.
+    // tail_label_ stays the location continuation. Publish before the else
+    // edge, same as the zero-divisor edge of fdiv.
+    void emit_float_pow(const ir::Instr& in) {
+        need("declare double @pow(double, double)");
+        const std::string base = v(in.args[0]);
+        const std::string exp = v(in.args[1]);
+        const char* pos = "0x0000000000000000";
+        const char* pinf = "0x7FF0000000000000";
+        const char* ninf = "0xFFF0000000000000";
+        const char* one = "0x3FF0000000000000";
+        std::string deopt = "pwde" + std::to_string(tmp_++);
+        std::string bok = "pwb" + std::to_string(tmp_++);
+        std::string gt = fresh();
+        o_ << "  " << gt << " = fcmp ogt double " << base << ", " << pos << "\n";
+        o_ << "  br i1 " << gt << ", label %" << bok
+           << ", label %" << deopt << "\n";
+        o_ << deopt << ":\n";
+        emit_publish_dirty(false);
+        o_ << "  br label %bb" << in.target_else << "\n";
+        o_ << bok << ":\n";
+        std::string ord = fresh();
+        std::string okn = "pwo" + std::to_string(tmp_++);
+        o_ << "  " << ord << " = fcmp ord double " << exp << ", " << pos << "\n";
+        o_ << "  br i1 " << ord << ", label %" << okn
+           << ", label %" << deopt << "\n";
+        o_ << okn << ":\n";
+        // fabs without llvm.fabs: NaN was rejected by the ordered check.
+        // -0 stays -0; neither is infinity.
+        std::string neg = fresh(), lt = fresh(), ab = fresh(), ainf = fresh();
+        std::string fin = "pwf" + std::to_string(tmp_++);
+        o_ << "  " << neg << " = fneg double " << exp << "\n";
+        o_ << "  " << lt << " = fcmp olt double " << exp << ", " << pos << "\n";
+        o_ << "  " << ab << " = select i1 " << lt << ", double " << neg
+           << ", double " << exp << "\n";
+        o_ << "  " << ainf << " = fcmp oeq double " << ab << ", " << pinf << "\n";
+        o_ << "  br i1 " << ainf << ", label %" << deopt
+           << ", label %" << fin << "\n";
+        o_ << fin << ":\n";
+        std::string is1 = fresh();
+        std::string oneb = "pw1" + std::to_string(tmp_++);
+        std::string callb = "pwc" + std::to_string(tmp_++);
+        o_ << "  " << is1 << " = fcmp oeq double " << base << ", " << one << "\n";
+        o_ << "  br i1 " << is1 << ", label %" << oneb
+           << ", label %" << callb << "\n";
+        std::string join = "pwj" + std::to_string(tmp_++);
+        std::string okb = "pwk" + std::to_string(tmp_++);
+        o_ << oneb << ":\n";
+        std::string onev = fresh();
+        o_ << "  " << onev << " = select i1 true, double " << one
+           << ", double " << one << "\n";
+        o_ << "  br label %" << join << "\n";
+        o_ << callb << ":\n";
+        std::string pr = fresh();
+        o_ << "  " << pr << " = call double @pow(double " << base
+           << ", double " << exp << ")\n";
+        std::string nan = fresh(), ip = fresh(), ineg = fresh();
+        std::string ior = fresh(), bad = fresh();
+        o_ << "  " << nan << " = fcmp uno double " << pr << ", " << pr << "\n";
+        o_ << "  " << ip << " = fcmp oeq double " << pr << ", " << pinf << "\n";
+        o_ << "  " << ineg << " = fcmp oeq double " << pr << ", " << ninf << "\n";
+        o_ << "  " << ior << " = or i1 " << ip << ", " << ineg << "\n";
+        o_ << "  " << bad << " = or i1 " << nan << ", " << ior << "\n";
+        o_ << "  br i1 " << bad << ", label %" << deopt
+           << ", label %" << okb << "\n";
+        o_ << okb << ":\n";
+        o_ << "  br label %" << join << "\n";
+        o_ << join << ":\n";
+        o_ << "  " << v(*in.result) << " = phi double [ " << onev << ", %"
+           << oneb << " ], [ " << pr << ", %" << okb << " ]\n";
         o_ << "  br label %bb" << in.target << "\n";
     }
 
