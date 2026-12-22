@@ -67,6 +67,15 @@ const char* op_name(Op op) {
         case Op::SlotTake:    return "slot.take";
         case Op::SlotPut:     return "slot.put";
         case Op::UnwindLine:  return "unwind.line";
+        case Op::F64Const:    return "f64.const";
+        case Op::FloatLoad:   return "float.load";
+        case Op::FloatUnbox:  return "float.unbox";
+        case Op::FloatStore:  return "float.store";
+        case Op::FloatAdd:    return "float.add";
+        case Op::FloatSub:    return "float.sub";
+        case Op::FloatMul:    return "float.mul";
+        case Op::FloatNeg:    return "float.neg";
+        case Op::FloatBox:    return "float.box";
     }
     return "?";
 }
@@ -101,6 +110,10 @@ std::string to_string(const Module& m) {
         if (!f.freevars.empty()) {
             o << "  ; free:";
             for (const std::string& l : f.freevars) o << " " << l;
+        }
+        if (!f.float_locals.empty()) {
+            o << "  ; floats:";
+            for (const std::string& l : f.float_locals) o << " " << l;
         }
         o << "\n";
         for (std::size_t bi = 0; bi < f.blocks.size(); ++bi) {
@@ -166,7 +179,8 @@ std::string to_string(const Module& m) {
                 if (in.op == Op::IntLoad || in.op == Op::IntUnbox
                     || in.op == Op::IntAddOvf
                     || in.op == Op::IntSubOvf || in.op == Op::IntMulOvf
-                    || in.op == Op::IntNegOvf)
+                    || in.op == Op::IntNegOvf
+                    || in.op == Op::FloatLoad || in.op == Op::FloatUnbox)
                     o << " -> ok bb" << in.target << ", deopt bb" << in.target_else;
                 if (in.op == Op::RangeNext)
                     o << " -> body bb" << in.target << ", done bb" << in.target_else;

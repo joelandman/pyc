@@ -184,6 +184,17 @@ enum class Op {
     // exception back. No source location: a location update would move
     // instr_ptr before AddTraceback, and the caret belongs to the raise.
     UnwindLine,
+    // Float locals (C6). Fast path is exact floats only. FloatLoad and
+    // FloatUnbox are terminators: `target` yields a double, `target_else`
+    // is the already-evaluated boxed operand. Add/Sub/Mul/Neg are plain
+    // IEEE ops (no fast-math flags) and are not terminators.
+    F64Const,        // machine double; `text` is an LLVM hex float, or bits:<signed>
+    FloatLoad,       // slot in `imm`; result double on the fast edge
+    FloatUnbox,      // args[0] boxed; result double on the fast edge
+    FloatStore,      // args[0] is double, `target` is the slot
+    FloatAdd, FloatSub, FloatMul,
+    FloatNeg,        // unary minus; one double arg
+    FloatBox,        // double -> new owned exact float
 };
 
 const char* op_name(Op op);
@@ -200,7 +211,8 @@ inline bool is_terminator(Op op) {
         || op == Op::ReturnErr || op == Op::IterNext || op == Op::Raise
         || op == Op::IntLoad || op == Op::IntUnbox
         || op == Op::IntAddOvf || op == Op::IntSubOvf
-        || op == Op::IntMulOvf || op == Op::IntNegOvf || op == Op::RangeNext;
+        || op == Op::IntMulOvf || op == Op::IntNegOvf || op == Op::RangeNext
+        || op == Op::FloatLoad || op == Op::FloatUnbox;
 }
 
 struct Instr {
@@ -301,6 +313,9 @@ struct Function {
     // Locals the scope analysis proved hold only Python ints. Codegen
     // keeps them in tagged i64 slots (rebuild/UNBOXING.md).
     std::set<std::string> int_locals;
+    // Locals whose every binding is a float +/−/* expression. Tagged
+    // double slots, same publish rule as int_locals. Never also an int.
+    std::set<std::string> float_locals;
     // Skip the two-call ceval warmup and install the native trampoline at
     // creation. Set only when this function's first call is an i64
     // `sum(<index or i64 const> for name in range(...))`, whose native body

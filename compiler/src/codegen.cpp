@@ -249,6 +249,7 @@ private:
         o_ << (is_main ? "define i32 " : "define ptr ") << fname(idx)
             << "(ptr %frame) {\n";
         bool ints = !f.int_locals.empty();
+        bool floats = !f.float_locals.empty();
         int nrange = 0;
         for (const ir::Block& b : f.blocks)
             for (const ir::Instr& in : b.instrs) {
@@ -257,15 +258,27 @@ private:
                 if (in.op == ir::Op::RangeNext && (int)in.imm + 1 > nrange)
                     nrange = (int)in.imm + 1;
             }
-        if (!hoisted.empty() || ints || nrange) {
+        if (!hoisted.empty() || ints || floats || nrange) {
             o_ << "entry:\n";
             for (const auto& [name, n] : hoisted)
                 o_ << "  " << name << " = alloca [" << n << " x ptr]\n";
             if (ints) o_ << "  %int.scratch = alloca i64\n";
+            if (floats) o_ << "  %float.scratch = alloca double\n";
             for (std::size_t s = 0; s < f.locals.size(); ++s) {
                 if (!f.int_locals.count(f.locals[s])) continue;
                 std::string p = "%islot" + std::to_string(s);
                 o_ << "  " << p << ".v = alloca i64\n";
+                o_ << "  " << p << ".b = alloca ptr\n";
+                o_ << "  " << p << ".s = alloca i8\n";
+                o_ << "  " << p << ".d = alloca i8\n";
+                o_ << "  store i8 0, ptr " << p << ".s\n";
+                o_ << "  store i8 0, ptr " << p << ".d\n";
+                o_ << "  store ptr null, ptr " << p << ".b\n";
+            }
+            for (std::size_t s = 0; s < f.locals.size(); ++s) {
+                if (!f.float_locals.count(f.locals[s])) continue;
+                std::string p = "%fslot" + std::to_string(s);
+                o_ << "  " << p << ".v = alloca double\n";
                 o_ << "  " << p << ".b = alloca ptr\n";
                 o_ << "  " << p << ".s = alloca i8\n";
                 o_ << "  " << p << ".d = alloca i8\n";
@@ -355,6 +368,8 @@ private:
             case ir::Op::IntUnbox:
             case ir::Op::IntNegOvf:
             case ir::Op::RangeNext:
+            case ir::Op::FloatLoad:
+            case ir::Op::FloatUnbox:
                 out.push_back(in.target);
                 out.push_back(in.target_else);
                 break;
@@ -414,7 +429,8 @@ private:
                 if (in.op == ir::Op::RangeNext && (int)in.imm + 1 > nrange)
                     nrange = (int)in.imm + 1;
             }
-        bool has_entry = has_allocas || !f.int_locals.empty() || nrange > 0;
+        bool has_entry = has_allocas || !f.int_locals.empty()
+                      || !f.float_locals.empty() || nrange > 0;
 
         // value id -> defining block (-1: not produced by any instruction in
         // this function: never usable on a jump path).
@@ -920,7 +936,7 @@ private:
         o_ << slow << ":\n";
         // Cache miss or a tracer. The frame is about to be read. The inline
         // fast store does not publish. Cold pads never reach this block.
-        std::string slow_at = emit_publish_int_locals(false);
+        std::string slow_at = emit_publish_dirty(false);
         if (slow_at.empty()) slow_at = slow;
         if (quiet) {
             need("declare void @pyc_rt_set_lasti_q(i32, i32, i32, i32, i32, ptr)");
@@ -1095,6 +1111,11 @@ private:
                     emit_int_load_boxed(in);
                     break;
                 }
+                if (in.target < f.locals.size()
+                    && f.float_locals.count(f.locals[in.target])) {
+                    emit_float_load_boxed(in);
+                    break;
+                }
                 observe();
                 need("declare ptr @pyc_rt_load_local(ptr, i32, ptr)");
                 o_ << "  " << v(*in.result) << " = call ptr @pyc_rt_load_local(ptr %frame, i32 "
@@ -1114,6 +1135,11 @@ private:
                 if (in.target < f.locals.size()
                     && f.int_locals.count(f.locals[in.target])) {
                     emit_int_store_boxed(in);
+                    break;
+                }
+                if (in.target < f.locals.size()
+                    && f.float_locals.count(f.locals[in.target])) {
+                    emit_float_store_boxed(in);
                     break;
                 }
                 observe();
@@ -1283,8 +1309,9 @@ private:
                 const char* ty = "ptr";
                 if (in.result) {
                     switch (in.result->type.kind) {
-                        case ir::Type::Kind::Int64: ty = "i64"; break;
-                        case ir::Type::Kind::Bool:  ty = "i32"; break;
+                        case ir::Type::Kind::Int64:   ty = "i64"; break;
+                        case ir::Type::Kind::Float64: ty = "double"; break;
+                        case ir::Type::Kind::Bool:    ty = "i32"; break;
                         default: break;
                     }
                 }
@@ -1430,11 +1457,43 @@ private:
                 o_ << "  call i32 @pyc_rt_unwind_line(i32 " << (int)in.imm
                    << ")\n";
                 break;
+            case Op::F64Const:
+                emit_f64_const(in);
+                break;
+            case Op::FloatLoad:
+                emit_float_load(in);
+                break;
+            case Op::FloatUnbox:
+                emit_float_unbox(in);
+                break;
+            case Op::FloatStore:
+                emit_float_store(in);
+                break;
+            case Op::FloatAdd:
+                emit_float_arith(in, "fadd");
+                break;
+            case Op::FloatSub:
+                emit_float_arith(in, "fsub");
+                break;
+            case Op::FloatMul:
+                emit_float_arith(in, "fmul");
+                break;
+            case Op::FloatNeg:
+                o_ << "  " << v(*in.result) << " = fneg double "
+                   << v(in.args[0]) << "\n";
+                break;
+            case Op::FloatBox:
+                emit_float_box(in);
+                break;
         }
     }
 
     static std::string islot(std::uint32_t slot) {
         return "%islot" + std::to_string(slot);
+    }
+
+    static std::string fslot(std::uint32_t slot) {
+        return "%fslot" + std::to_string(slot);
     }
 
     void emit_unbound(const ir::Instr& in, const std::string& unb,
@@ -1443,7 +1502,7 @@ private:
         o_ << "  br i1 " << unb << ", label %" << ublk << ", label %" << have << "\n";
         o_ << ublk << ":\n";
         need("declare void @pyc_rt_raise_unbound(ptr)");
-        emit_publish_int_locals(false);
+        emit_publish_dirty(false);
         o_ << "  call void @pyc_rt_raise_unbound(ptr " << cstr(in.text) << ")\n";
         o_ << "  br label %bb" << (in.on_error ? *in.on_error : 0) << "\n";
     }
@@ -1481,7 +1540,7 @@ private:
         o_ << "  br i1 " << ok1 << ", label %" << fromb
            << ", label %" << fail << "\n";
         o_ << fail << ":\n";
-        emit_publish_int_locals(false);
+        emit_publish_dirty(false);
         o_ << "  br label %bb" << in.target_else << "\n";
         o_ << fromb << ":\n";
         std::string vb = fresh();
@@ -1578,7 +1637,56 @@ private:
         return cont;
     }
 
-    void observe() { emit_publish_int_locals(true); }
+    void observe() { emit_publish_dirty(true); }
+
+    // Same split as the int publisher. gil_ensure runs only inside a dirty
+    // block: the steady path is the not-dirty branch, and a cold pad returns
+    // before any call. FromDouble is direct so this does not re-enter observe.
+    std::string emit_publish_float_locals(bool set_tail) {
+        if (cur_cold_) return {};
+        const ir::Function& f = m_.functions[cur_fn_];
+        if (f.float_locals.empty()) return {};
+        need("declare void @pyc_rt_gil_ensure()");
+        need("declare ptr @PyFloat_FromDouble(double)");
+        need("declare void @pyc_rt_decref(ptr)");
+        std::string cont;
+        bool split = false;
+        for (std::size_t s = 0; s < f.locals.size(); ++s) {
+            if (!f.float_locals.count(f.locals[s])) continue;
+            split = true;
+            std::string p = fslot((std::uint32_t)s);
+            std::string d = fresh(), dirty = fresh();
+            std::string pub = "fpub" + std::to_string(tmp_++);
+            std::string nxt = "fnxt" + std::to_string(tmp_++);
+            o_ << "  " << d << " = load i8, ptr " << p << ".d\n";
+            o_ << "  " << dirty << " = icmp eq i8 " << d << ", 1\n";
+            o_ << "  br i1 " << dirty << ", label %" << pub
+               << ", label %" << nxt << "\n";
+            o_ << pub << ":\n";
+            o_ << "  call void @pyc_rt_gil_ensure()\n";
+            std::string fv = fresh(), bp = fresh();
+            o_ << "  " << fv << " = load double, ptr " << p << ".v\n";
+            o_ << "  " << bp << " = call ptr @PyFloat_FromDouble(double "
+               << fv << ")\n";
+            emit_frame_store_boxed((std::uint32_t)s, bp);
+            o_ << "  call void @pyc_rt_decref(ptr " << bp << ")\n";
+            o_ << "  store i8 0, ptr " << p << ".d\n";
+            o_ << "  br label %" << nxt << "\n";
+            o_ << nxt << ":\n";
+            cont = nxt;
+        }
+        if (!split) return {};
+        if (set_tail) tail_label_[cur_block_] = cont;
+        return cont;
+    }
+
+    std::string emit_publish_dirty(bool set_tail) {
+        std::string a = emit_publish_int_locals(false);
+        std::string b = emit_publish_float_locals(false);
+        std::string cont = !b.empty() ? b : a;
+        if (set_tail && !cont.empty()) tail_label_[cur_block_] = cont;
+        return cont;
+    }
 
     static bool capi_skips_publish(const std::string& n) {
         return n == "pyc_rt_incref" || n == "pyc_rt_decref"
@@ -1601,7 +1709,7 @@ private:
         o_ << "  " << z << " = icmp eq i32 " << bit << ", 0\n";
         o_ << "  br i1 " << z << ", label %" << skip << ", label %" << go << "\n";
         o_ << go << ":\n";
-        std::string at = emit_publish_int_locals(false);
+        std::string at = emit_publish_dirty(false);
         if (at.empty()) at = go;
         std::string r = fresh();
         o_ << "  " << r << " = call i32 @" << body << "()\n";
@@ -1626,7 +1734,7 @@ private:
         o_ << "  br i1 " << ok1 << ", label %" << take
            << ", label %" << miss << "\n";
         o_ << miss << ":\n";
-        emit_publish_int_locals(false);
+        emit_publish_dirty(false);
         o_ << "  br label %bb" << in.target_else << "\n";
         o_ << take << ":\n";
         o_ << "  " << v(*in.result) << " = load i64, ptr %int.scratch\n";
@@ -1660,7 +1768,7 @@ private:
         o_ << "  br i1 " << exp << ", label %" << box
            << ", label %bb" << in.target << "\n";
         o_ << box << ":\n";
-        emit_publish_int_locals(false);
+        emit_publish_dirty(false);
         o_ << "  br label %bb" << in.target_else << "\n";
     }
 
@@ -1680,7 +1788,7 @@ private:
         o_ << "  br i1 " << exp << ", label %" << box
            << ", label %bb" << in.target << "\n";
         o_ << box << ":\n";
-        emit_publish_int_locals(false);
+        emit_publish_dirty(false);
         o_ << "  br label %bb" << in.target_else << "\n";
     }
 
@@ -1750,6 +1858,198 @@ private:
         std::string nv = fresh(), old1 = fresh();
         o_ << "  " << nv << " = load i64, ptr %int.scratch\n";
         o_ << "  store i64 " << nv << ", ptr " << p << ".v\n";
+        o_ << "  store i8 1, ptr " << p << ".s\n";
+        o_ << "  " << old1 << " = load ptr, ptr " << p << ".b\n";
+        o_ << "  store ptr null, ptr " << p << ".b\n";
+        o_ << "  call void @pyc_rt_decref(ptr " << old1 << ")\n";
+        o_ << "  br label %" << join << "\n";
+        o_ << asbox << ":\n";
+        o_ << "  call void @pyc_rt_incref(ptr " << v(in.args[0]) << ")\n";
+        std::string old2 = fresh();
+        o_ << "  " << old2 << " = load ptr, ptr " << p << ".b\n";
+        o_ << "  store ptr " << v(in.args[0]) << ", ptr " << p << ".b\n";
+        o_ << "  store i8 2, ptr " << p << ".s\n";
+        o_ << "  call void @pyc_rt_decref(ptr " << old2 << ")\n";
+        o_ << "  br label %" << join << "\n";
+        o_ << join << ":\n";
+        emit_frame_store_boxed(in.target, v(in.args[0]));
+        o_ << "  store i8 0, ptr " << p << ".d\n";
+        tail_label_[cur_block_] = join;
+    }
+
+    // 16-digit IEEE hex (fp()'s form). select keeps the sign bit; fadd of
+    // 0.0 would not. bits:<i64> is the same bits via an integer immediate.
+    void emit_f64_const(const ir::Instr& in) {
+        const std::string& t = in.text;
+        if (t.rfind("bits:", 0) == 0) {
+            std::string iv = fresh();
+            o_ << "  " << iv << " = add i64 0, " << t.substr(5) << "\n";
+            o_ << "  " << v(*in.result) << " = bitcast i64 " << iv
+               << " to double\n";
+            return;
+        }
+        o_ << "  " << v(*in.result) << " = select i1 true, double " << t
+           << ", double " << t << "\n";
+    }
+
+    void emit_float_arith(const ir::Instr& in, const char* op) {
+        o_ << "  " << v(*in.result) << " = " << op << " double "
+           << v(in.args[0]) << ", " << v(in.args[1]) << "\n";
+    }
+
+    void emit_float_box(const ir::Instr& in) {
+        observe();
+        need("declare ptr @PyFloat_FromDouble(double)");
+        o_ << "  " << v(*in.result) << " = call ptr @PyFloat_FromDouble(double "
+           << v(in.args[0]) << ")\n";
+        check(in, v(*in.result), true);
+    }
+
+    void emit_float_load(const ir::Instr& in) {
+        std::string p = fslot((std::uint32_t)in.imm);
+        std::string s = fresh(), unb = fresh();
+        std::string have = "fhave" + std::to_string(tmp_++);
+        std::string fast = "ffast" + std::to_string(tmp_++);
+        std::string tryb = "ftry" + std::to_string(tmp_++);
+        std::string fromb = "ffrom" + std::to_string(tmp_++);
+        std::string join = "fjoin" + std::to_string(tmp_++);
+        o_ << "  " << s << " = load i8, ptr " << p << ".s\n";
+        o_ << "  " << unb << " = icmp eq i8 " << s << ", 0\n";
+        emit_unbound(in, unb, have);
+        o_ << have << ":\n";
+        std::string is1 = fresh(), exp = fresh();
+        o_ << "  " << is1 << " = icmp eq i8 " << s << ", 1\n";
+        need("declare i1 @llvm.expect.i1(i1, i1)");
+        o_ << "  " << exp << " = call i1 @llvm.expect.i1(i1 " << is1
+           << ", i1 true)\n";
+        o_ << "  br i1 " << exp << ", label %" << fast << ", label %" << tryb << "\n";
+        o_ << fast << ":\n";
+        std::string vf = fresh();
+        o_ << "  " << vf << " = load double, ptr " << p << ".v\n";
+        o_ << "  br label %" << join << "\n";
+        o_ << tryb << ":\n";
+        need("declare i32 @pyc_rt_unbox_float(ptr, ptr)");
+        std::string b = fresh(), ok = fresh(), ok1 = fresh();
+        o_ << "  " << b << " = load ptr, ptr " << p << ".b\n";
+        o_ << "  " << ok << " = call i32 @pyc_rt_unbox_float(ptr " << b
+           << ", ptr %float.scratch)\n";
+        o_ << "  " << ok1 << " = icmp eq i32 " << ok << ", 1\n";
+        std::string fail = "ffail" + std::to_string(tmp_++);
+        o_ << "  br i1 " << ok1 << ", label %" << fromb
+           << ", label %" << fail << "\n";
+        o_ << fail << ":\n";
+        emit_publish_dirty(false);
+        o_ << "  br label %bb" << in.target_else << "\n";
+        o_ << fromb << ":\n";
+        std::string vb = fresh();
+        o_ << "  " << vb << " = load double, ptr %float.scratch\n";
+        o_ << "  br label %" << join << "\n";
+        o_ << join << ":\n";
+        o_ << "  " << v(*in.result) << " = phi double [ " << vf << ", %" << fast
+           << " ], [ " << vb << ", %" << fromb << " ]\n";
+        o_ << "  br label %bb" << in.target << "\n";
+        tail_label_[cur_block_] = join;
+    }
+
+    void emit_float_unbox(const ir::Instr& in) {
+        need("declare i32 @pyc_rt_unbox_float(ptr, ptr)");
+        std::string ok = fresh(), ok1 = fresh();
+        std::string take = "ftake" + std::to_string(tmp_++);
+        o_ << "  " << ok << " = call i32 @pyc_rt_unbox_float(ptr " << v(in.args[0])
+           << ", ptr %float.scratch)\n";
+        o_ << "  " << ok1 << " = icmp eq i32 " << ok << ", 1\n";
+        std::string miss = "fmiss" + std::to_string(tmp_++);
+        o_ << "  br i1 " << ok1 << ", label %" << take
+           << ", label %" << miss << "\n";
+        o_ << miss << ":\n";
+        emit_publish_dirty(false);
+        o_ << "  br label %bb" << in.target_else << "\n";
+        o_ << take << ":\n";
+        o_ << "  " << v(*in.result) << " = load double, ptr %float.scratch\n";
+        o_ << "  br label %bb" << in.target << "\n";
+        tail_label_[cur_block_] = take;
+    }
+
+    void emit_float_store(const ir::Instr& in) {
+        std::string p = fslot(in.target);
+        std::string s = fresh(), is1 = fresh(), exp = fresh();
+        std::string fast = "fstf" + std::to_string(tmp_++);
+        std::string slow = "fsts" + std::to_string(tmp_++);
+        std::string join = "fstj" + std::to_string(tmp_++);
+        o_ << "  " << s << " = load i8, ptr " << p << ".s\n";
+        o_ << "  " << is1 << " = icmp eq i8 " << s << ", 1\n";
+        need("declare i1 @llvm.expect.i1(i1, i1)");
+        o_ << "  " << exp << " = call i1 @llvm.expect.i1(i1 " << is1
+           << ", i1 true)\n";
+        o_ << "  br i1 " << exp << ", label %" << fast << ", label %" << slow << "\n";
+        o_ << fast << ":\n";
+        o_ << "  store double " << v(in.args[0]) << ", ptr " << p << ".v\n";
+        o_ << "  store i8 1, ptr " << p << ".d\n";
+        o_ << "  br label %" << join << "\n";
+        o_ << slow << ":\n";
+        o_ << "  store double " << v(in.args[0]) << ", ptr " << p << ".v\n";
+        o_ << "  store i8 1, ptr " << p << ".s\n";
+        o_ << "  store i8 1, ptr " << p << ".d\n";
+        need("declare void @pyc_rt_decref(ptr)");
+        std::string old = fresh();
+        o_ << "  " << old << " = load ptr, ptr " << p << ".b\n";
+        o_ << "  store ptr null, ptr " << p << ".b\n";
+        o_ << "  call void @pyc_rt_decref(ptr " << old << ")\n";
+        o_ << "  br label %" << join << "\n";
+        o_ << join << ":\n";
+        tail_label_[cur_block_] = join;
+    }
+
+    void emit_float_load_boxed(const ir::Instr& in) {
+        std::string p = fslot(in.target);
+        std::string s = fresh(), unb = fresh();
+        std::string have = "fbh" + std::to_string(tmp_++);
+        std::string fast = "fbf" + std::to_string(tmp_++);
+        std::string box = "fbb" + std::to_string(tmp_++);
+        std::string join = "fbj" + std::to_string(tmp_++);
+        o_ << "  " << s << " = load i8, ptr " << p << ".s\n";
+        o_ << "  " << unb << " = icmp eq i8 " << s << ", 0\n";
+        emit_unbound(in, unb, have);
+        o_ << have << ":\n";
+        std::string is1 = fresh();
+        o_ << "  " << is1 << " = icmp eq i8 " << s << ", 1\n";
+        o_ << "  br i1 " << is1 << ", label %" << fast << ", label %" << box << "\n";
+        o_ << fast << ":\n";
+        need("declare ptr @PyFloat_FromDouble(double)");
+        std::string fv = fresh(), bp = fresh();
+        o_ << "  " << fv << " = load double, ptr " << p << ".v\n";
+        o_ << "  " << bp << " = call ptr @PyFloat_FromDouble(double " << fv << ")\n";
+        o_ << "  br label %" << join << "\n";
+        o_ << box << ":\n";
+        need("declare void @pyc_rt_incref(ptr)");
+        std::string bo = fresh();
+        o_ << "  " << bo << " = load ptr, ptr " << p << ".b\n";
+        o_ << "  call void @pyc_rt_incref(ptr " << bo << ")\n";
+        o_ << "  br label %" << join << "\n";
+        o_ << join << ":\n";
+        o_ << "  " << v(*in.result) << " = phi ptr [ " << bp << ", %" << fast
+           << " ], [ " << bo << ", %" << box << " ]\n";
+        tail_label_[cur_block_] = join;
+        check(in, v(*in.result), true);
+    }
+
+    void emit_float_store_boxed(const ir::Instr& in) {
+        std::string p = fslot(in.target);
+        need("declare i32 @pyc_rt_unbox_float(ptr, ptr)");
+        need("declare void @pyc_rt_decref(ptr)");
+        need("declare void @pyc_rt_incref(ptr)");
+        std::string ok = fresh(), ok1 = fresh();
+        std::string asf = "asf" + std::to_string(tmp_++);
+        std::string asbox = "asfb" + std::to_string(tmp_++);
+        std::string join = "asfj" + std::to_string(tmp_++);
+        o_ << "  " << ok << " = call i32 @pyc_rt_unbox_float(ptr " << v(in.args[0])
+           << ", ptr %float.scratch)\n";
+        o_ << "  " << ok1 << " = icmp eq i32 " << ok << ", 1\n";
+        o_ << "  br i1 " << ok1 << ", label %" << asf << ", label %" << asbox << "\n";
+        o_ << asf << ":\n";
+        std::string nv = fresh(), old1 = fresh();
+        o_ << "  " << nv << " = load double, ptr %float.scratch\n";
+        o_ << "  store double " << nv << ", ptr " << p << ".v\n";
         o_ << "  store i8 1, ptr " << p << ".s\n";
         o_ << "  " << old1 << " = load ptr, ptr " << p << ".b\n";
         o_ << "  store ptr null, ptr " << p << ".b\n";

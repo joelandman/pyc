@@ -169,11 +169,81 @@ cold run 0.07s) versus CPython 0.13–0.15s. The same program before
 this slice was about 0.11s versus 0.13s. The steady backedge does not
 call `PyLong_FromLongLong`.
 
+## C6 — float temporaries and accumulators of `+` `-` `*`
+
+**Status: closed.** Files: `compiler/include/pyc/ir/ir.hpp`,
+`compiler/src/ir.cpp`, `compiler/src/scope.cpp`,
+`compiler/src/lower.cpp`, `compiler/src/codegen.cpp`,
+`compiler/src/rt/support.cpp`, `compiler/include/pyc/rt/support.hpp`.
+
+`dx`, `dy`, `s += ...` in the numeric kernels are still boxed
+`PyFloat` operations. `Float64` exists on `ir::Type` and is unused.
+There is no float local set.
+
+**Fix.** A local is a float local when every binding is a float
+expression and the name is not a parameter, a cell, a comprehension
+target, or an `int_local`. A float expression is a `ConstFloat`, a
+name that is itself a float local, unary `+`/`-` of a float
+expression, or `+` `-` `*` whose leaves are only those, plus `Call`
+and `Subscript` (unboxed at runtime). `AugAssign` of `+` `-` `*` may
+have that same shape of value. Anything else drops the name: `/`,
+`//`, `%`, `**`, an int or string literal, an attribute, a list
+display, an unpacking target. A function that reads `locals`, `vars`,
+`eval`, `exec`, or `dir` gets no float locals, same as `int_locals`.
+
+Lower those names into a tagged slot (`double`, boxed object, state,
+dirty), parallel to the int slot. State 1 is a machine double this
+compiler produced. Loading state 2, or a `Call` / `Subscript` /
+non-candidate name used as an operand, calls `pyc_rt_unbox_float`:
+1 only for `PyFloat_CheckExact` (not a subclass, not an int, not
+`bool`). On 0, that operation takes the existing boxed
+`PyNumber_Add` / `Subtract` / `Multiply` path, once, with the
+operands already evaluated. The boxed result is stored back through
+the same slot: exact float becomes state 1, anything else state 2.
+
+`+` `-` `*` of two doubles is `fadd` / `fsub` / `fmul` with no
+`fast`, `nnan`, `ninf`, `nsz`, or `reassoc` flag. A float constant
+that becomes a machine operand is the IEEE hex of the `ConstFloat`
+already in the AST, not `%.17g`. Unary minus is `fneg` (or
+`fsub -0.0, x` if that is the only form that keeps the sign of zero
+identical to CPython; the signed-zero probe is the judge).
+
+Publishing matches C5. A float store sets the dirty flag and does not
+call `PyFloat_FromDouble`. The existing observe points publish dirty
+float slots with `PyFloat_FromDouble`, `pyc_rt_store_local`, and
+`pyc_rt_decref`, then clear the flag. Cold landing pads still do not
+publish. Do not publish on the 2047 idle periodic ticks or on a GIL
+check that does not drop.
+
+**Also in this fix, nothing else.** Do not unbox list or tuple
+storage. Do not turn `**` or `/` into a libm call. Do not coerce an
+int to a double on the fast path. Do not mark any new loop GIL-free.
+Do not change the warmup. Do not emit `nsw` changes. A failed unbox
+is the boxed number protocol, never a wrong value.
+
+**Done.** A float local is a tagged double slot. `+` `-` `*` and unary
+minus of those slots are bare `fadd` / `fsub` / `fmul` / `fneg`, with
+IEEE hex immediates and no fast-math flags. A value that is not an
+exact `PyFloat` deopts that operation to `PyNumber_*`. Dirty slots
+publish with `PyFloat_FromDouble` at the C5 observe points. `/`, `**`,
+and list storage stay boxed. The seven float probes match the sysroot
+at `-O0` and `-O2`. `int_aug_mul_overflow.py` and `int_frame_observe.py`
+still match at `-O2`. `make -C verify fast`: 885/885 impactful, 883
+byte-identical. `make -C verify verify`: 907/907 impactful, 905
+byte-identical, nothing regressed against the previous 894. That run
+is now `compiler/baseline-language.json`.
+The two `STDERR_DIFFERS` rows are still `case_208.py` / `case_209.py`.
+On hal9k, the smoke harness (`-O2`, 1 warmup + 7 runs, medians) after
+this slice: nbody 1.299s versus CPython 1.738s (1.34×), spectralnorm
+1.082s versus 1.455s (1.34×). Stdout matched. Those ratios sit in the
+same band as the pre-C5 smoke on this host.
+
 ## Order
 
-C1, C2, C4, and C5 are closed. Unboxing may proceed only on top of a
-multiply that deopts when the product does not fit in i64. Float
-temporaries are the next performance slice. Do not unbox list storage.
+C1, C2, C4, C5, and C6 are closed. Unboxing may proceed only on top of
+a multiply that deopts when the product does not fit in i64. Do not
+unbox list storage. Do not turn `**` or `/` into a libm call without a
+proof that it matches CPython.
 
 ## Locations — `instr_ptr` for traceback carets
 

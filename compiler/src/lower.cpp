@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cerrno>
 #include <cstdint>
+#include <bit>
 #include <functional>
 #include <algorithm>
 #include <map>
@@ -36,6 +37,10 @@ namespace pyc {
 std::set<std::string> int_locals(const std::vector<std::string>&,
                                  const std::vector<pyc::ast::stmt>&,
                                  const std::set<std::string>&);
+std::set<std::string> float_locals(const std::vector<std::string>&,
+                                   const std::vector<pyc::ast::stmt>&,
+                                   const std::set<std::string>&,
+                                   const std::set<std::string>&);
 std::vector<std::string> function_locals(const std::vector<std::string>&,
                                         const std::vector<pyc::ast::stmt>&);
 std::set<std::string> nested_reads(const std::vector<pyc::ast::stmt>&);
@@ -286,6 +291,7 @@ private:
     // level, where every name is a global.
     std::map<std::string, std::uint32_t> locals_;
     std::set<std::string> int_locals_;
+    std::set<std::string> float_locals_;
     std::map<std::string, ir::Value> live_i64_;
     std::map<std::string, std::pair<std::int64_t, std::int64_t>> int_bounds_;
     std::vector<std::optional<std::int64_t>> loop_trips_;
@@ -922,6 +928,7 @@ private:
         std::set<std::string> comp_only;
         std::set<std::string> comp_fast;
         std::vector<CompRestore> comp_restores;
+        std::set<std::string> floats;
     };
 
     FnScope begin_function(const std::string& name,
@@ -936,6 +943,7 @@ private:
         sc.comp_only = comp_only_;
         sc.comp_fast = comp_fast_;
         sc.comp_restores = comp_restores_;
+        sc.floats = float_locals_;
         type_param_env_.clear();
         comp_only_.clear();
         comp_fast_.clear();
@@ -962,6 +970,7 @@ private:
         enclosing_cells_.push_back(sc.cells);
         cells_.clear();
         int_locals_.clear();
+        float_locals_.clear();
         live_i64_.clear();
         int_bounds_.clear();
         loop_trips_.clear();
@@ -983,6 +992,7 @@ private:
         fin_stack_ = sc.fins; handled_stack_ = sc.handled;
         fin_loop_depth_ = sc.fin_depth;
         int_locals_ = sc.ints;
+        float_locals_ = sc.floats;
         live_i64_ = sc.live_i64;
         force_boxed_ints_ = sc.force_boxed_ints;
         range_n_ = sc.ranges;
@@ -2371,6 +2381,7 @@ private:
         auto outer_cells = cells_;
         auto outer_enclosing = enclosing_cells_;
         auto outer_ints = int_locals_;
+        auto outer_floats = float_locals_;
         auto outer_live = live_i64_;
         auto outer_force_boxed = force_boxed_ints_;
         auto outer_ranges = range_n_;
@@ -2623,6 +2634,18 @@ private:
             for (std::size_t i = 0; i < all_locals.size() && i < alias_raw.size(); ++i)
                 if (raw_ints.count(alias_raw[i])) published.insert(all_locals[i]);
             cur()->int_locals = std::move(published);
+            std::set<std::string> raw_fl = float_locals(slotnames, n.body, inner, raw_ints);
+            float_locals_ = raw_fl;
+            std::set<std::string> published_fl;
+            for (std::size_t i = 0; i < all_locals.size() && i < alias_raw.size(); ++i)
+                if (raw_fl.count(alias_raw[i])) published_fl.insert(all_locals[i]);
+            cur()->float_locals = std::move(published_fl);
+            if (std::getenv("PYC_DUMP_INTLOCALS")) {
+                std::fprintf(stderr, "floatlocals %s:", n.name.c_str());
+                for (const std::string& l : raw_fl)
+                    std::fprintf(stderr, " %s", l.c_str());
+                std::fprintf(stderr, "\n");
+            }
         }
         live_i64_.clear();
         int_bounds_.clear();
@@ -2721,6 +2744,7 @@ private:
         cells_ = outer_cells; enclosing_cells_ = outer_enclosing;
         qual_ = outer_qual;
         int_locals_ = outer_ints;
+        float_locals_ = outer_floats;
         live_i64_ = outer_live;
         force_boxed_ints_ = outer_force_boxed;
         range_n_ = outer_ranges;
@@ -3523,6 +3547,487 @@ private:
         return m;
     }
 
+    // A value the float fast path can produce, plus the boxed operand to use
+    // when an unbox misses. `pure` is a machine double with no failure edge.
+    // `always_obj` means `obj` is the evaluated object on both outcomes
+    // (a call or subscript, evaluated once). Otherwise `obj` is null when
+    // `ok` is true and the owned object when it is false.
+    struct FVal {
+        bool pure = false;
+        bool always_obj = false;
+        ir::Value dbl{};
+        ir::Value obj{};
+        ir::Value ok{};
+    };
+
+    // Clang 22's IR parser rejects the C99 spelling (0x1.0p+0): it lexes the
+    // token as an integer. The 16-digit IEEE hex is the form fp() already
+    // emits, and it keeps the sign of zero, NaN payloads, and inf.
+    static std::string f64_text(double d) {
+        std::uint64_t bits = std::bit_cast<std::uint64_t>(d);
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "0x%016llX",
+                      static_cast<unsigned long long>(bits));
+        return buf;
+    }
+
+    ir::Value emit_f64(double d, const SourceLoc& loc) {
+        ir::Value out = cur()->fresh(ir::Type{ir::Type::Kind::Float64, {}});
+        emit(ir::Instr{ir::Op::F64Const, {}, out, Ownership::NotAnObject,
+                       f64_text(d), 0, 0, loc, std::nullopt});
+        return out;
+    }
+
+    ir::Value emit_f64_op(ir::Op op, std::vector<ir::Value> args, const SourceLoc& loc) {
+        ir::Value out = cur()->fresh(ir::Type{ir::Type::Kind::Float64, {}});
+        emit(ir::Instr{op, std::move(args), out, Ownership::NotAnObject,
+                       "", 0, 0, loc, std::nullopt});
+        return out;
+    }
+
+    ir::Value emit_i32(int v, const SourceLoc& loc) {
+        ir::Value out = cur()->fresh(ir::Type{ir::Type::Kind::Bool, {}});
+        emit(ir::Instr{ir::Op::IntConst, {}, out, Ownership::NotAnObject,
+                       std::to_string(v), 0, 0, loc, std::nullopt});
+        return out;
+    }
+
+    ir::Value emit_null(const SourceLoc& loc) {
+        ir::Value out = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+        emit(ir::Instr{ir::Op::ConstNull, {}, out, Ownership::AlwaysNull,
+                       "", 0, 0, loc, std::nullopt});
+        return out;
+    }
+
+    ir::Value emit_float_box(const ir::Value& dbl, const SourceLoc& loc) {
+        ir::Value out = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+        emit(ir::Instr{ir::Op::FloatBox, {dbl}, out, Ownership::Owned,
+                       "", 0, 0, loc, make_landing_pad(loc)});
+        return out;
+    }
+
+    ir::Value emit_kind_phi(ir::Type::Kind kind, Ownership own,
+                            const std::vector<ir::Value>& vals,
+                            const std::vector<std::uint32_t>& blocks,
+                            const SourceLoc& loc) {
+        ir::Value out = cur()->fresh(ir::Type{kind, {}});
+        ir::Instr in{ir::Op::Phi, vals, out, own, "", 0, 0, loc, std::nullopt};
+        in.phi_blocks = blocks;
+        cur()->blocks[blk_].instrs.insert(cur()->blocks[blk_].instrs.begin(),
+                                          std::move(in));
+        if (own == Ownership::Owned) mark_owned(out);
+        return out;
+    }
+
+    void branch_all_ok(const std::vector<ir::Value>& oks, std::uint32_t okb,
+                       std::uint32_t bad, const SourceLoc& loc) {
+        if (oks.empty()) {
+            emit_br(okb, loc);
+            return;
+        }
+        for (std::size_t i = 0; i < oks.size(); ++i) {
+            std::uint32_t next = (i + 1 == oks.size()) ? okb : new_block("flt.ok");
+            emit_condbr(oks[i], next, bad, loc);
+            if (i + 1 != oks.size()) set_block(next);
+        }
+    }
+
+    // Real objects only. A maybe-value's object is null on the ok edge, and
+    // decref of that null would call into the runtime on the steady path.
+    void fast_drop(const FVal& v, const SourceLoc& loc) {
+        if (v.always_obj) emit_decref(v.obj, loc);
+    }
+
+    ir::Value materialize(FVal v, const SourceLoc& loc, bool* ok) {
+        if (v.pure) {
+            ir::Value b = emit_float_box(v.dbl, loc);
+            mark_owned(b);
+            return b;
+        }
+        if (v.always_obj) return v.obj;
+        std::uint32_t take = new_block("flt.box");
+        std::uint32_t use = new_block("flt.use");
+        std::uint32_t done = new_block("flt.boxd");
+        emit_condbr(v.ok, take, use, loc);
+        set_block(take);
+        ir::Value boxed = emit_float_box(v.dbl, loc);
+        mark_owned(boxed);
+        emit_br(done, loc);
+        // The take-edge pad already snapshotted `boxed`. Drop it before the
+        // use edge's pad is built: that edge never defined the box.
+        forget(boxed);
+        set_block(use);
+        emit_br(done, loc);
+        set_block(done);
+        ir::Value phi = emit_kind_phi(ir::Type::Kind::Boxed, Ownership::Owned,
+                                      {boxed, v.obj}, {take, use}, loc);
+        forget(v.obj);
+        *ok = true;
+        return phi;
+    }
+
+    bool is_float_leaf(const expr& e) const {
+        if (std::holds_alternative<Call>(e.v) || std::holds_alternative<Subscript>(e.v))
+            return true;
+        return is_float_expr(e);
+    }
+
+    bool is_float_expr(const expr& e) const {
+        if (const Constant* c = std::get_if<Constant>(&e.v))
+            return std::holds_alternative<ConstFloat>(c->value.v);
+        if (const Name* n = std::get_if<Name>(&e.v))
+            return float_locals_.count(n->id) > 0;
+        if (const UnaryOp* u = std::get_if<UnaryOp>(&e.v)) {
+            if (!u->operand) return false;
+            if (!std::holds_alternative<UAdd>(u->op.v)
+                && !std::holds_alternative<USub>(u->op.v))
+                return false;
+            return is_float_expr(*u->operand);
+        }
+        if (const BinOp* b = std::get_if<BinOp>(&e.v)) {
+            if (!b->left || !b->right) return false;
+            if (!std::holds_alternative<Add>(b->op.v)
+                && !std::holds_alternative<Sub>(b->op.v)
+                && !std::holds_alternative<Mult>(b->op.v))
+                return false;
+            return is_float_leaf(*b->left) && is_float_leaf(*b->right);
+        }
+        return false;
+    }
+
+    bool emit_float_load_val(const std::string& name, std::uint32_t slot,
+                             FVal* out, const SourceLoc& loc) {
+        ir::Value dbl = cur()->fresh(ir::Type{ir::Type::Kind::Float64, {}});
+        std::uint32_t okb = new_block("flt.ld.ok");
+        std::uint32_t bad = new_block("flt.ld.bad");
+        std::uint32_t done = new_block("flt.ld.done");
+        ir::Instr in{ir::Op::FloatLoad, {}, dbl, Ownership::NotAnObject,
+                     name, 0, 0, loc, make_landing_pad(loc)};
+        in.has_imm = true;
+        in.imm = slot;
+        in.target = okb;
+        in.target_else = bad;
+        emit(std::move(in));
+        set_block(okb);
+        ir::Value ok1 = emit_i32(1, loc);
+        ir::Value nul = emit_null(loc);
+        emit_br(done, loc);
+        set_block(bad);
+        ir::Value obj = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+        emit(ir::Instr{ir::Op::LoadLocal, {}, obj, Ownership::Owned, name,
+                       slot, 0, loc, make_landing_pad(loc)});
+        mark_owned(obj);
+        ir::Value ok0 = emit_i32(0, loc);
+        ir::Value z = emit_f64(0.0, loc);
+        emit_br(done, loc);
+        set_block(done);
+        out->pure = false;
+        out->always_obj = false;
+        out->ok = emit_kind_phi(ir::Type::Kind::Bool, Ownership::NotAnObject,
+                                {ok1, ok0}, {okb, bad}, loc);
+        out->dbl = emit_kind_phi(ir::Type::Kind::Float64, Ownership::NotAnObject,
+                                 {dbl, z}, {okb, bad}, loc);
+        out->obj = emit_kind_phi(ir::Type::Kind::Boxed, Ownership::Owned,
+                                 {nul, obj}, {okb, bad}, loc);
+        forget(obj);
+        return true;
+    }
+
+    bool emit_unbox_val(const ir::Value& obj, FVal* out, const SourceLoc& loc) {
+        ir::Value dbl = cur()->fresh(ir::Type{ir::Type::Kind::Float64, {}});
+        std::uint32_t okb = new_block("flt.ub.ok");
+        std::uint32_t bad = new_block("flt.ub.bad");
+        std::uint32_t done = new_block("flt.ub.done");
+        ir::Instr in{ir::Op::FloatUnbox, {obj}, dbl, Ownership::NotAnObject,
+                     "", 0, 0, loc, std::nullopt};
+        in.target = okb;
+        in.target_else = bad;
+        emit(std::move(in));
+        set_block(okb);
+        ir::Value ok1 = emit_i32(1, loc);
+        emit_br(done, loc);
+        set_block(bad);
+        ir::Value ok0 = emit_i32(0, loc);
+        ir::Value z = emit_f64(0.0, loc);
+        emit_br(done, loc);
+        set_block(done);
+        out->pure = false;
+        out->always_obj = true;
+        out->obj = obj;
+        out->ok = emit_kind_phi(ir::Type::Kind::Bool, Ownership::NotAnObject,
+                                {ok1, ok0}, {okb, bad}, loc);
+        out->dbl = emit_kind_phi(ir::Type::Kind::Float64, Ownership::NotAnObject,
+                                 {dbl, z}, {okb, bad}, loc);
+        return true;
+    }
+
+    bool emit_float_neg(FVal inner, FVal* out, const SourceLoc& loc) {
+        if (inner.pure) {
+            out->pure = true;
+            out->always_obj = false;
+            out->dbl = emit_f64_op(ir::Op::FloatNeg, {inner.dbl}, loc);
+            return true;
+        }
+        std::uint32_t fast = new_block("flt.neg.fast");
+        std::uint32_t slow = new_block("flt.neg.slow");
+        std::uint32_t done = new_block("flt.neg.done");
+        branch_all_ok({inner.ok}, fast, slow, loc);
+        set_block(fast);
+        ir::Value fd = emit_f64_op(ir::Op::FloatNeg, {inner.dbl}, loc);
+        fast_drop(inner, loc);
+        ir::Value fok = emit_i32(1, loc);
+        ir::Value fnul = emit_null(loc);
+        emit_br(done, loc);
+        set_block(slow);
+        bool ok = true;
+        call_capi("pyc_rt_gil_acquire", {}, loc, &ok);
+        if (!ok) return false;
+        ir::Value obj = materialize(inner, loc, &ok);
+        if (!ok) return false;
+        ir::Value boxed = call_capi("PyNumber_Negative", {obj}, loc, &ok, {obj});
+        if (!ok) return false;
+        mark_owned(boxed);
+        ir::Value sok = emit_i32(0, loc);
+        ir::Value z = emit_f64(0.0, loc);
+        std::uint32_t slow_from = static_cast<std::uint32_t>(blk_);
+        emit_br(done, loc);
+        set_block(done);
+        out->pure = false;
+        out->always_obj = false;
+        out->ok = emit_kind_phi(ir::Type::Kind::Bool, Ownership::NotAnObject,
+                                {fok, sok}, {fast, slow_from}, loc);
+        out->dbl = emit_kind_phi(ir::Type::Kind::Float64, Ownership::NotAnObject,
+                                 {fd, z}, {fast, slow_from}, loc);
+        out->obj = emit_kind_phi(ir::Type::Kind::Boxed, Ownership::Owned,
+                                 {fnul, boxed}, {fast, slow_from}, loc);
+        forget(boxed);
+        return true;
+    }
+
+    bool emit_float_binop(ir::Op op, const char* sym, FVal lhs, FVal rhs,
+                          FVal* out, const SourceLoc& loc) {
+        if (lhs.pure && rhs.pure) {
+            out->pure = true;
+            out->always_obj = false;
+            out->dbl = emit_f64_op(op, {lhs.dbl, rhs.dbl}, loc);
+            return true;
+        }
+        std::uint32_t fast = new_block("flt.op.fast");
+        std::uint32_t slow = new_block("flt.op.slow");
+        std::uint32_t done = new_block("flt.op.done");
+        std::vector<ir::Value> oks;
+        if (!lhs.pure) oks.push_back(lhs.ok);
+        if (!rhs.pure) oks.push_back(rhs.ok);
+        branch_all_ok(oks, fast, slow, loc);
+        set_block(fast);
+        ir::Value fd = emit_f64_op(op, {lhs.dbl, rhs.dbl}, loc);
+        fast_drop(lhs, loc);
+        fast_drop(rhs, loc);
+        ir::Value fok = emit_i32(1, loc);
+        ir::Value fnul = emit_null(loc);
+        emit_br(done, loc);
+        set_block(slow);
+        bool ok = true;
+        call_capi("pyc_rt_gil_acquire", {}, loc, &ok);
+        if (!ok) return false;
+        ir::Value lo = materialize(lhs, loc, &ok);
+        if (!ok) return false;
+        ir::Value ro = materialize(rhs, loc, &ok);
+        if (!ok) return false;
+        ir::Value boxed = call_capi(sym, {lo, ro}, loc, &ok, {lo, ro});
+        if (!ok) return false;
+        mark_owned(boxed);
+        ir::Value sok = emit_i32(0, loc);
+        ir::Value z = emit_f64(0.0, loc);
+        std::uint32_t slow_from = static_cast<std::uint32_t>(blk_);
+        emit_br(done, loc);
+        set_block(done);
+        out->pure = false;
+        out->always_obj = false;
+        out->ok = emit_kind_phi(ir::Type::Kind::Bool, Ownership::NotAnObject,
+                                {fok, sok}, {fast, slow_from}, loc);
+        out->dbl = emit_kind_phi(ir::Type::Kind::Float64, Ownership::NotAnObject,
+                                 {fd, z}, {fast, slow_from}, loc);
+        out->obj = emit_kind_phi(ir::Type::Kind::Boxed, Ownership::Owned,
+                                 {fnul, boxed}, {fast, slow_from}, loc);
+        forget(boxed);
+        return true;
+    }
+
+    bool emit_fval(const expr& e, FVal* out, const SourceLoc& loc) {
+        if (const Constant* c = std::get_if<Constant>(&e.v)) {
+            const ConstFloat* f = std::get_if<ConstFloat>(&c->value.v);
+            if (!f) return false;
+            out->pure = true;
+            out->always_obj = false;
+            out->dbl = emit_f64(f->value, loc);
+            return true;
+        }
+        if (const Name* n = std::get_if<Name>(&e.v)) {
+            auto it = locals_.find(n->id);
+            if (it == locals_.end() || !float_locals_.count(n->id)) return false;
+            return emit_float_load_val(n->id, it->second, out, loc);
+        }
+        if (const UnaryOp* u = std::get_if<UnaryOp>(&e.v)) {
+            if (!u->operand) return false;
+            if (std::holds_alternative<UAdd>(u->op.v))
+                return emit_fval(*u->operand, out, loc);
+            if (!std::holds_alternative<USub>(u->op.v)) return false;
+            if (const Constant* c = std::get_if<Constant>(&u->operand->v)) {
+                if (const ConstFloat* f = std::get_if<ConstFloat>(&c->value.v)) {
+                    double neg = std::bit_cast<double>(
+                        std::bit_cast<std::uint64_t>(f->value) ^ (std::uint64_t{1} << 63));
+                    out->pure = true;
+                    out->always_obj = false;
+                    out->dbl = emit_f64(neg, loc);
+                    return true;
+                }
+            }
+            FVal inner;
+            if (!emit_fval(*u->operand, &inner, loc)) return false;
+            return emit_float_neg(inner, out, loc);
+        }
+        if (std::holds_alternative<Call>(e.v) || std::holds_alternative<Subscript>(e.v)) {
+            bool ok = true;
+            ir::Value obj = lower_expr(e, &ok);
+            if (!ok || !obj.valid()) return false;
+            if (!owns(obj)) mark_owned(obj);
+            return emit_unbox_val(obj, out, loc);
+        }
+        if (const BinOp* b = std::get_if<BinOp>(&e.v)) {
+            ir::Op op;
+            const char* sym = nullptr;
+            if (std::holds_alternative<Add>(b->op.v)) {
+                op = ir::Op::FloatAdd; sym = "PyNumber_Add";
+            } else if (std::holds_alternative<Sub>(b->op.v)) {
+                op = ir::Op::FloatSub; sym = "PyNumber_Subtract";
+            } else if (std::holds_alternative<Mult>(b->op.v)) {
+                op = ir::Op::FloatMul; sym = "PyNumber_Multiply";
+            } else return false;
+            FVal lhs, rhs;
+            if (!emit_fval(*b->left, &lhs, loc)) return false;
+            if (!emit_fval(*b->right, &rhs, loc)) return false;
+            return emit_float_binop(op, sym, lhs, rhs, out, loc);
+        }
+        return false;
+    }
+
+    void emit_float_store_dbl(const std::string& name, std::uint32_t slot,
+                              const ir::Value& dbl, const SourceLoc& loc) {
+        emit(ir::Instr{ir::Op::FloatStore, {dbl}, std::nullopt,
+                       Ownership::NotAnObject, name, slot, 0, loc, std::nullopt});
+    }
+
+    bool store_float_val(const std::string& name, std::uint32_t slot,
+                         FVal v, const SourceLoc& loc) {
+        if (v.pure) {
+            emit_float_store_dbl(name, slot, v.dbl, loc);
+            return true;
+        }
+        std::uint32_t fast = new_block("flt.sv.fast");
+        std::uint32_t slow = new_block("flt.sv.slow");
+        std::uint32_t done = new_block("flt.sv.done");
+        branch_all_ok({v.ok}, fast, slow, loc);
+        set_block(fast);
+        fast_drop(v, loc);
+        emit_float_store_dbl(name, slot, v.dbl, loc);
+        emit_br(done, loc);
+        set_block(slow);
+        bool ok = true;
+        call_capi("pyc_rt_gil_acquire", {}, loc, &ok);
+        if (!ok) return false;
+        ir::Value obj = materialize(v, loc, &ok);
+        if (!ok) return false;
+        store_name(name, obj, loc);
+        emit_br(done, loc);
+        set_block(done);
+        return true;
+    }
+
+    bool store_float_computed(const std::string& name, std::uint32_t slot,
+                              ir::Op op, const char* sym, FVal lhs, FVal rhs,
+                              const SourceLoc& loc) {
+        if (lhs.pure && rhs.pure) {
+            emit_float_store_dbl(name, slot, emit_f64_op(op, {lhs.dbl, rhs.dbl}, loc), loc);
+            return true;
+        }
+        std::uint32_t fast = new_block("flt.st.fast");
+        std::uint32_t slow = new_block("flt.st.slow");
+        std::uint32_t done = new_block("flt.st.done");
+        std::vector<ir::Value> oks;
+        if (!lhs.pure) oks.push_back(lhs.ok);
+        if (!rhs.pure) oks.push_back(rhs.ok);
+        branch_all_ok(oks, fast, slow, loc);
+        set_block(fast);
+        fast_drop(lhs, loc);
+        fast_drop(rhs, loc);
+        emit_float_store_dbl(name, slot, emit_f64_op(op, {lhs.dbl, rhs.dbl}, loc), loc);
+        emit_br(done, loc);
+        set_block(slow);
+        bool ok = true;
+        call_capi("pyc_rt_gil_acquire", {}, loc, &ok);
+        if (!ok) return false;
+        ir::Value lo = materialize(lhs, loc, &ok);
+        if (!ok) return false;
+        ir::Value ro = materialize(rhs, loc, &ok);
+        if (!ok) return false;
+        ir::Value boxed = call_capi(sym, {lo, ro}, loc, &ok, {lo, ro});
+        if (!ok) return false;
+        mark_owned(boxed);
+        store_name(name, boxed, loc);
+        emit_br(done, loc);
+        set_block(done);
+        return true;
+    }
+
+    bool can_store_float(const std::string& name, const expr& value) const {
+        if (!class_ns_.empty() || !float_locals_.count(name) || cells_.count(name))
+            return false;
+        if (!locals_.count(name)) return false;
+        return is_float_expr(value);
+    }
+
+    bool can_aug_float(const AugAssign& n) const {
+        if (!class_ns_.empty() || !n.target || !n.value) return false;
+        const Name* nm = std::get_if<Name>(&n.target->v);
+        if (!nm || !float_locals_.count(nm->id) || cells_.count(nm->id)) return false;
+        if (!locals_.count(nm->id)) return false;
+        if (!std::holds_alternative<Add>(n.op.v)
+            && !std::holds_alternative<Sub>(n.op.v)
+            && !std::holds_alternative<Mult>(n.op.v))
+            return false;
+        return is_float_expr(*n.value);
+    }
+
+    bool try_store_float(const std::string& name, const expr& value,
+                         const SourceLoc& loc) {
+        auto it = locals_.find(name);
+        if (it == locals_.end()) return false;
+        FVal v;
+        if (!emit_fval(value, &v, loc)) return false;
+        return store_float_val(name, it->second, v, loc);
+    }
+
+    bool try_aug_float(const AugAssign& n) {
+        const Name* nm = std::get_if<Name>(&n.target->v);
+        if (!nm) return false;
+        auto it = locals_.find(nm->id);
+        if (it == locals_.end()) return false;
+        ir::Op op;
+        const char* sym;
+        if (std::holds_alternative<Add>(n.op.v)) {
+            op = ir::Op::FloatAdd; sym = "PyNumber_InPlaceAdd";
+        } else if (std::holds_alternative<Sub>(n.op.v)) {
+            op = ir::Op::FloatSub; sym = "PyNumber_InPlaceSubtract";
+        } else if (std::holds_alternative<Mult>(n.op.v)) {
+            op = ir::Op::FloatMul; sym = "PyNumber_InPlaceMultiply";
+        } else return false;
+        FVal lhs, rhs;
+        if (!emit_fval(*n.target, &lhs, n.loc)) return false;
+        if (!emit_fval(*n.value, &rhs, n.loc)) return false;
+        return store_float_computed(nm->id, it->second, op, sym, lhs, rhs, n.loc);
+    }
+
     bool try_aug_int(const AugAssign& n) {
         if (force_boxed_ints_) return false;
         const Name* nm = n.target ? std::get_if<Name>(&n.target->v) : nullptr;
@@ -3621,6 +4126,7 @@ private:
     // change observable behaviour for every mutable type.
     bool lower_augassign(const AugAssign& n) {
         if (try_aug_int(n)) return true;
+        if (can_aug_float(n)) return try_aug_float(n);
         const char* sym = nullptr;
         std::visit(ov{
             [&](const Add&)      { sym = "PyNumber_InPlaceAdd"; },
@@ -7022,6 +7528,8 @@ private:
         if (a.targets.size() == 1) {
             if (const Name* nm = std::get_if<Name>(&a.targets[0].v)) {
                 if (try_store_int(nm->id, *a.value, a.loc)) return true;
+                if (can_store_float(nm->id, *a.value))
+                    return try_store_float(nm->id, *a.value, a.loc);
             }
         }
         bool ok = true;

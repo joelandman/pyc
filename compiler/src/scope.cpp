@@ -938,6 +938,161 @@ std::set<std::string> int_locals(const std::vector<std::string>& params,
     return c.cand;
 }
 
+// Float locals: every binding is a float expression, and the name is not a
+// parameter, a cell, a comprehension target, or an int local. A float
+// expression is a ConstFloat, a float-local name, unary +/− of one, or
+// + − * whose leaves are only those plus Call and Subscript. Anything else
+// drops the name. A function that reads locals/vars/eval/exec/dir gets none.
+namespace {
+struct FloatCandidates {
+    std::set<std::string> cand;
+    bool changed = false;
+
+    static bool is_const_float(const expr& e) {
+        const Constant* c = std::get_if<Constant>(&e.v);
+        return c && std::holds_alternative<ConstFloat>(c->value.v);
+    }
+
+    bool is_float(const expr& e) const {
+        if (is_const_float(e)) return true;
+        if (const Name* n = std::get_if<Name>(&e.v)) return cand.count(n->id) > 0;
+        if (const UnaryOp* u = std::get_if<UnaryOp>(&e.v)) {
+            if (!std::holds_alternative<UAdd>(u->op.v)
+                && !std::holds_alternative<USub>(u->op.v))
+                return false;
+            return u->operand && is_float(*u->operand);
+        }
+        if (const BinOp* b = std::get_if<BinOp>(&e.v)) {
+            if (!std::holds_alternative<Add>(b->op.v)
+                && !std::holds_alternative<Sub>(b->op.v)
+                && !std::holds_alternative<Mult>(b->op.v))
+                return false;
+            return b->left && b->right && is_leaf(*b->left) && is_leaf(*b->right);
+        }
+        return false;
+    }
+
+    // Call and Subscript are leaves of + − *, not float expressions on their own.
+    bool is_leaf(const expr& e) const {
+        if (std::holds_alternative<Call>(e.v) || std::holds_alternative<Subscript>(e.v))
+            return true;
+        return is_float(e);
+    }
+
+    static bool float_aug(const operator_& op) {
+        return std::holds_alternative<Add>(op.v) || std::holds_alternative<Sub>(op.v)
+            || std::holds_alternative<Mult>(op.v);
+    }
+
+    void drop(const std::string& n) {
+        if (cand.erase(n)) changed = true;
+    }
+
+    void bind(const expr& target, const expr* value) {
+        if (const Name* n = std::get_if<Name>(&target.v)) {
+            if (!cand.count(n->id)) return;
+            if (!value || !is_float(*value)) drop(n->id);
+            return;
+        }
+        if (const Tuple* t = std::get_if<Tuple>(&target.v)) {
+            for (const expr& x : t->elts) bind(x, nullptr);
+            return;
+        }
+        if (const List* l = std::get_if<List>(&target.v)) {
+            for (const expr& x : l->elts) bind(x, nullptr);
+            return;
+        }
+        if (const Starred* s = std::get_if<Starred>(&target.v)) {
+            if (s->value) bind(*s->value, nullptr);
+        }
+    }
+
+    void block(const std::vector<stmt>& body) { for (const stmt& s : body) one(s); }
+
+    void one(const stmt& s) {
+        std::visit(ov{
+            [&](const Assign& n)    { for (const expr& t : n.targets) bind(t, &*n.value); },
+            [&](const AugAssign& n) {
+                if (!n.target) return;
+                const Name* nm = std::get_if<Name>(&n.target->v);
+                if (!nm || !cand.count(nm->id)) return;
+                if (!float_aug(n.op) || !n.value || !is_float(*n.value)) drop(nm->id);
+            },
+            [&](const AnnAssign& n) { if (n.target) bind(*n.target,
+                                          n.value ? &**n.value : nullptr); },
+            [&](const For& n)       { if (n.target) bind(*n.target, nullptr);
+                                      block(n.body); block(n.orelse); },
+            [&](const AsyncFor& n)  { if (n.target) bind(*n.target, nullptr);
+                                      block(n.body); block(n.orelse); },
+            [&](const While& n)     { block(n.body); block(n.orelse); },
+            [&](const If& n)        { block(n.body); block(n.orelse); },
+            [&](const With& n)      { for (const withitem& w : n.items)
+                                          if (w.optional_vars) bind(**w.optional_vars, nullptr);
+                                      block(n.body); },
+            [&](const AsyncWith& n) { for (const withitem& w : n.items)
+                                          if (w.optional_vars) bind(**w.optional_vars, nullptr);
+                                      block(n.body); },
+            [&](const Try& n)       { block(n.body); block(n.orelse); block(n.finalbody);
+                                      for (const excepthandler& h : n.handlers) handler(h); },
+            [&](const TryStar& n)   { block(n.body); block(n.orelse); block(n.finalbody);
+                                      for (const excepthandler& h : n.handlers) handler(h); },
+            [&](const Match& n)     { for (const match_case& c : n.cases) {
+                                          for (const std::string& b : IntCandidates::match_captures(*c.pattern))
+                                              drop(b);
+                                          block(c.body); } },
+            [&](const FunctionDef& n)      { drop(n.name); },
+            [&](const AsyncFunctionDef& n) { drop(n.name); },
+            [&](const ClassDef& n)         { drop(n.name); },
+            [&](const Import& n)      { for (const alias& a : n.names)
+                                            drop(a.asname ? *a.asname
+                                                          : a.name.substr(0, a.name.find('.'))); },
+            [&](const ImportFrom& n)  { for (const alias& a : n.names)
+                                            drop(a.asname ? *a.asname : a.name); },
+            [&](const Delete& n)      { for (const expr& t : n.targets)
+                                            if (const Name* nm = std::get_if<Name>(&t.v)) drop(nm->id); },
+            [&](const Global& n)      { for (const std::string& x : n.names) drop(x); },
+            [&](const Nonlocal& n)    { for (const std::string& x : n.names) drop(x); },
+            [&](const TypeAlias& n)   { if (n.name) bind(*n.name, nullptr); },
+            [&](const Return&){}, [&](const Expr&){}, [&](const Pass&){},
+            [&](const Break&){}, [&](const Continue&){}, [&](const Raise&){},
+            [&](const Assert&){},
+        }, s.v);
+    }
+
+    void handler(const excepthandler& h) {
+        std::visit(ov{
+            [&](const ExceptHandler& eh) {
+                if (eh.name) drop(*eh.name);
+                block(eh.body);
+            },
+        }, h.v);
+    }
+};
+}  // namespace
+
+std::set<std::string> float_locals(const std::vector<std::string>& params,
+                                  const std::vector<stmt>& body,
+                                  const std::set<std::string>& captured,
+                                  const std::set<std::string>& ints) {
+    FloatCandidates c;
+    for (const std::string& n : function_locals(params, body)) c.cand.insert(n);
+    {
+        Collector binds;
+        binds.block(body);
+        for (const std::string& n : binds.comp_targets) c.cand.erase(n);
+    }
+    for (const std::string& n : captured) c.cand.erase(n);
+    for (const std::string& p : params) c.cand.erase(p);
+    for (const std::string& n : ints) c.cand.erase(n);
+    {
+        std::set<std::string> reads = all_reads(body);
+        for (const char* n : {"locals", "vars", "eval", "exec", "dir"})
+            if (reads.count(n)) return {};
+    }
+    do { c.changed = false; c.block(body); } while (c.changed);
+    return c.cand;
+}
+
 // Names read anywhere inside NESTED functions/lambdas/comprehensions of this
 // body. Intersected with the enclosing function's locals, this is exactly the
 // set that must live in cells: a variable is only a cell variable because

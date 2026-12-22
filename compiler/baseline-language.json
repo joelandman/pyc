@@ -1,6 +1,6 @@
 {
   "schema": 4,
-  "jobs": 64,
+  "jobs": 32,
   "longrunning": {
     "timeout": 600.0,
     "jobs": 0,
@@ -9,7 +9,7 @@
   "oracle": {
     "path": "/home/joe/opt/py-sysroots/cp314-3.14.7-tier1/bin/python3.14",
     "version": "3.14.7",
-    "banner": "3.14.7 (main, Sep 10 2026, 02:28:45) [GCC 15.2.0]",
+    "banner": "3.14.7 (main, Oct 28 2026, 10:24:26) [GCC 15.2.0]",
     "machine": "x86_64"
   },
   "subject": {
@@ -18,9 +18,9 @@
       "-O0"
     ]
   },
-  "total": 894,
-  "passing": 894,
-  "clean": 892,
+  "total": 907,
+  "passing": 907,
+  "clean": 905,
   "pass_rate": 100.0,
   "counts": {
     "STDERR_DIFFERS": 2
@@ -10292,6 +10292,97 @@
       }
     },
     {
+      "case": "float_acc.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_acc.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "float_frame_observe.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_frame_observe.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "float_from_list.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_from_list.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "float_mul_names.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_mul_names.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "float_plus_int.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_plus_int.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "float_rebind.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_rebind.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "float_subclass.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_subclass.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
       "case": "frame_builtins.py",
       "path": "/home/joe/work/pc/pyc/verify/corpus/language/frame_builtins.py",
       "flags": [],
@@ -10673,8 +10764,73 @@
       }
     },
     {
+      "case": "int_aug_mul_fit.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/int_aug_mul_fit.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "int_aug_mul_overflow.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/int_aug_mul_overflow.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "int_frame_observe.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/int_frame_observe.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "int_raise_locals.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/int_raise_locals.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
       "case": "int_stress.py",
       "path": "/home/joe/work/pc/pyc/verify/corpus/language/int_stress.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "int_trace_locals.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/int_trace_locals.py",
       "flags": [],
       "diagnostic": "",
       "normalizers": [],
@@ -11169,6 +11325,19 @@
     {
       "case": "refcount_stress.py",
       "path": "/home/joe/work/pc/pyc/verify/corpus/concurrency/refcount_stress.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "region_focus.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/region_focus.py",
       "flags": [],
       "diagnostic": "",
       "normalizers": [],

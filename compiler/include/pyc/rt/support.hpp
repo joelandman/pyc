@@ -162,6 +162,9 @@ void pyc_rt_gil_ensure(void);
 // 1 and writes *out if o is an exact int that fits in i64; 0 otherwise
 // (bool is rejected: it is an int subclass). No exception on 0.
 int pyc_rt_unbox_int(PyObject* o, int64_t* out);
+// 1 and writes *out if o is an exact float (not a subclass); 0 otherwise.
+// No exception on 0. *out is written only on success.
+int pyc_rt_unbox_float(PyObject* o, double* out);
 // 1 when obj is the current builtins['sum']. Identity, not a name match:
 // a shadowed or rebound sum must take the real call.
 int pyc_rt_is_builtin_sum(PyObject* obj);

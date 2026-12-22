@@ -1530,6 +1530,13 @@ extern "C" int pyc_rt_unbox_int(PyObject* o, int64_t* out) {
     return 1;
 }
 
+extern "C" int pyc_rt_unbox_float(PyObject* o, double* out) {
+    pyc_rt_gil_ensure();
+    if (!o || !PyFloat_CheckExact(o) || !out) return 0;
+    *out = PyFloat_AS_DOUBLE(o);
+    return 1;
+}
+
 extern "C" int pyc_rt_range_native(PyObject* callee, PyObject* a0, PyObject* a1,
                                    PyObject* a2, int nargs,
                                    int64_t* start, int64_t* stop, int64_t* step) {

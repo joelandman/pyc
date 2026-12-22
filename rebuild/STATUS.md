@@ -1,13 +1,13 @@
 # pyc — current state and MVP
 
-**2026-12-03.** The table is the committed baselines. Every dated section
+**2026-12-22.** The table is the committed baselines. Every dated section
 below is the log of the day it was written. A number inside a dated
 section is that day's measurement.
 
 | Check | Record |
 |---|---|
-| language + known-gaps + concurrency | `compiler/baseline-language.json`: **894/894** impactful, 892 byte-identical. `STDERR_DIFFERS` only on `case_208.py` and `case_209.py`. |
-| corpus on disk | 873 language + 12 known-gaps + 10 concurrency = **895** files. `region_focus.py` is the file not in the 894 record. An added passing case is baseline-behind, not a regression. |
+| language + known-gaps + concurrency | `compiler/baseline-language.json`: **907/907** impactful, 905 byte-identical. `STDERR_DIFFERS` only on `case_208.py` and `case_209.py`. Recorded on this host at `-O0`, 32 jobs. |
+| corpus on disk | 885 language + 12 known-gaps + 10 concurrency = **907** files. The baseline matches that set. |
 | `Lib/test` (I6) | `compiler/baseline-libtest.json`: **376/389 (96.66%)**, `-O0`, sysroot 3.14.7, `--stdlib`, measured 2026-11-07. |
 | i64 `sum` | `sum(i for i in range(...))` and an i64 constant element, no filter, `direct_native`. Once-called `-O2`, N=20_000_000: 0.63–0.66s versus CPython 1.19s. |
 | other `sum` shapes | Boxed `<sumcomp>` forced on: 3.86s versus 1.21s. Unboxing only the matmul index was about 10× slower and was reverted. Tiles and an unboxed list layout are rejected. [FUSION_RUNTIME_FINDING.md](FUSION_RUNTIME_FINDING.md). |
