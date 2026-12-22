@@ -16,6 +16,8 @@
 #include <functional>
 #include "pyc/ast/generated.hpp"
 
+#include <cerrno>
+#include <cstdlib>
 #include <set>
 #include <string>
 #include <vector>
@@ -940,17 +942,38 @@ std::set<std::string> int_locals(const std::vector<std::string>& params,
 
 // Float locals: every binding is a float expression, and the name is not a
 // parameter, a cell, a comprehension target, or an int local. A float
-// expression is a ConstFloat, a float-local name, unary +/− of one, or
-// + − * whose leaves are only those plus Call and Subscript. Anything else
-// drops the name. A function that reads locals/vars/eval/exec/dir gets none.
+// expression is a ConstFloat, a float-local name, unary +/− of one, + − *
+// whose leaves are only those plus Call and Subscript, or `/` of div
+// operands (those leaves, an int local, or a const int in [-2**53, 2**53]).
+// `//`, `%`, and `**` drop the name. A function that reads
+// locals/vars/eval/exec/dir gets none.
 namespace {
+// Every integer in this closed range is an exact double. Same bound as lowering.
+constexpr long long kI64ExactDouble = 9007199254740992LL;
+
 struct FloatCandidates {
     std::set<std::string> cand;
+    const std::set<std::string>* ints = nullptr;
     bool changed = false;
 
     static bool is_const_float(const expr& e) {
         const Constant* c = std::get_if<Constant>(&e.v);
         return c && std::holds_alternative<ConstFloat>(c->value.v);
+    }
+
+    // Const int whose value is an exact double. Bool is not an int. Empty
+    // digit text is not zero: strtoll("") returns 0.
+    static bool const_int_exact(const expr& e) {
+        const Constant* c = std::get_if<Constant>(&e.v);
+        if (!c) return false;
+        const ConstBigInt* i = std::get_if<ConstBigInt>(&c->value.v);
+        if (!i || i->digits.empty()) return false;
+        errno = 0;
+        char* end = nullptr;
+        long long v = std::strtoll(i->digits.c_str(), &end, 10);
+        if (errno == ERANGE || !end || end == i->digits.c_str() || *end)
+            return false;
+        return v >= -kI64ExactDouble && v <= kI64ExactDouble;
     }
 
     bool is_float(const expr& e) const {
@@ -963,13 +986,29 @@ struct FloatCandidates {
             return u->operand && is_float(*u->operand);
         }
         if (const BinOp* b = std::get_if<BinOp>(&e.v)) {
+            if (!b->left || !b->right) return false;
+            if (std::holds_alternative<Div>(b->op.v))
+                return is_div_operand(*b->left) && is_div_operand(*b->right);
             if (!std::holds_alternative<Add>(b->op.v)
                 && !std::holds_alternative<Sub>(b->op.v)
                 && !std::holds_alternative<Mult>(b->op.v))
                 return false;
-            return b->left && b->right && is_leaf(*b->left) && is_leaf(*b->right);
+            return is_leaf(*b->left) && is_leaf(*b->right);
         }
         return false;
+    }
+
+    // Call and Subscript unbox with PyFloat_CheckExact. An int local or an
+    // exact const int may sitofp. Anything else is not a div operand.
+    bool is_div_operand(const expr& e) const {
+        if (std::holds_alternative<Call>(e.v) || std::holds_alternative<Subscript>(e.v))
+            return true;
+        if (const_int_exact(e)) return true;
+        if (const Name* n = std::get_if<Name>(&e.v)) {
+            if (cand.count(n->id)) return true;
+            return ints && ints->count(n->id) > 0;
+        }
+        return is_float(e);
     }
 
     // Call and Subscript are leaves of + − *, not float expressions on their own.
@@ -1016,6 +1055,10 @@ struct FloatCandidates {
                 if (!n.target) return;
                 const Name* nm = std::get_if<Name>(&n.target->v);
                 if (!nm || !cand.count(nm->id)) return;
+                if (std::holds_alternative<Div>(n.op.v)) {
+                    if (!n.value || !is_div_operand(*n.value)) drop(nm->id);
+                    return;
+                }
                 if (!float_aug(n.op) || !n.value || !is_float(*n.value)) drop(nm->id);
             },
             [&](const AnnAssign& n) { if (n.target) bind(*n.target,
@@ -1075,6 +1118,7 @@ std::set<std::string> float_locals(const std::vector<std::string>& params,
                                   const std::set<std::string>& captured,
                                   const std::set<std::string>& ints) {
     FloatCandidates c;
+    c.ints = &ints;
     for (const std::string& n : function_locals(params, body)) c.cand.insert(n);
     {
         Collector binds;

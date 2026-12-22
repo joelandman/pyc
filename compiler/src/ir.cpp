@@ -74,7 +74,10 @@ const char* op_name(Op op) {
         case Op::FloatAdd:    return "float.add";
         case Op::FloatSub:    return "float.sub";
         case Op::FloatMul:    return "float.mul";
+        case Op::FloatDiv:    return "float.div";
         case Op::FloatNeg:    return "float.neg";
+        case Op::FloatFromI64: return "float.from.i64";
+        case Op::IntBox:      return "int.box";
         case Op::FloatBox:    return "float.box";
     }
     return "?";
@@ -180,7 +183,8 @@ std::string to_string(const Module& m) {
                     || in.op == Op::IntAddOvf
                     || in.op == Op::IntSubOvf || in.op == Op::IntMulOvf
                     || in.op == Op::IntNegOvf
-                    || in.op == Op::FloatLoad || in.op == Op::FloatUnbox)
+                    || in.op == Op::FloatLoad || in.op == Op::FloatUnbox
+                    || in.op == Op::FloatDiv)
                     o << " -> ok bb" << in.target << ", deopt bb" << in.target_else;
                 if (in.op == Op::RangeNext)
                     o << " -> body bb" << in.target << ", done bb" << in.target_else;

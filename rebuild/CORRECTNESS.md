@@ -238,12 +238,80 @@ this slice: nbody 1.299s versus CPython 1.738s (1.34×), spectralnorm
 1.082s versus 1.455s (1.34×). Stdout matched. Those ratios sit in the
 same band as the pre-C5 smoke on this host.
 
+## C7 — exact `/` stays a double
+
+**Status: closed.** Files: `compiler/include/pyc/ir/ir.hpp`,
+`compiler/src/ir.cpp`, `compiler/src/scope.cpp`,
+`compiler/src/lower.cpp`, `compiler/src/codegen.cpp`.
+
+CPython `float_div` (sysroot 3.14.7 `libpython`, `float_div`) converts
+an exact float or an int, raises `ZeroDivisionError: division by zero`
+when the divisor compares ordered-equal to `0.0` (both signs; a NaN
+divisor is unordered and is not that error), then does IEEE division.
+Overflow and `inf/inf` are returned floats, not exceptions.
+`int / int` is not that operation. It matches IEEE division only when
+both integers lie in `[-2**53, 2**53]`, where every integer is an exact
+double. A 54-bit integer divided by 3 is
+`3002399751580331.0` from `int / int` and `3002399751580330.5` from
+`float(int) / float(int)`.
+
+**Fix.** `/` of values already proved exact may stay a machine double.
+
+- Two doubles: `fcmp oeq` of the divisor against `0.0`, then plain
+  `fdiv` with no `fast`, `nnan`, `ninf`, `nsz`, or `reassoc` flag.
+  Ordered-equal, including `-0.0`, takes the existing boxed
+  `PyNumber_TrueDivide` on the operands already evaluated. That call
+  raises. A NaN divisor falls through to `fdiv` and the result is NaN.
+- An `i64` in `[-2**53, 2**53]` converts with `sitofp` and then uses the
+  same division. Outside that closed range, or on any value that is not
+  an exact float or an int local or a const int, the operation stays
+  `PyNumber_TrueDivide`. Do not `sitofp` a wider int. Integer `0` is in
+  range; it converts to `0.0` and the zero check raises through the
+  boxed call.
+- A float local may be bound by this `/`, including `s /= x`, when both
+  sides qualify. The quotient is stored as a dirty double. It is not
+  boxed until an observe point. `//`, `%`, and `**` still drop the name.
+
+**No result pool.** The 12.5e6 `mat` evaluations in spectralnorm are
+calls. Each live quotient is one value, not one slot per trip. A
+pre-sized pool of `PyFloat` objects, or writing `ob_fval` of a recycled
+object, aliases any value the caller stores (`xs.append(mat(i, 1))`
+must keep distinct objects). CPython already recycles a dead float
+through a freelist of 100 (`Py_floats_MAXFREELIST`). Do not add a pool,
+do not mutate a float object, and do not allocate a trip-count buffer.
+Do not inline `mat` and do not change the call ABI in this slice: a
+direct double return drops `mat`'s frame from tracebacks and tracers.
+The return of a real call stays one `PyFloat_FromDouble`.
+
+**Also in this fix, nothing else.** Do not unbox list or tuple storage.
+Do not unbox parameters. Do not mark any new loop GIL-free. Do not
+change the warmup. Do not emit `nsw` changes. A failed exactness check
+is the boxed number protocol, never a wrong value.
+
+**Done.** `FloatDiv` is `fcmp oeq` against `0.0`, then plain `fdiv`.
+Ordered-equal, including `-0.0`, publishes dirty slots and calls
+`PyNumber_TrueDivide`. A NaN divisor divides. An `i64` in
+`[-2**53, 2**53]` is `sitofp` and then the same division; a wider int
+stays boxed. The quotient of a float local stays a dirty double. No
+pool, no inlining, no call-ABI change. `mat` still selects no float
+locals, because its parameters are not int locals. The six division
+and float probes match the sysroot at `-O0` and `-O2`, and
+`int_aug_mul_overflow.py` still matches at `-O2`. `make -C verify
+fast`: 889/889 impactful, 887 byte-identical. `make -C verify verify`:
+911/911 impactful, 909 byte-identical, nothing regressed against
+the previous 907. That run is now `compiler/baseline-language.json`.
+The two `STDERR_DIFFERS` rows are still `case_208.py` and
+`case_209.py`.
+
 ## Order
 
-C1, C2, C4, C5, and C6 are closed. Unboxing may proceed only on top of
-a multiply that deopts when the product does not fit in i64. Do not
-unbox list storage. Do not turn `**` or `/` into a libm call without a
-proof that it matches CPython.
+C1, C2, C4, C5, C6, and C7 are closed. Unboxing may proceed only on
+top of a multiply that deopts when the product does not fit in i64.
+Do not unbox list storage. Do not turn `**` into a libm call without
+a proof that it matches CPython. Exact `/` is `fdiv` after the
+zero-divisor check, not a libm call. A direct double return from
+`mat` is still open: it has to keep `mat`'s frame on tracebacks and
+tracers.
 
 ## Locations — `instr_ptr` for traceback carets
 

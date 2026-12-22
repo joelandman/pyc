@@ -18,9 +18,9 @@
       "-O0"
     ]
   },
-  "total": 907,
-  "passing": 907,
-  "clean": 905,
+  "total": 911,
+  "passing": 911,
+  "clean": 909,
   "pass_rate": 100.0,
   "counts": {
     "STDERR_DIFFERS": 2
@@ -10305,6 +10305,32 @@
       }
     },
     {
+      "case": "float_div.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_div.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "float_div_subclass.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_div_subclass.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
       "case": "float_frame_observe.py",
       "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_frame_observe.py",
       "flags": [],
@@ -10842,6 +10868,19 @@
       }
     },
     {
+      "case": "int_true_div.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/int_true_div.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
       "case": "kw_suggest.py",
       "path": "/home/joe/work/pc/pyc/verify/corpus/language/kw_suggest.py",
       "flags": [],
@@ -11013,6 +11052,19 @@
     {
       "case": "mangled_kwonly_defaults.py",
       "path": "/home/joe/work/pc/pyc/verify/corpus/language/mangled_kwonly_defaults.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "mat_results.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/mat_results.py",
       "flags": [],
       "diagnostic": "",
       "normalizers": [],

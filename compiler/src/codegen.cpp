@@ -370,6 +370,7 @@ private:
             case ir::Op::RangeNext:
             case ir::Op::FloatLoad:
             case ir::Op::FloatUnbox:
+            case ir::Op::FloatDiv:
                 out.push_back(in.target);
                 out.push_back(in.target_else);
                 break;
@@ -1478,9 +1479,19 @@ private:
             case Op::FloatMul:
                 emit_float_arith(in, "fmul");
                 break;
+            case Op::FloatDiv:
+                emit_float_div(in);
+                break;
             case Op::FloatNeg:
                 o_ << "  " << v(*in.result) << " = fneg double "
                    << v(in.args[0]) << "\n";
+                break;
+            case Op::FloatFromI64:
+                o_ << "  " << v(*in.result) << " = sitofp i64 "
+                   << v(in.args[0]) << " to double\n";
+                break;
+            case Op::IntBox:
+                emit_int_box(in);
                 break;
             case Op::FloatBox:
                 emit_float_box(in);
@@ -1895,6 +1906,35 @@ private:
     void emit_float_arith(const ir::Instr& in, const char* op) {
         o_ << "  " << v(*in.result) << " = " << op << " double "
            << v(in.args[0]) << ", " << v(in.args[1]) << "\n";
+    }
+
+    // Ordered-equal to +0.0 catches both signed zeros and misses NaN.
+    // No fast/nnan/ninf/nsz/reassoc: overflow inf and inf/inf NaN are results.
+    // tail_label_ stays the location continuation. Neither edge's phi lists
+    // this block; the dive block is not the zero edge's predecessor.
+    void emit_float_div(const ir::Instr& in) {
+        std::string z = fresh();
+        std::string fzero = "fzero" + std::to_string(tmp_++);
+        std::string fdivb = "fdiv" + std::to_string(tmp_++);
+        o_ << "  " << z << " = fcmp oeq double " << v(in.args[1])
+           << ", 0x0000000000000000\n";
+        o_ << "  br i1 " << z << ", label %" << fzero
+           << ", label %" << fdivb << "\n";
+        o_ << fzero << ":\n";
+        emit_publish_dirty(false);
+        o_ << "  br label %bb" << in.target_else << "\n";
+        o_ << fdivb << ":\n";
+        o_ << "  " << v(*in.result) << " = fdiv double " << v(in.args[0])
+           << ", " << v(in.args[1]) << "\n";
+        o_ << "  br label %bb" << in.target << "\n";
+    }
+
+    void emit_int_box(const ir::Instr& in) {
+        observe();
+        need("declare ptr @PyLong_FromLongLong(i64)");
+        o_ << "  " << v(*in.result) << " = call ptr @PyLong_FromLongLong(i64 "
+           << v(in.args[0]) << ")\n";
+        check(in, v(*in.result), true);
     }
 
     void emit_float_box(const ir::Instr& in) {

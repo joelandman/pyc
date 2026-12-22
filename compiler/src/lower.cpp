@@ -3547,17 +3547,31 @@ private:
         return m;
     }
 
+    // Every integer in [-2**53, 2**53] is an exact double. Same bound as scope.
+    static constexpr std::int64_t kI64ExactDouble = 9007199254740992LL;
+
     // A value the float fast path can produce, plus the boxed operand to use
     // when an unbox misses. `pure` is a machine double with no failure edge.
     // `always_obj` means `obj` is the evaluated object on both outcomes
     // (a call or subscript, evaluated once). Otherwise `obj` is null when
     // `ok` is true and the owned object when it is false.
+    // `from_int` means `dbl` came from an i64. The slow path boxes that i64
+    // as a PyLong, never as PyFloat_FromDouble of the sitofp. `int_ready`
+    // means the i64 is statically inside the exact range, so `dbl` is
+    // unconditional. Otherwise `has_obj` distinguishes an IntLoad miss
+    // (real object, captured at evaluation time) from a range miss
+    // (`obj` is null; IntBox the held i64 later).
     struct FVal {
         bool pure = false;
         bool always_obj = false;
+        bool from_int = false;
+        bool int_ready = false;
         ir::Value dbl{};
         ir::Value obj{};
         ir::Value ok{};
+        ir::Value i64{};
+        ir::Value has_obj{};
+        bool dbl_ready() const { return pure || int_ready; }
     };
 
     // Clang 22's IR parser rejects the C99 spelling (0x1.0p+0): it lexes the
@@ -3638,7 +3652,87 @@ private:
         if (v.always_obj) emit_decref(v.obj, loc);
     }
 
+    ir::Value emit_i64(std::int64_t v, const SourceLoc& loc) {
+        ir::Value out = cur()->fresh(ir::Type{ir::Type::Kind::Int64, {}});
+        emit(ir::Instr{ir::Op::I64Const, {}, out, Ownership::NotAnObject,
+                       std::to_string(v), 0, 0, loc, std::nullopt});
+        return out;
+    }
+
+    ir::Value emit_i64_cmp(const ir::Value& a, const ir::Value& b,
+                           std::int64_t pred, const SourceLoc& loc) {
+        ir::Value out = cur()->fresh(ir::Type{ir::Type::Kind::Bool, {}});
+        ir::Instr in{ir::Op::IntCmp, {a, b}, out, Ownership::NotAnObject,
+                     "", 0, 0, loc, std::nullopt};
+        in.has_imm = true;
+        in.imm = pred;
+        emit(std::move(in));
+        return out;
+    }
+
+    ir::Value emit_int_box(const ir::Value& iv, const SourceLoc& loc) {
+        ir::Value out = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+        emit(ir::Instr{ir::Op::IntBox, {iv}, out, Ownership::Owned,
+                       "", 0, 0, loc, make_landing_pad(loc)});
+        return out;
+    }
+
+    ir::Value emit_float_from_i64(const ir::Value& iv, const SourceLoc& loc) {
+        return emit_f64_op(ir::Op::FloatFromI64, {iv}, loc);
+    }
+
+    static bool i64_exact_double(std::int64_t v) {
+        return v >= -kI64ExactDouble && v <= kI64ExactDouble;
+    }
+
+    // Const int in the exact-double range. Not a bool. Empty text is not 0.
+    bool const_int_exact(const expr& e, std::int64_t* out) const {
+        const Constant* c = std::get_if<Constant>(&e.v);
+        if (!c) return false;
+        const ConstBigInt* i = std::get_if<ConstBigInt>(&c->value.v);
+        if (!i || i->digits.empty()) return false;
+        std::int64_t v;
+        if (!parse_i64(i->digits, &v) || !i64_exact_double(v)) return false;
+        *out = v;
+        return true;
+    }
+
     ir::Value materialize(FVal v, const SourceLoc& loc, bool* ok) {
+        // IntBox only on this slow path, after both operands were evaluated.
+        if (v.from_int && v.int_ready) {
+            ir::Value b = emit_int_box(v.i64, loc);
+            mark_owned(b);
+            return b;
+        }
+        if (v.from_int) {
+            std::uint32_t take = new_block("idiv.box");
+            std::uint32_t miss = new_block("idiv.miss");
+            std::uint32_t use = new_block("idiv.use");
+            std::uint32_t rng = new_block("idiv.rng");
+            std::uint32_t done = new_block("idiv.boxd");
+            emit_condbr(v.ok, take, miss, loc);
+            set_block(take);
+            ir::Value boxed_ok = emit_int_box(v.i64, loc);
+            mark_owned(boxed_ok);
+            emit_br(done, loc);
+            forget(boxed_ok);
+            set_block(miss);
+            emit_condbr(v.has_obj, use, rng, loc);
+            set_block(use);
+            emit_br(done, loc);
+            set_block(rng);
+            ir::Value boxed_rng = emit_int_box(v.i64, loc);
+            mark_owned(boxed_rng);
+            emit_br(done, loc);
+            forget(boxed_rng);
+            set_block(done);
+            ir::Value phi = emit_kind_phi(
+                ir::Type::Kind::Boxed, Ownership::Owned,
+                {boxed_ok, v.obj, boxed_rng}, {take, use, rng}, loc);
+            forget(v.obj);
+            *ok = true;
+            return phi;
+        }
         if (v.pure) {
             ir::Value b = emit_float_box(v.dbl, loc);
             mark_owned(b);
@@ -3686,6 +3780,8 @@ private:
         }
         if (const BinOp* b = std::get_if<BinOp>(&e.v)) {
             if (!b->left || !b->right) return false;
+            if (std::holds_alternative<Div>(b->op.v))
+                return is_div_operand(*b->left) && is_div_operand(*b->right);
             if (!std::holds_alternative<Add>(b->op.v)
                 && !std::holds_alternative<Sub>(b->op.v)
                 && !std::holds_alternative<Mult>(b->op.v))
@@ -3693,6 +3789,20 @@ private:
             return is_float_leaf(*b->left) && is_float_leaf(*b->right);
         }
         return false;
+    }
+
+    // Matches scope's div operand: call, subscript, float expr, exact const
+    // int, or int local. Not a general int expression.
+    bool is_div_operand(const expr& e) const {
+        if (std::holds_alternative<Call>(e.v) || std::holds_alternative<Subscript>(e.v))
+            return true;
+        std::int64_t cv;
+        if (const_int_exact(e, &cv)) return true;
+        if (const Name* n = std::get_if<Name>(&e.v)) {
+            if (float_locals_.count(n->id)) return true;
+            return int_locals_.count(n->id) > 0;
+        }
+        return is_float_expr(e);
     }
 
     bool emit_float_load_val(const std::string& name, std::uint32_t slot,
@@ -3854,7 +3964,183 @@ private:
         return true;
     }
 
+    // Zero divisor and a failed exactness check share one slow block. The
+    // fast edge is FloatDiv (fcmp oeq, then plain fdiv). Int operands are
+    // already evaluated; IntBox runs only inside materialize.
+    bool emit_float_div(const char* sym, FVal lhs, FVal rhs, FVal* out,
+                        const SourceLoc& loc) {
+        std::uint32_t fast = new_block("flt.div.fast");
+        std::uint32_t slow = new_block("flt.div.slow");
+        std::uint32_t dok = new_block("flt.div.ok");
+        std::uint32_t done = new_block("flt.div.done");
+        std::vector<ir::Value> oks;
+        if (!lhs.dbl_ready()) oks.push_back(lhs.ok);
+        if (!rhs.dbl_ready()) oks.push_back(rhs.ok);
+        branch_all_ok(oks, fast, slow, loc);
+        set_block(fast);
+        ir::Value fd = cur()->fresh(ir::Type{ir::Type::Kind::Float64, {}});
+        ir::Instr div{ir::Op::FloatDiv, {lhs.dbl, rhs.dbl}, fd,
+                      Ownership::NotAnObject, "", 0, 0, loc, std::nullopt};
+        div.target = dok;
+        div.target_else = slow;
+        emit(std::move(div));
+        set_block(dok);
+        fast_drop(lhs, loc);
+        fast_drop(rhs, loc);
+        ir::Value fok = emit_i32(1, loc);
+        ir::Value fnul = emit_null(loc);
+        emit_br(done, loc);
+        set_block(slow);
+        bool ok = true;
+        call_capi("pyc_rt_gil_acquire", {}, loc, &ok);
+        if (!ok) return false;
+        ir::Value lo = materialize(lhs, loc, &ok);
+        if (!ok) return false;
+        ir::Value ro = materialize(rhs, loc, &ok);
+        if (!ok) return false;
+        ir::Value boxed = call_capi(sym, {lo, ro}, loc, &ok, {lo, ro});
+        if (!ok) return false;
+        mark_owned(boxed);
+        ir::Value sok = emit_i32(0, loc);
+        ir::Value z = emit_f64(0.0, loc);
+        std::uint32_t slow_from = static_cast<std::uint32_t>(blk_);
+        emit_br(done, loc);
+        set_block(done);
+        out->pure = false;
+        out->always_obj = false;
+        out->from_int = false;
+        out->int_ready = false;
+        out->ok = emit_kind_phi(ir::Type::Kind::Bool, Ownership::NotAnObject,
+                                {fok, sok}, {dok, slow_from}, loc);
+        out->dbl = emit_kind_phi(ir::Type::Kind::Float64, Ownership::NotAnObject,
+                                 {fd, z}, {dok, slow_from}, loc);
+        out->obj = emit_kind_phi(ir::Type::Kind::Boxed, Ownership::Owned,
+                                 {fnul, boxed}, {dok, slow_from}, loc);
+        forget(boxed);
+        return true;
+    }
+
+    bool emit_const_int_fval(std::int64_t v, FVal* out, const SourceLoc& loc) {
+        out->pure = false;
+        out->always_obj = false;
+        out->from_int = true;
+        out->int_ready = true;
+        out->i64 = emit_i64(v, loc);
+        out->dbl = emit_f64(static_cast<double>(v), loc);
+        return true;
+    }
+
+    // Prefer a live i64 over IntLoad. Out of range does not deopt the int
+    // loop: this op's ok bit sends only the division to TrueDivide.
+    // LoadLocal of a non-i64 slot happens here, before the other operand.
+    bool emit_int_name_fval(const std::string& name, FVal* out,
+                            const SourceLoc& loc) {
+        auto it = locals_.find(name);
+        if (it == locals_.end()) return false;
+        ir::Type i64ty{ir::Type::Kind::Int64, {}};
+        ir::Value iv;
+        std::uint32_t have = static_cast<std::uint32_t>(blk_);
+        std::uint32_t load_bad = 0;
+        bool loaded = false;
+        auto lv = live_i64_.find(name);
+        if (lv != live_i64_.end()) {
+            iv = lv->second;
+        } else if (!int_locals_.count(name)) {
+            return false;
+        } else {
+            loaded = true;
+            iv = cur()->fresh(i64ty);
+            have = new_block("idiv.ld");
+            load_bad = new_block("idiv.miss");
+            ir::Instr in{ir::Op::IntLoad, {}, iv, Ownership::NotAnObject,
+                         name, 0, 0, loc, make_landing_pad(loc)};
+            in.has_imm = true;
+            in.imm = it->second;
+            in.target = have;
+            in.target_else = load_bad;
+            emit(std::move(in));
+        }
+        std::uint32_t mid = new_block("idiv.hi");
+        std::uint32_t inb = new_block("idiv.in");
+        std::uint32_t outb = new_block("idiv.out");
+        std::uint32_t done = new_block("idiv.done");
+        set_block(have);
+        ir::Value lo = emit_i64(-kI64ExactDouble, loc);
+        ir::Value hi = emit_i64(kI64ExactDouble, loc);
+        ir::Value ge = emit_i64_cmp(iv, lo, /*sge*/ 5, loc);
+        ir::Value le = emit_i64_cmp(iv, hi, /*sle*/ 1, loc);
+        emit_condbr(ge, mid, outb, loc);
+        set_block(mid);
+        emit_condbr(le, inb, outb, loc);
+        set_block(inb);
+        ir::Value dbl = emit_float_from_i64(iv, loc);
+        ir::Value ok1 = emit_i32(1, loc);
+        ir::Value h0 = emit_i32(0, loc);
+        ir::Value n0 = emit_null(loc);
+        emit_br(done, loc);
+        set_block(outb);
+        ir::Value ok0 = emit_i32(0, loc);
+        ir::Value h0b = emit_i32(0, loc);
+        ir::Value z = emit_f64(0.0, loc);
+        ir::Value n1 = emit_null(loc);
+        emit_br(done, loc);
+        ir::Value loaded_obj, okm, hm, zm, zim;
+        if (loaded) {
+            set_block(load_bad);
+            loaded_obj = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+            emit(ir::Instr{ir::Op::LoadLocal, {}, loaded_obj, Ownership::Owned,
+                           name, it->second, 0, loc, make_landing_pad(loc)});
+            mark_owned(loaded_obj);
+            okm = emit_i32(0, loc);
+            hm = emit_i32(1, loc);
+            zm = emit_f64(0.0, loc);
+            zim = emit_i64(0, loc);
+            emit_br(done, loc);
+        }
+        set_block(done);
+        out->pure = false;
+        out->always_obj = false;
+        out->from_int = true;
+        out->int_ready = false;
+        if (loaded) {
+            out->ok = emit_kind_phi(ir::Type::Kind::Bool, Ownership::NotAnObject,
+                                    {ok1, ok0, okm}, {inb, outb, load_bad}, loc);
+            out->has_obj = emit_kind_phi(ir::Type::Kind::Bool, Ownership::NotAnObject,
+                                         {h0, h0b, hm}, {inb, outb, load_bad}, loc);
+            out->dbl = emit_kind_phi(ir::Type::Kind::Float64, Ownership::NotAnObject,
+                                     {dbl, z, zm}, {inb, outb, load_bad}, loc);
+            out->obj = emit_kind_phi(ir::Type::Kind::Boxed, Ownership::Owned,
+                                     {n0, n1, loaded_obj}, {inb, outb, load_bad}, loc);
+            out->i64 = emit_kind_phi(ir::Type::Kind::Int64, Ownership::NotAnObject,
+                                     {iv, iv, zim}, {inb, outb, load_bad}, loc);
+            forget(loaded_obj);
+        } else {
+            out->ok = emit_kind_phi(ir::Type::Kind::Bool, Ownership::NotAnObject,
+                                    {ok1, ok0}, {inb, outb}, loc);
+            out->has_obj = emit_kind_phi(ir::Type::Kind::Bool, Ownership::NotAnObject,
+                                         {h0, h0b}, {inb, outb}, loc);
+            out->dbl = emit_kind_phi(ir::Type::Kind::Float64, Ownership::NotAnObject,
+                                     {dbl, z}, {inb, outb}, loc);
+            out->obj = emit_kind_phi(ir::Type::Kind::Boxed, Ownership::Owned,
+                                     {n0, n1}, {inb, outb}, loc);
+            out->i64 = iv;
+        }
+        return true;
+    }
+
+    bool emit_div_operand(const expr& e, FVal* out, const SourceLoc& loc) {
+        std::int64_t cv;
+        if (const_int_exact(e, &cv)) return emit_const_int_fval(cv, out, loc);
+        if (const Name* n = std::get_if<Name>(&e.v)) {
+            if (int_locals_.count(n->id) && !float_locals_.count(n->id))
+                return emit_int_name_fval(n->id, out, loc);
+        }
+        return emit_fval(e, out, loc);
+    }
+
     bool emit_fval(const expr& e, FVal* out, const SourceLoc& loc) {
+        out->from_int = false;
+        out->int_ready = false;
         if (const Constant* c = std::get_if<Constant>(&e.v)) {
             const ConstFloat* f = std::get_if<ConstFloat>(&c->value.v);
             if (!f) return false;
@@ -3895,6 +4181,15 @@ private:
             return emit_unbox_val(obj, out, loc);
         }
         if (const BinOp* b = std::get_if<BinOp>(&e.v)) {
+            if (std::holds_alternative<Div>(b->op.v)) {
+                if (!b->left || !b->right) return false;
+                if (!is_div_operand(*b->left) || !is_div_operand(*b->right))
+                    return false;
+                FVal lhs, rhs;
+                if (!emit_div_operand(*b->left, &lhs, loc)) return false;
+                if (!emit_div_operand(*b->right, &rhs, loc)) return false;
+                return emit_float_div("PyNumber_TrueDivide", lhs, rhs, out, loc);
+            }
             ir::Op op;
             const char* sym = nullptr;
             if (std::holds_alternative<Add>(b->op.v)) {
@@ -3992,6 +4287,8 @@ private:
         const Name* nm = std::get_if<Name>(&n.target->v);
         if (!nm || !float_locals_.count(nm->id) || cells_.count(nm->id)) return false;
         if (!locals_.count(nm->id)) return false;
+        if (std::holds_alternative<Div>(n.op.v))
+            return is_div_operand(*n.value);
         if (!std::holds_alternative<Add>(n.op.v)
             && !std::holds_alternative<Sub>(n.op.v)
             && !std::holds_alternative<Mult>(n.op.v))
@@ -4013,6 +4310,14 @@ private:
         if (!nm) return false;
         auto it = locals_.find(nm->id);
         if (it == locals_.end()) return false;
+        if (std::holds_alternative<Div>(n.op.v)) {
+            FVal lhs, rhs, q;
+            if (!emit_div_operand(*n.target, &lhs, n.loc)) return false;
+            if (!emit_div_operand(*n.value, &rhs, n.loc)) return false;
+            if (!emit_float_div("PyNumber_InPlaceTrueDivide", lhs, rhs, &q, n.loc))
+                return false;
+            return store_float_val(nm->id, it->second, q, n.loc);
+        }
         ir::Op op;
         const char* sym;
         if (std::holds_alternative<Add>(n.op.v)) {
