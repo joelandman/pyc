@@ -4526,12 +4526,115 @@ private:
         return true;
     }
 
+    // Subscript += / -= only, and only when the rhs is already a float
+    // expression. A bare name is not one. Order: base, key, GetItem, rhs,
+    // then the op, then SetItem on that same pair. GetItem's error edge is
+    // before the rhs, so a missing index does not evaluate it. The base
+    // runs once. Exact float is fadd/fsub into a new float; anything else
+    // is PyNumber_InPlace* on the object already fetched, never a second
+    // GetItem and never the binary operator. That object is owned once and
+    // released on the edge that runs.
+    bool is_subscript_float_aug(const AugAssign& n) const {
+        if (!n.target || !n.value) return false;
+        const Subscript* s = std::get_if<Subscript>(&n.target->v);
+        if (!s || !s->value || !s->slice) return false;
+        if (!std::holds_alternative<Add>(n.op.v)
+            && !std::holds_alternative<Sub>(n.op.v))
+            return false;
+        return is_float_expr(*n.value);
+    }
+
+    bool try_aug_subscript_float(const AugAssign& n) {
+        // FloatUnbox writes through %float.scratch. Codegen allocates that
+        // alloca only when float_locals is non-empty, and a subscript target
+        // is not a float local. A name that is not a slot creates the scratch
+        // and no frame local, so leaf rules and co_varnames stay put.
+        if (cur()->float_locals.empty())
+            cur()->float_locals.insert(".pyc.float.scratch");
+        const Subscript& s = std::get<Subscript>(n.target->v);
+        const bool is_add = std::holds_alternative<Add>(n.op.v);
+        ir::Op fop = is_add ? ir::Op::FloatAdd : ir::Op::FloatSub;
+        const char* sym = is_add ? "PyNumber_InPlaceAdd"
+                                 : "PyNumber_InPlaceSubtract";
+        bool ok = true;
+        ir::Value base = lower_expr(*s.value, &ok);
+        if (!ok) return false;
+        ir::Value key = lower_expr(*s.slice, &ok);
+        if (!ok) return false;
+        // Publish runs inside the call, as it does for every boxed edge.
+        // Failure here does not evaluate the rhs.
+        ir::Value item = call_capi("PyObject_GetItem", {base, key}, n.loc, &ok);
+        if (!ok) return false;
+        mark_owned(item);
+        FVal rhs;
+        // is_float_expr was true. A miss is a lowering failure: do not
+        // evaluate the rhs again on the generic path.
+        if (!emit_fval(*n.value, &rhs, n.loc)) {
+            if (!diags_.had_error())
+                return err("internal: float expression did not lower",
+                           "augmented assignment", n.loc);
+            return false;
+        }
+        if (!rhs.pure && (!rhs.ok.valid() || !rhs.dbl.valid() || !rhs.obj.valid())) {
+            if (!diags_.had_error())
+                return err("internal: float expression has no value",
+                           "augmented assignment", n.loc);
+            return false;
+        }
+        FVal lhs;
+        if (!emit_unbox_val(item, &lhs, n.loc)) return false;
+        std::uint32_t fast = new_block("subaug.fast");
+        std::uint32_t slow = new_block("subaug.slow");
+        std::uint32_t done = new_block("subaug.done");
+        std::vector<ir::Value> oks;
+        oks.push_back(lhs.ok);
+        if (!rhs.pure) oks.push_back(rhs.ok);
+        auto at_branch = owned_;
+        branch_all_ok(oks, fast, slow, n.loc);
+
+        set_block(fast);
+        ir::Value fd = emit_f64_op(fop, {lhs.dbl, rhs.dbl}, n.loc);
+        ir::Value boxed = emit_float_box(fd, n.loc);
+        mark_owned(boxed);
+        // Same release the in-place consume does on the other edge, before
+        // SetItem. lhs.obj is this reference; do not drop it twice.
+        if (owns(item)) release(item, n.loc);
+        if (rhs.always_obj && rhs.obj.valid() && owns(rhs.obj))
+            release(rhs.obj, n.loc);
+        call_capi("PyObject_SetItem", {base, key, boxed}, n.loc, &ok, {base, key});
+        if (!ok) return false;
+        if (owns(boxed)) release(boxed, n.loc);
+        emit_br(done, n.loc);
+
+        owned_ = at_branch;
+        set_block(slow);
+        // FloatDiv's else edge publishes, then the slow block reacquires
+        // before the boxed number call. Unbox's miss edge publishes the
+        // same way; InPlace and SetItem publish again at the call.
+        call_capi("pyc_rt_gil_acquire", {}, n.loc, &ok);
+        if (!ok) return false;
+        ir::Value ro = materialize(rhs, n.loc, &ok);
+        if (!ok || !ro.valid()) return false;
+        ir::Value out = call_capi(sym, {item, ro}, n.loc, &ok, {item, ro});
+        if (!ok) return false;
+        mark_owned(out);
+        call_capi("PyObject_SetItem", {base, key, out}, n.loc, &ok, {base, key});
+        if (!ok) return false;
+        if (owns(out)) release(out, n.loc);
+        emit_br(done, n.loc);
+
+        set_block(done);
+        return true;
+    }
+
     // `x += y` is NOT `x = x + y`: it calls the in-place slot, so a list
     // extends in place and a tuple does not. Using the binary operator would
     // change observable behaviour for every mutable type.
     bool lower_augassign(const AugAssign& n) {
         if (try_aug_int(n)) return true;
         if (can_aug_float(n)) return try_aug_float(n);
+        // Failure here must not fall through: the rhs was already evaluated.
+        if (is_subscript_float_aug(n)) return try_aug_subscript_float(n);
         const char* sym = nullptr;
         std::visit(ov{
             [&](const Add&)      { sym = "PyNumber_InPlaceAdd"; },

@@ -404,15 +404,74 @@ ahead of the 914 baseline, nothing regressed. The two `STDERR_DIFFERS`
 rows are still `case_208.py` and `case_209.py`. The baseline was not
 refreshed. No nbody timing was taken.
 
+## C10 — exact float `+=` / `-=` into a subscript
+
+**Status: closed.** Files: `compiler/src/lower.cpp` only.
+
+`v1[0] -= dx * b2m` loads the list element and calls
+`PyNumber_InPlaceSubtract`. `dx * b2m` is already a float expression,
+and the element in `advance` is an exact float, but the update still
+boxes both sides. The same shape is `r[0] += dt * vx`.
+
+Measured on sysroot CPython 3.14.7. The evaluation order of
+`base()[key()] -= rhs()` is base, key, `__getitem__`, rhs,
+in-place op, `__setitem__` on that same base and key. An index error
+does not evaluate the right-hand side. The base expression runs once.
+`[1] += [2]` mutates the inner list and keeps its identity; a float
+subtraction stores a new object and leaves the previous object
+unchanged. A float subclass `__isub__` runs. An exact float minus a
+subclass that defines `__rsub__` runs `__rsub__` and does not do IEEE
+subtraction. An int element becomes a float through the number
+protocol. `-0.0 - 0.0` stays `-0.0`.
+
+**Fix.** A subscript augmented add or subtract whose right-hand side
+is already a float expression may use `fadd` / `fsub`.
+
+- Evaluate the base and the key once. `PyObject_GetItem` next. Only if
+  that succeeds, evaluate the right-hand side with the existing float
+  lowering. Then unbox the item with `PyFloat_CheckExact`.
+- Both exact: `FloatAdd` or `FloatSub`, no fast-math flags, then
+  `PyFloat_FromDouble` and `PyObject_SetItem` of that new object.
+  Publish dirty floats before the boxed calls, as the other float
+  edges do.
+- Any other item or right-hand side: `PyNumber_InPlaceAdd` or
+  `PyNumber_InPlaceSubtract` on the object `GetItem` already returned,
+  then `SetItem`. Do not call `GetItem` again. Do not use the binary
+  operator. A list element must keep its identity when it extends.
+- Attribute targets, other operators, and a right-hand side that is
+  not a float expression stay on the existing path. A bare name is
+  not a float expression. Do not change the leaf rules.
+
+**Also in this fix, nothing else.** Do not give the list an unboxed
+layout, a tile, or a cached double. Do not write `ob_fval` of the old
+element. Do not inline. Do not change the call ABI, the warmup, which
+loops are GIL-free, or `nsw`.
+
+**Done.** Subscript `+=` and `-=` of a float expression load the item
+once, then `fadd` or `fsub` into a new float when both sides are exact.
+Anything else is `PyNumber_InPlaceAdd` or `PyNumber_InPlaceSubtract`
+on that same object. The list stays an array of objects. The `-O2`
+LLVM of `float_list_update.py` has 3 `fsub` and 6 `fadd`, each stored
+with `PyFloat_FromDouble`, and no fast-math flags. `kern`'s
+`co_varnames` stay `(v, dx, b)` when the function has no float local;
+the scratch name is only an alloca flag. The three probes match the
+sysroot at `-O0` and `-O2`, and `int_aug_mul_overflow.py` still matches
+at `-O2`. `nbody.py 200` matches the sysroot. `make -C verify fast`:
+898/898 impactful, 896 byte-identical. `make -C verify verify`:
+920/920 impactful, 918 byte-identical, 6 cases ahead of the 914
+baseline, nothing regressed. The two `STDERR_DIFFERS` rows are still
+`case_208.py` and `case_209.py`. The baseline was not refreshed. No
+nbody timing was taken.
+
 ## Order
 
-C1, C2, C4, C5, C6, C7, C8, and C9 are closed. Unboxing may proceed only
-on top of a multiply that deopts when the product
-does not fit in i64. Do not unbox list storage. Exact `/` is `fdiv`
-after the zero-divisor check, not a libm call. A direct double return
-from `mat` is still open: it has to keep `mat`'s frame on tracebacks
-and tracers. The subscript updates `v1[0] -= dx * b2m` still box,
-because the augmented target is not a float local.
+C1, C2, C4, C5, C6, C7, C8, C9, and C10 are closed. Unboxing may
+proceed only on top of a multiply that deopts when the product does
+not fit in i64. Do not unbox list storage. Exact `/` is `fdiv` after
+the zero-divisor check, not a libm call. A direct double return from
+`mat` is still open: it has to keep `mat`'s frame on tracebacks and
+tracers. Subscript `+=` and `-=` of an exact float store a new float
+into the existing list.
 
 ## Locations — `instr_ptr` for traceback carets
 
