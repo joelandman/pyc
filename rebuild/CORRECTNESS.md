@@ -303,15 +303,61 @@ the previous 907. That run is now `compiler/baseline-language.json`.
 The two `STDERR_DIFFERS` rows are still `case_208.py` and
 `case_209.py`.
 
+## C8 — a name is a float leaf
+
+**Status: closed.** Files: `compiler/src/scope.cpp`,
+`compiler/src/lower.cpp`.
+
+`dx = x1 - x2` in `advance` does not select `dx`. The `for` unpack
+calls `bind` with no value, so `x1` and `x2` are dropped. A `+` `-` `*`
+leaf is a float constant, a name that is already a float local, a call,
+or a subscript. A plain name is not a leaf, so the subtraction is not
+a float expression. Call and subscript already unbox with
+`pyc_rt_unbox_float`.
+
+**Fix.** A name that lives in a local slot of this function is a leaf
+of `+` `-` `*` and a div operand, including a parameter and an unpack
+target. It does not have to be a float local. An int local is not a
+leaf (no `sitofp` on `+`). A cell or free variable is not a leaf.
+Lowering loads the object and uses the existing unbox. Exact float:
+the operation is `fadd` / `fsub` / `fmul` / `fdiv` and the result can
+be a float local. Anything else: that one operation is `PyNumber_*`
+and the slow store is the existing boxed `store_name`. The unpack
+target stays an object slot. Do not unbox list or tuple storage.
+
+`dx = x1 - x2` then selects `dx`. `mag = ... ** -1.5` still does not
+select `mag`.
+
+**Also in this fix, nothing else.** Do not add `**`. Do not change
+`//` or `%`. Do not inline. Do not change the call ABI, the warmup,
+or which loops are GIL-free. Do not emit `nsw` changes. A failed
+unbox is never a wrong value.
+
+**Done.** A local slot, including a parameter and an unpack target, is
+a leaf of `+` `-` `*` and `/`. An int local, a cell, and a free
+variable are not. The name is loaded and unboxed with
+`pyc_rt_unbox_float`. The arithmetic result may be a float local. The
+unpack target stays an object. A miss stores the `PyNumber_*` result
+through `store_name`. `floatlocals kern: dx dy dz` on
+`float_name_unpack.py`. `advance` selects `dx dy dz b1m b2m` and does
+not select `mag` or `x1`. The five probes match the sysroot at `-O0`
+and `-O2`, and `int_aug_mul_overflow.py` still matches at `-O2`.
+`make -C verify fast`: 892/892 impactful, 890 byte-identical.
+`make -C verify verify`: 914/914 impactful, 912 byte-identical, 3
+cases ahead of the 911 baseline, nothing regressed. That run is now
+`compiler/baseline-language.json`. The two `STDERR_DIFFERS` rows are
+still `case_208.py` and `case_209.py`. No nbody timing was taken.
+
 ## Order
 
-C1, C2, C4, C5, C6, and C7 are closed. Unboxing may proceed only on
-top of a multiply that deopts when the product does not fit in i64.
+C1, C2, C4, C5, C6, C7, and C8 are closed. Unboxing may proceed only
+on top of a multiply that deopts when the product does not fit in i64.
 Do not unbox list storage. Do not turn `**` into a libm call without
 a proof that it matches CPython. Exact `/` is `fdiv` after the
 zero-divisor check, not a libm call. A direct double return from
 `mat` is still open: it has to keep `mat`'s frame on tracebacks and
-tracers.
+tracers. The subscript updates `v1[0] -= dx * b2m` still box, because
+the augmented target is not a float local.
 
 ## Locations — `instr_ptr` for traceback carets
 

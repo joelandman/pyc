@@ -903,6 +903,8 @@ struct IntCandidates {
 }  // namespace
 
 std::set<std::string> all_reads(const std::vector<stmt>& body);
+std::set<std::string> comp_only_locals(const std::vector<std::string>& params,
+                                      const std::vector<stmt>& body);
 
 // The candidate set for one function body. Params are excluded: they arrive as
 // objects, so unboxing one means proving every caller passes an int, which is
@@ -943,9 +945,11 @@ std::set<std::string> int_locals(const std::vector<std::string>& params,
 // Float locals: every binding is a float expression, and the name is not a
 // parameter, a cell, a comprehension target, or an int local. A float
 // expression is a ConstFloat, a float-local name, unary +/− of one, + − *
-// whose leaves are only those plus Call and Subscript, or `/` of div
-// operands (those leaves, an int local, or a const int in [-2**53, 2**53]).
-// `//`, `%`, and `**` drop the name. A function that reads
+// of leaves, or `/` of div operands. A leaf is a const float, a float
+// local, a call, a subscript, or any other local slot of this function
+// (parameter, unpack target). An int local is not a leaf: + − * must not
+// sitofp. A cell, a free name, and a comp-only name are not leaves. `//`,
+// `%`, and `**` drop the name. A function that reads
 // locals/vars/eval/exec/dir gets none.
 namespace {
 // Every integer in this closed range is an exact double. Same bound as lowering.
@@ -953,6 +957,10 @@ constexpr long long kI64ExactDouble = 9007199254740992LL;
 
 struct FloatCandidates {
     std::set<std::string> cand;
+    // Local slots that load as this function's locals, minus cells, int
+    // locals, and comp-only names. Does not shrink when cand does: an unpack
+    // target stays an object, but it is still a leaf of + − * and `/`.
+    std::set<std::string> slots;
     const std::set<std::string>* ints = nullptr;
     bool changed = false;
 
@@ -998,23 +1006,27 @@ struct FloatCandidates {
         return false;
     }
 
-    // Call and Subscript unbox with PyFloat_CheckExact. An int local or an
-    // exact const int may sitofp. Anything else is not a div operand.
+    // Call and Subscript unbox with PyFloat_CheckExact. A slot name unboxes
+    // the same way. An int local or an exact const int may sitofp. Anything
+    // else is not a div operand.
     bool is_div_operand(const expr& e) const {
         if (std::holds_alternative<Call>(e.v) || std::holds_alternative<Subscript>(e.v))
             return true;
         if (const_int_exact(e)) return true;
         if (const Name* n = std::get_if<Name>(&e.v)) {
-            if (cand.count(n->id)) return true;
+            if (slots.count(n->id)) return true;
             return ints && ints->count(n->id) > 0;
         }
         return is_float(e);
     }
 
-    // Call and Subscript are leaves of + − *, not float expressions on their own.
+    // Call, Subscript, and a local slot are leaves of + − *. A bare slot
+    // name is not a float expression: only the arithmetic result can be.
     bool is_leaf(const expr& e) const {
         if (std::holds_alternative<Call>(e.v) || std::holds_alternative<Subscript>(e.v))
             return true;
+        if (const Name* n = std::get_if<Name>(&e.v))
+            if (slots.count(n->id)) return true;
         return is_float(e);
     }
 
@@ -1119,7 +1131,14 @@ std::set<std::string> float_locals(const std::vector<std::string>& params,
                                   const std::set<std::string>& ints) {
     FloatCandidates c;
     c.ints = &ints;
-    for (const std::string& n : function_locals(params, body)) c.cand.insert(n);
+    std::set<std::string> comp_only = comp_only_locals(params, body);
+    for (const std::string& n : function_locals(params, body)) {
+        c.cand.insert(n);
+        // function_locals includes every slot name. Captured names are cells.
+        // Params stay leaves even though they are erased from cand below.
+        if (!captured.count(n) && !ints.count(n) && !comp_only.count(n))
+            c.slots.insert(n);
+    }
     {
         Collector binds;
         binds.block(body);

@@ -3760,9 +3760,20 @@ private:
         return phi;
     }
 
+    // A local slot loads as an object and unboxes. Not an int local (no
+    // sitofp on + − *), not a cell or free variable, not a comp-only name
+    // (those loads are globals outside the comprehension).
+    bool is_slot_leaf(const std::string& id) const {
+        if (int_locals_.count(id) || cells_.count(id) || comp_only_.count(id))
+            return false;
+        return locals_.count(id) > 0;
+    }
+
     bool is_float_leaf(const expr& e) const {
         if (std::holds_alternative<Call>(e.v) || std::holds_alternative<Subscript>(e.v))
             return true;
+        if (const Name* n = std::get_if<Name>(&e.v))
+            if (is_slot_leaf(n->id)) return true;
         return is_float_expr(e);
     }
 
@@ -3791,15 +3802,15 @@ private:
         return false;
     }
 
-    // Matches scope's div operand: call, subscript, float expr, exact const
-    // int, or int local. Not a general int expression.
+    // Matches scope's div operand: call, subscript, slot leaf, float expr,
+    // exact const int, or int local. Not a general int expression.
     bool is_div_operand(const expr& e) const {
         if (std::holds_alternative<Call>(e.v) || std::holds_alternative<Subscript>(e.v))
             return true;
         std::int64_t cv;
         if (const_int_exact(e, &cv)) return true;
         if (const Name* n = std::get_if<Name>(&e.v)) {
-            if (float_locals_.count(n->id)) return true;
+            if (is_slot_leaf(n->id)) return true;
             return int_locals_.count(n->id) > 0;
         }
         return is_float_expr(e);
@@ -4151,8 +4162,16 @@ private:
         }
         if (const Name* n = std::get_if<Name>(&e.v)) {
             auto it = locals_.find(n->id);
-            if (it == locals_.end() || !float_locals_.count(n->id)) return false;
-            return emit_float_load_val(n->id, it->second, out, loc);
+            if (it != locals_.end() && float_locals_.count(n->id))
+                return emit_float_load_val(n->id, it->second, out, loc);
+            // Slot leaf: the object is already evaluated. Unbox misses take
+            // the same PyNumber_* slow path as a call or subscript.
+            if (it == locals_.end() || !is_slot_leaf(n->id)) return false;
+            ir::Value obj = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+            emit(ir::Instr{ir::Op::LoadLocal, {}, obj, Ownership::Owned, n->id,
+                           it->second, 0, loc, make_landing_pad(loc)});
+            mark_owned(obj);
+            return emit_unbox_val(obj, out, loc);
         }
         if (const UnaryOp* u = std::get_if<UnaryOp>(&e.v)) {
             if (!u->operand) return false;

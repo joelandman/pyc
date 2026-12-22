@@ -18,9 +18,9 @@
       "-O0"
     ]
   },
-  "total": 911,
-  "passing": 911,
-  "clean": 909,
+  "total": 914,
+  "passing": 914,
+  "clean": 912,
   "pass_rate": 100.0,
   "counts": {
     "STDERR_DIFFERS": 2
@@ -10359,6 +10359,45 @@
     {
       "case": "float_mul_names.py",
       "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_mul_names.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "float_name_deopt.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_name_deopt.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "float_name_str.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_name_str.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "float_name_unpack.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_name_unpack.py",
       "flags": [],
       "diagnostic": "",
       "normalizers": [],
