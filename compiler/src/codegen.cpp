@@ -107,6 +107,21 @@ private:
     // disagree about which slot is which line.
     bool emit_f64_ = false;
     int loc_replay_ = 0;
+    // Slot recorded for a direct float call whose caret store is deferred
+    // until the call is known not to be a quiet success.
+    struct LocSite {
+        bool on = false;
+        bool quiet = false;
+        int slot = 0;
+        std::string args;
+    };
+    LocSite pending_loc_{};
+    // Set for the callee load of a direct float call, and for the consts
+    // between that load and the call. Int and float publish both bail out,
+    // so neither observe() nor this load's location slow path boxes a dirty
+    // local before pyc_rt_float_quiet. The call's refuse and status 0/-1
+    // edges still publish, before the framed call or the handler.
+    bool skip_frame_publish_ = false;
     std::size_t cur_fn_ = 0;
     int main_loc_count_ = 0;
     std::vector<std::vector<int>> fn_locs_;
@@ -765,6 +780,43 @@ private:
         o_ << "jtfail:\n  unreachable\n";
     }
 
+    static bool direct_call_filler(ir::Op op) {
+        return op == ir::Op::I64Const || op == ir::Op::F64Const
+            || op == ir::Op::IntConst || op == ir::Op::ConstNull
+            || op == ir::Op::Nop;
+    }
+
+    // The callee load of a direct CallFloat, or a const emitted between that
+    // load and the call. Nothing in that span runs Python. Publishing a
+    // dirty local here sits on the untraced path into pyc_rt_float_quiet.
+    bool direct_float_callee(const ir::Block& b, std::size_t i) const {
+        const ir::Instr& in = b.instrs[i];
+        std::uint32_t load_id = 0;
+        if (in.op == ir::Op::LoadGlobal) {
+            if (!in.result || !in.result->valid()) return false;
+            load_id = in.result->id;
+        } else if (direct_call_filler(in.op)) {
+            for (std::size_t k = i; k-- > 0;) {
+                const ir::Instr& prev = b.instrs[k];
+                if (prev.op == ir::Op::LoadGlobal && prev.result && prev.result->valid()) {
+                    load_id = prev.result->id;
+                    break;
+                }
+                if (!direct_call_filler(prev.op)) return false;
+            }
+            if (load_id == 0) return false;
+        } else {
+            return false;
+        }
+        for (std::size_t j = i + 1; j < b.instrs.size(); ++j) {
+            const ir::Instr& n = b.instrs[j];
+            if (n.op == ir::Op::CallFloat && n.text == "direct")
+                return !n.args.empty() && n.args[0].id == load_id;
+            if (!direct_call_filler(n.op)) return false;
+        }
+        return false;
+    }
+
     void emit_blocks(const ir::Function& f, std::size_t idx, bool is_main) {
         (void)idx;
         for (std::size_t b = 0; b < f.blocks.size(); ++b) {
@@ -818,8 +870,12 @@ private:
         // it. Fixed names, so the discovery pass does not consume tmp_.
         cur_cold_ = b.label.rfind("unwind.", 0) == 0;
         if (cur_block_ == 0) emit_loc_abi_hoist();
-        for (const ir::Instr& in : b.instrs)
-            if (in.op != ir::Op::Phi) emit_instr(f, in, is_main);
+        for (std::size_t i = 0; i < b.instrs.size(); ++i) {
+            if (b.instrs[i].op == ir::Op::Phi) continue;
+            skip_frame_publish_ = direct_float_callee(b, i);
+            emit_instr(f, b.instrs[i], is_main);
+            skip_frame_publish_ = false;
+        }
         // A block with no terminator falls through; lowering guarantees one,
         // but an empty landing pad target would otherwise emit invalid IR.
         if (b.instrs.empty() || !ir::is_terminator(b.instrs.back().op))
@@ -971,28 +1027,45 @@ private:
         jt_sites_.emplace_back(r, origin);
     }
 
-    void emit_location(const ir::Instr& in, bool quiet) {
+    // One slot in the shared line table. Recording is not a store of
+    // instr_ptr. A direct float call records here and writes the caret
+    // only on the edges that leave the quiet success path, so the object
+    // entry and the .f64 entry still share one table.
+    LocSite make_loc_site(const ir::Instr& in, bool quiet) {
+        LocSite s;
+        s.on = true;
+        s.quiet = quiet;
         int end_line = in.loc.end_line > 0 ? in.loc.end_line : in.loc.line;
         // The double entry shares the object entry's slot table. Replaying
         // appends slots and the two functions disagree about which line a
         // slot is.
-        int slot;
         if (emit_f64_) {
-            slot = loc_replay_++;
+            s.slot = loc_replay_++;
         } else {
-            slot = (int)fn_locs_[cur_fn_].size() / 4;
+            s.slot = (int)fn_locs_[cur_fn_].size() / 4;
             fn_locs_[cur_fn_].push_back(in.loc.line);
             fn_locs_[cur_fn_].push_back(end_line);
             fn_locs_[cur_fn_].push_back(in.loc.col);
             fn_locs_[cur_fn_].push_back(in.loc.end_col);
         }
         std::string units = "@.units" + std::to_string(cur_fn_);
-        std::string args = "i32 " + std::to_string(slot)
-                         + ", i32 " + std::to_string(in.loc.line)
-                         + ", i32 " + std::to_string(end_line)
-                         + ", i32 " + std::to_string(in.loc.col)
-                         + ", i32 " + std::to_string(in.loc.end_col)
-                         + ", ptr " + units;
+        s.args = "i32 " + std::to_string(s.slot)
+               + ", i32 " + std::to_string(in.loc.line)
+               + ", i32 " + std::to_string(end_line)
+               + ", i32 " + std::to_string(in.loc.col)
+               + ", i32 " + std::to_string(in.loc.end_col)
+               + ", ptr " + units;
+        return s;
+    }
+
+    // `from` is the block that holds this update. A cold loud call branches
+    // to the jump table from it (or from the jchk it opens).
+    void emit_loc_update(const ir::Instr& in, const LocSite& site,
+                         const std::string& from) {
+        const bool quiet = site.quiet;
+        const int slot = site.slot;
+        const std::string& args = site.args;
+        std::string units = "@.units" + std::to_string(cur_fn_);
         // A landing pad runs only when an exception is already raised. The
         // fast-path CFG is dozens of blocks per instruction, and advance()
         // in nbody has thousands of those instructions, almost all of them
@@ -1000,7 +1073,7 @@ private:
         // and the perf-smoke step killed clang at its 180s compile budget.
         // The caret still moves: the pad calls, which is the cold path.
         if (cur_cold_) {
-            emit_loc_call(in, quiet, args, tail_label_[cur_block_]);
+            emit_loc_call(in, quiet, args, from);
             return;
         }
         // Steady state with no tracer is a load and two stores. The call
@@ -1087,6 +1160,10 @@ private:
         jt_sites_.emplace_back(r, origin);
     }
 
+    void emit_location(const ir::Instr& in, bool quiet) {
+        emit_loc_update(in, make_loc_site(in, quiet), tail_label_[cur_block_]);
+    }
+
     void emit_instr(const ir::Function& f, const ir::Instr& in, bool is_main) {
         using ir::Op;
         if (in.op != ir::Op::Phi && in.loc.line > 0) {
@@ -1096,9 +1173,16 @@ private:
             // LINE event FIRES is still decided inside that call, against
             // the unit the frame is leaving. AddTraceback, FireException,
             // and quiet_loc update the caret and do not fire.
-            emit_location(in, in.op == Op::AddTraceback
-                                 || in.op == Op::FireException
-                                 || in.quiet_loc);
+            // A direct float call records the slot in this same order, but
+            // the store waits until the call is known not to be quiet
+            // success: the success path must not write the caller frame.
+            bool quiet = in.op == Op::AddTraceback
+                      || in.op == Op::FireException
+                      || in.quiet_loc;
+            if (in.op == Op::CallFloat && in.text == "direct")
+                pending_loc_ = make_loc_site(in, quiet);
+            else
+                emit_location(in, quiet);
         }
         switch (in.op) {
             case Op::ConstInt:  emit_const_use(in, 'i'); break;
@@ -1782,7 +1866,9 @@ private:
     // set_tail records that continuation as the IR block's exit so a later
     // branch is the predecessor phis name. A side edge passes false.
     std::string emit_publish_int_locals(bool set_tail) {
-        if (cur_cold_) return {};
+        // skip_frame_publish_: same span as the float bail. A dirty loop
+        // index would otherwise box on the way into pyc_rt_float_quiet.
+        if (cur_cold_ || skip_frame_publish_) return {};
         const ir::Function& f = m_.functions[cur_fn_];
         if (f.int_locals.empty()) return {};
         std::string cont;
@@ -1818,7 +1904,9 @@ private:
     // block: the steady path is the not-dirty branch, and a cold pad returns
     // before any call. FromDouble is direct so this does not re-enter observe.
     std::string emit_publish_float_locals(bool set_tail) {
-        if (cur_cold_) return {};
+        // skip_frame_publish_: the callee load in front of a direct float
+        // call. Boxing here is on the path into pyc_rt_float_quiet.
+        if (cur_cold_ || skip_frame_publish_) return {};
         const ir::Function& f = m_.functions[cur_fn_];
         if (f.float_locals.empty()) return {};
         need("declare void @pyc_rt_gil_ensure()");
@@ -3261,10 +3349,29 @@ private:
         o_ << "}\n\n";
     }
 
+    // Publish, then the caret, on an edge that is not quiet success.
+    // `loud` keeps the instruction's own line-event rule (a refusal).
+    // A direct failure forces quiet: the call already ran, and a LINE
+    // event or a debugger jump must not run with that result in hand.
+    // Insertion stays in the publish continuation. `here` is that block
+    // when nothing was dirty, so a cold jump origin matches it.
+    void emit_direct_frame_edge(const ir::Instr& in, const LocSite& loc,
+                                bool loud, const std::string& here) {
+        std::string at = emit_publish_dirty(false);
+        if (!loc.on) return;
+        if (at.empty()) at = here;
+        LocSite caret = loc;
+        if (!loud) caret.quiet = true;
+        emit_loc_update(in, caret, at);
+    }
+
     // text "direct": unboxed arguments. The quiet edge is only the direct
     // call. A refusal boxes those same values and uses float_enter.
+    // Status 1 does not publish and does not store the caller caret.
+    // The slot itself was recorded in emit_instr.
     void emit_call_float_direct(const ir::Instr& in, bool is_main) {
-        observe();
+        LocSite loc = pending_loc_;
+        pending_loc_ = {};
         need("declare i32 @pyc_rt_float_quiet(ptr, ptr, i64)");
         need("declare i32 @pyc_rt_float_enter(ptr, ptr, ptr, i64, ptr)");
         need("declare i32 @pyc_rt_float_leave(ptr, double, ptr)");
@@ -3341,6 +3448,9 @@ private:
         o_ << qok << ":\n";
         o_ << "  br label %" << qjoin << "\n";
         o_ << qbad << ":\n";
+        // Status 0 or -1. Publish and point the caret before the else
+        // edge or the landing pad observes the caller frame.
+        emit_direct_frame_edge(in, loc, false, qbad);
         std::string st0 = fresh();
         o_ << "  " << st0 << " = icmp eq i32 " << st << ", 0\n";
         o_ << "  br i1 " << st0 << ", label %" << qheld
@@ -3352,6 +3462,9 @@ private:
         o_ << "  br label %bb" << in.target_else << "\n";
 
         o_ << framed << ":\n";
+        // Quiet check refused. Same publish and caret as a framed call,
+        // before float_enter builds the callee frame.
+        emit_direct_frame_edge(in, loc, true, framed);
         const std::size_t an = n ? n : 1;
         for (std::size_t i = 0; i < n; ++i) {
             std::string p = fresh();

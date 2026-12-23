@@ -879,12 +879,80 @@ p25–p75 1.289–1.313 versus 1.727–1.742). Stdout matched. The run
 before this change was 1.295s versus 1.770s (1.37×). Same band.
 The perf baseline was not replaced.
 
+## C17 — a quiet float call does not publish the caller frame
+
+**Status: closed.** Files: `compiler/src/codegen.cpp`.
+`compiler/src/lower.cpp` only if the call instruction needs a flag
+this file cannot see. Not `compiler/src/rt/support.cpp`. Not
+`scope.cpp`. Not the generated C-API table.
+
+C14 runs `mat` as `call double @pyf1_mat.direct` when
+`pyc_rt_float_quiet` accepts. Spectralnorm stayed 1.120s versus
+1.508s (1.35×). In `@pyf*_mul` the edge that reaches that direct
+call still publishes dirty locals: a dirty float slot calls
+`pyc_rt_gil_ensure`, `PyFloat_FromDouble`, and `pyc_rt_store_local`.
+`s += mat(i, j) * a[j]` dirties `s` every iteration, so each of the
+~12.5 million calls boxes the accumulator into the caller frame.
+The location fast path also stores the caller frame's instruction
+pointer. The quiet check stays on this slice.
+
+**Fix.** The quiet success path does not write the caller frame.
+
+- `pyc_rt_float_quiet` still runs at the call. Do not hoist it out
+  of the loop. An accept still counts once. Do not change
+  `kWarmupCalls`. The location slot for this call is still recorded
+  once, in the same order as today, so the object entry and the
+  double entry keep one table.
+- When the check accepts and `@pyfN.direct` returns status 1, that
+  path does not call `PyFloat_FromDouble`, `PyLong_FromLongLong`,
+  `pyc_rt_store_local`, `pyc_rt_gil_ensure`, `pyc_rt_set_lasti`, or
+  `pyc_rt_set_lasti_q` for this call. It does not store the caller
+  frame's instruction pointer or `f_lineno`.
+- When the check refuses, publish dirty locals and update the caret
+  before the framed call, as today. A tracer, a profile function, or
+  a monitoring tool still sees the caller locals and the callee
+  frame.
+- When the direct call returns status 0 or -1, publish dirty locals
+  and point the caret at this call before any Python handler
+  observes the caller frame. A formatted `ZeroDivisionError`
+  traceback matches the sysroot, including the caller's line. The
+  callee's name stays in the traceback. Argument expressions still
+  run once. Do not also run the object call.
+- A direct call that is not quiet keeps today's publish. Do not
+  inline the callee. No fast-math flags. No new GIL-free loop. No
+  `nsw` without a fit proof. Do not write `ob_fval`.
+
+**Done.** The quiet success path does not box a dirty local. In
+`-O0` LLVM the six predecessor steps of both
+`call double @pyf1_mat.direct` calls contain no
+`PyFloat_FromDouble`, no `PyLong_FromLongLong`, and no
+`pyc_rt_store_local`. `pyc_rt_float_quiet` is still the gate. The
+framed edge and the status 0/−1 edge still publish. The callee
+load's untraced location fast path still stores the caller frame's
+instruction pointer. No fast-math flag. `float_call_mat.py`,
+`float_call_frame.py`, `float_call_kind.py`, `float_call_trace.py`,
+`float_call_loop.py`, and `int_param_mat.py` match the sysroot at
+`-O0` and `-O2`. The zero-divisor traceback still names `mat`, and
+`mul`'s line stays 14. `make -C verify fast`: 914/914 impactful,
+912 byte-identical. `make -C verify verify`: 936/936 impactful,
+934 byte-identical, nine cases ahead of the 927 baseline, nothing
+regressed. `STDERR_DIFFERS` is still `case_208.py` and
+`case_209.py`. The baseline was not refreshed. Spectralnorm on
+this host, `-O2`, 1 warmup and 7 runs, was 1.130s versus 1.501s
+(1.33×, p25–p75 1.120–1.132 versus 1.479–1.510). Stdout matched.
+The run before this change, at `be241e7`, was 1.075s versus
+1.455s (1.35×, p25–p75 1.075–1.077 versus 1.439–1.455). The pyc
+quartile moved up by about 0.05s and does not overlap. Do not
+claim a speedup. The perf baseline was not replaced.
+
 ## Order
 
-C1, C2, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, and
-C16 are closed. An exact list or tuple of the right length may
-unpack by slot, and every other iterable stays on
-`PySequence_Tuple`. A quiet integer call may pass raw integers,
+C1, C2, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16,
+and C17 are closed. A quiet float call does not publish the caller
+frame, and a traced or raising call still does. An exact list or
+tuple of the right length may unpack by slot, and every other
+iterable stays on `PySequence_Tuple`. A quiet integer call may
+pass raw integers,
 and a traced or raising call keeps its frame. A quiet float call
 may skip the callee frame, and a traced or raising call keeps it.
 An exact list subscript may load or store the boxed element
