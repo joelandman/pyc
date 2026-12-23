@@ -165,6 +165,14 @@ int pyc_rt_unbox_int(PyObject* o, int64_t* out);
 // 1 and writes *out if o is an exact float (not a subclass); 0 otherwise.
 // No exception on 0. *out is written only on success.
 int pyc_rt_unbox_float(PyObject* o, double* out);
+// Exact list, exact non-negative int key, 0 <= i < size. A bool, a
+// negative index, a slice, a subclass, and an int that does not fit are
+// misses (0), not adjusted indexes. OverflowError from a too-wide int
+// is cleared. 1: the slot op happened. -1: an exception is set. A get
+// writes a new reference to *out only on 1. A set does not steal value
+// (incref the new object, replace the slot, decref the old one).
+int pyc_rt_list_get(PyObject* obj, PyObject* key, PyObject** out);
+int pyc_rt_list_set(PyObject* obj, PyObject* key, PyObject* value);
 // 1 when obj is the current builtins['sum']. Identity, not a name match:
 // a shadowed or rebound sum must take the real call.
 int pyc_rt_is_builtin_sum(PyObject* obj);

@@ -540,6 +540,35 @@ private:
         return out;
     }
 
+    // Exact-list subscript. Not a C-API table symbol: call_capi cannot
+    // emit it. rc 1 is the slot, rc 0 falls through to GetItem/SetItem
+    // inside the opcode, rc -1 takes on_error and does not also call.
+    // The value passed to a set is not stolen.
+    ir::Value emit_list_get(const ir::Value& obj, const ir::Value& key,
+                            const SourceLoc& loc, bool* ok,
+                            std::vector<ir::Value> consume = {}) {
+        ir::Value out = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+        ir::Instr in{ir::Op::ListGet, {obj, key}, out, Ownership::Owned, "",
+                     0, 0, loc, std::nullopt};
+        in.on_error = make_landing_pad(loc);
+        emit(std::move(in));
+        for (const ir::Value& c : consume) if (owns(c)) release(c, loc);
+        *ok = true;
+        return out;
+    }
+
+    bool emit_list_set(const ir::Value& obj, const ir::Value& key,
+                       const ir::Value& val, const SourceLoc& loc, bool* ok,
+                       std::vector<ir::Value> consume = {}) {
+        ir::Instr in{ir::Op::ListSet, {obj, key, val}, std::nullopt,
+                     Ownership::NotAnObject, "", 0, 0, loc, std::nullopt};
+        in.on_error = make_landing_pad(loc);
+        emit(std::move(in));
+        for (const ir::Value& c : consume) if (owns(c)) release(c, loc);
+        *ok = true;
+        return true;
+    }
+
     // --- blocks ------------------------------------------------------------
 
     std::uint32_t new_block(std::string label) {
@@ -3520,8 +3549,8 @@ private:
                 if (!ok) return;
                 ir::Value key = lower_expr(*n.slice, &ok);
                 if (!ok) return;
-                call_capi("PyObject_SetItem", {obj, key, v}, loc, &ok, {obj, key});
-                if (ok && owns(v)) release(v, loc);
+                if (!emit_list_set(obj, key, v, loc, &ok, {obj, key})) return;
+                if (owns(v)) release(v, loc);
             },
             [&](const Tuple& n)   { ok = unpack_into(n.elts, v, loc); },
             [&](const List& n)    { ok = unpack_into(n.elts, v, loc); },
@@ -5216,8 +5245,9 @@ private:
         ir::Value key = lower_expr(*s.slice, &ok);
         if (!ok) return false;
         // Publish runs inside the call, as it does for every boxed edge.
-        // Failure here does not evaluate the rhs.
-        ir::Value item = call_capi("PyObject_GetItem", {base, key}, n.loc, &ok);
+        // Failure here does not evaluate the rhs. One get: the opcode's
+        // miss edge is PyObject_GetItem, not a second load.
+        ir::Value item = emit_list_get(base, key, n.loc, &ok);
         if (!ok) return false;
         mark_owned(item);
         FVal rhs;
@@ -5255,8 +5285,8 @@ private:
         if (owns(item)) release(item, n.loc);
         if (rhs.always_obj && rhs.obj.valid() && owns(rhs.obj))
             release(rhs.obj, n.loc);
-        call_capi("PyObject_SetItem", {base, key, boxed}, n.loc, &ok, {base, key});
-        if (!ok) return false;
+        if (!emit_list_set(base, key, boxed, n.loc, &ok, {base, key}))
+            return false;
         if (owns(boxed)) release(boxed, n.loc);
         emit_br(done, n.loc);
 
@@ -5272,8 +5302,8 @@ private:
         ir::Value out = call_capi(sym, {item, ro}, n.loc, &ok, {item, ro});
         if (!ok) return false;
         mark_owned(out);
-        call_capi("PyObject_SetItem", {base, key, out}, n.loc, &ok, {base, key});
-        if (!ok) return false;
+        if (!emit_list_set(base, key, out, n.loc, &ok, {base, key}))
+            return false;
         if (owns(out)) release(out, n.loc);
         emit_br(done, n.loc);
 
@@ -10413,7 +10443,7 @@ private:
             key = lower_expr(*n.slice, ok);
         }
         if (!*ok) return {};
-        ir::Value out = call_capi("PyObject_GetItem", {obj, key}, n.loc, ok, {obj, key});
+        ir::Value out = emit_list_get(obj, key, n.loc, ok, {obj, key});
         if (*ok) mark_owned(out);
         return out;
     }

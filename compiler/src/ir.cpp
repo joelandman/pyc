@@ -83,6 +83,8 @@ const char* op_name(Op op) {
         case Op::ReturnFloat: return "ret.float";
         case Op::CallFloat:   return "call.float";
         case Op::FloatHeld:   return "float.held";
+        case Op::ListGet:     return "list.get";
+        case Op::ListSet:     return "list.set";
     }
     return "?";
 }

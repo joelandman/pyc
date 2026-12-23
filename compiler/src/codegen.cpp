@@ -1618,6 +1618,12 @@ private:
             case Op::FloatBox:
                 emit_float_box(in);
                 break;
+            case Op::ListGet:
+                emit_list_get(in, is_main);
+                break;
+            case Op::ListSet:
+                emit_list_set(in, is_main);
+                break;
         }
     }
 
@@ -2382,6 +2388,108 @@ private:
            << nv << "\n";
         o_ << "  store i64 " << nxt << ", ptr " << p << ".i\n";
         o_ << "  br label %bb" << in.target << "\n";
+    }
+
+    // rc 1: the helper did the slot op. rc 0: not that shape, no
+    // exception, so the protocol call runs. rc -1: exception already
+    // set; do not also call. The join is this block's exit label.
+    std::string list_fail_label(const ir::Instr& in, bool& local_fail) {
+        local_fail = false;
+        if (in.on_error) return "bb" + std::to_string(*in.on_error);
+        local_fail = true;
+        return "lfail" + std::to_string(tmp_++);
+    }
+
+    void emit_list_fail_block(bool local_fail, const std::string& fail,
+                              bool is_main) {
+        if (!local_fail) return;
+        o_ << fail << ":\n";
+        if (emit_f64_) o_ << "  ret double 0x0000000000000000\n";
+        else if (is_main) o_ << "  ret i32 1\n";
+        else o_ << "  ret ptr null\n";
+    }
+
+    void emit_list_get(const ir::Instr& in, bool is_main) {
+        observe();
+        need("declare i32 @pyc_rt_list_get(ptr, ptr, ptr)");
+        need("declare ptr @PyObject_GetItem(ptr, ptr)");
+        std::string slot = hoisted_alloca(1);
+        std::string p = fresh();
+        o_ << "  " << p << " = getelementptr [1 x ptr], ptr " << slot
+           << ", i64 0, i64 0\n";
+        std::string rc = fresh();
+        o_ << "  " << rc << " = call i32 @pyc_rt_list_get(ptr " << v(in.args[0])
+           << ", ptr " << v(in.args[1]) << ", ptr " << p << ")\n";
+        std::string is1 = fresh();
+        std::string take = "lgt" + std::to_string(tmp_++);
+        std::string not1 = "lgn" + std::to_string(tmp_++);
+        std::string miss = "lgm" + std::to_string(tmp_++);
+        std::string join = "lgj" + std::to_string(tmp_++);
+        bool local_fail = false;
+        std::string fail = list_fail_label(in, local_fail);
+        o_ << "  " << is1 << " = icmp eq i32 " << rc << ", 1\n";
+        o_ << "  br i1 " << is1 << ", label %" << take
+           << ", label %" << not1 << "\n";
+        o_ << take << ":\n";
+        std::string item = fresh();
+        o_ << "  " << item << " = load ptr, ptr " << p << "\n";
+        o_ << "  br label %" << join << "\n";
+        o_ << not1 << ":\n";
+        std::string is0 = fresh();
+        o_ << "  " << is0 << " = icmp eq i32 " << rc << ", 0\n";
+        o_ << "  br i1 " << is0 << ", label %" << miss
+           << ", label %" << fail << "\n";
+        o_ << miss << ":\n";
+        std::string slow = fresh();
+        o_ << "  " << slow << " = call ptr @PyObject_GetItem(ptr "
+           << v(in.args[0]) << ", ptr " << v(in.args[1]) << ")\n";
+        std::string isnull = fresh();
+        o_ << "  " << isnull << " = icmp eq ptr " << slow << ", null\n";
+        o_ << "  br i1 " << isnull << ", label %" << fail
+           << ", label %" << join << "\n";
+        emit_list_fail_block(local_fail, fail, is_main);
+        o_ << join << ":\n";
+        o_ << "  " << v(*in.result) << " = phi ptr [ " << item << ", %" << take
+           << " ], [ " << slow << ", %" << miss << " ]\n";
+        tail_label_[cur_block_] = join;
+    }
+
+    void emit_list_set(const ir::Instr& in, bool is_main) {
+        observe();
+        need("declare i32 @pyc_rt_list_set(ptr, ptr, ptr)");
+        need("declare i32 @PyObject_SetItem(ptr, ptr, ptr)");
+        std::string rc = fresh();
+        o_ << "  " << rc << " = call i32 @pyc_rt_list_set(ptr " << v(in.args[0])
+           << ", ptr " << v(in.args[1]) << ", ptr " << v(in.args[2]) << ")\n";
+        std::string is1 = fresh();
+        std::string take = "lst" + std::to_string(tmp_++);
+        std::string not1 = "lsn" + std::to_string(tmp_++);
+        std::string miss = "lsm" + std::to_string(tmp_++);
+        std::string join = "lsj" + std::to_string(tmp_++);
+        bool local_fail = false;
+        std::string fail = list_fail_label(in, local_fail);
+        o_ << "  " << is1 << " = icmp eq i32 " << rc << ", 1\n";
+        o_ << "  br i1 " << is1 << ", label %" << take
+           << ", label %" << not1 << "\n";
+        o_ << take << ":\n";
+        o_ << "  br label %" << join << "\n";
+        o_ << not1 << ":\n";
+        std::string is0 = fresh();
+        o_ << "  " << is0 << " = icmp eq i32 " << rc << ", 0\n";
+        o_ << "  br i1 " << is0 << ", label %" << miss
+           << ", label %" << fail << "\n";
+        o_ << miss << ":\n";
+        std::string sr = fresh();
+        o_ << "  " << sr << " = call i32 @PyObject_SetItem(ptr "
+           << v(in.args[0]) << ", ptr " << v(in.args[1]) << ", ptr "
+           << v(in.args[2]) << ")\n";
+        std::string bad = fresh();
+        o_ << "  " << bad << " = icmp slt i32 " << sr << ", 0\n";
+        o_ << "  br i1 " << bad << ", label %" << fail
+           << ", label %" << join << "\n";
+        emit_list_fail_block(local_fail, fail, is_main);
+        o_ << join << ":\n";
+        tail_label_[cur_block_] = join;
     }
 
     void emit_capi(const ir::Instr& in) {

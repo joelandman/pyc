@@ -641,10 +641,86 @@ regressed. `STDERR_DIFFERS` is still `case_208.py` and
 `case_209.py`. That run is now `compiler/baseline-language.json`.
 The perf baseline was not replaced. No timing was taken.
 
+## C13 — an exact list subscript loads and stores the object
+
+**Status: closed.** Files: `compiler/src/lower.cpp`,
+`compiler/src/codegen.cpp`, `compiler/src/rt/support.cpp`,
+`compiler/include/pyc/rt/support.hpp`, and
+`compiler/include/pyc/ir/ir.hpp`, `compiler/src/ir.cpp`, and
+`compiler/tools/check_ir_wellformed.py` if the check needs a new
+opcode. Not `scope.cpp`. Not the generated C-API table.
+
+`v1[0] -= ...` and `a[j]` still go through `PyObject_GetItem` and
+`PyObject_SetItem`. The element is already a Python object. C10
+stores a new float. C12 left the list load as `PyObject_GetItem`.
+This slice is that load and the matching store. It is not the
+for-loop unpack, which stays `PyObject_GetIter`.
+
+**Fix.** A subscript whose container is an exact list and whose key
+is an exact int in range loads or stores that slot. The object in
+the slot stays boxed.
+
+- The fast path is `PyList_CheckExact`, an exact `PyLong` key, and
+  an index `0 <= i < size`. Use `PyList_GET_ITEM` and the
+  `list_ass_item` store order: incref the new object, replace the
+  slot, decref the old one. Do not steal the value the caller still
+  owns. A get returns a new reference. Do this in the runtime with
+  the CPython macros. Do not encode a `PyListObject` layout in
+  LLVM, and do not add the helper to the generated C-API table.
+- Return three ways, like the float enter: 1 means the slot
+  operation happened, 0 means this is not that shape and no
+  exception is set, and -1 means an exception is set. On 0 the
+  existing `PyObject_GetItem` or `PyObject_SetItem` runs. On -1 it
+  does not also run. A miss must not leave `OverflowError` set.
+  A negative index, a bool, a slice, a non-int, an int that does
+  not fit in `Py_ssize_t`, a tuple, a dict, and a list subclass are
+  misses.
+- A list subclass takes `__getitem__` and `__setitem__` because
+  `PyList_CheckExact` is false. Do not use `PyList_Check`.
+- Subscript `+=` and `-=` keep C10's order: base, key, one get,
+  then the right-hand side, then the op, then one set of a new
+  float. A get that fails does not evaluate the right-hand side.
+  Do not write `ob_fval`. Do not give the list an unboxed layout.
+  Do not unbox the element in this slice.
+- Replacing an element decrefs it once, so a `__del__` on that
+  object runs when the list held the last reference. Storing an
+  object and loading it back is that object. Storing the same
+  object does not free it.
+- No new GIL-free loop. No fast-math flags. No `nsw` without a fit
+  proof. Do not change warmup. Do not change tuple iteration.
+
+**Done.** An exact list and an exact in-range int use the slot. The
+object stays boxed. `pyc_rt_list_get` and `pyc_rt_list_set` return 1
+when the slot operation happened, 0 when the shape misses and no
+exception is set, and -1 when an exception is already set. A too-wide
+int clears `OverflowError` and returns 0. The `-O2` LLVM of
+`return a[0]` on a list is one `pyc_rt_list_get`, a load of that
+slot when the code is 1, and `PyObject_GetItem` only when the code
+is 0. A code of -1 is the error edge. A tuple subscript has the same
+split, so it still calls `PyObject_GetItem` on the miss. A store is
+`pyc_rt_list_set`, then `PyObject_SetItem` only on the miss. The
+store increfs the new object, replaces the slot, and decrefs the
+old one. No fast-math flag. `list_exact_index.py`,
+`list_exact_kind.py`, `list_exact_aug.py`, and
+`float_list_order.py` match the sysroot at `-O0` and `-O2`.
+`nbody.py 200` and the spectralnorm workload match the sysroot.
+`make -C verify fast`: 908/908 impactful, 906 byte-identical.
+`make -C verify verify`: 930/930 impactful, 928 byte-identical,
+three cases ahead of the 927 baseline, nothing regressed.
+`STDERR_DIFFERS` is still `case_208.py` and `case_209.py`. The
+baseline was not refreshed. nbody on this host, `-O2`, 1 warmup
+and 7 runs, argv `500000`, was 1.302s versus 1.733s (1.33×,
+p25–p75 1.292–1.312 versus 1.724–1.739). Stdout matched. That is
+the same band as the C10 run (1.310s versus 1.734s). The perf
+baseline was not replaced.
+
 ## Order
 
-C1, C2, C4, C5, C6, C7, C8, C9, C10, C11, and C12 are closed. A call
-used as a float operand may take the callee's double, and the callee
+C1, C2, C4, C5, C6, C7, C8, C9, C10, C11, C12, and C13 are closed.
+An exact list subscript may load or store the boxed element
+directly, and every other subscript stays on `PyObject_GetItem` and
+`PyObject_SetItem`. A call used as a float operand may take the
+callee's double, and the callee
 keeps its frame. A named parameter stays an int candidate, and
 an int expression stays in i64 until it is boxed at an object
 boundary or converted for an exact float op inside `[-2**53, 2**53]`.

@@ -1741,6 +1741,53 @@ extern "C" int pyc_rt_unbox_float(PyObject* o, double* out) {
     return 1;
 }
 
+// 1 and *idx set when obj is an exact list and key is an exact int in
+// range. A subclass is a miss (CheckExact, not Check) so its slots run.
+// A negative index is a miss, not an adjusted index. An int that does
+// not fit is a miss and must not leave OverflowError set.
+static int pyc_exact_list_index(PyObject* obj, PyObject* key, Py_ssize_t* idx) {
+    if (!obj || !key || !PyList_CheckExact(obj) || !PyLong_CheckExact(key))
+        return 0;
+    Py_ssize_t i = PyLong_AsSsize_t(key);
+    if (i == -1 && PyErr_Occurred()) {
+        if (!PyErr_ExceptionMatches(PyExc_OverflowError)) return -1;
+        PyErr_Clear();
+        return 0;
+    }
+    if (i < 0 || i >= PyList_GET_SIZE(obj)) return 0;
+    *idx = i;
+    return 1;
+}
+
+extern "C" int pyc_rt_list_get(PyObject* obj, PyObject* key, PyObject** out) {
+    pyc_rt_gil_ensure();
+    if (!out) return 0;
+    Py_ssize_t i = 0;
+    int rc = pyc_exact_list_index(obj, key, &i);
+    if (rc != 1) return rc;
+    PyObject* item = PyList_GET_ITEM(obj, i);
+    Py_INCREF(item);
+    *out = item;
+    return 1;
+}
+
+extern "C" int pyc_rt_list_set(PyObject* obj, PyObject* key, PyObject* value) {
+    pyc_rt_gil_ensure();
+    if (!value) return 0;
+    Py_ssize_t i = 0;
+    int rc = pyc_exact_list_index(obj, key, &i);
+    if (rc != 1) return rc;
+    // list_ass_item order. Incref first so storing the same object
+    // cannot free it. The slot is replaced before the old ref is
+    // dropped, so a last-reference __del__ runs once, against the
+    // list that already holds the new object. value is not stolen.
+    PyObject* old = PyList_GET_ITEM(obj, i);
+    Py_INCREF(value);
+    PyList_SET_ITEM(obj, i, value);
+    Py_DECREF(old);
+    return 1;
+}
+
 extern "C" int pyc_rt_range_native(PyObject* callee, PyObject* a0, PyObject* a1,
                                    PyObject* a2, int nargs,
                                    int64_t* start, int64_t* stop, int64_t* step) {

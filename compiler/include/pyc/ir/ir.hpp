@@ -215,6 +215,13 @@ enum class Op {
     ReturnFloat,
     CallFloat,
     FloatHeld,       // owned object parked for the current CallFloat else edge
+    // C13. Exact-list subscript. Not terminators: both edges have the
+    // same shape and rejoin in the instruction. ListGet's result is a
+    // new reference. ListSet does not steal args[2]. on_error is rc==-1
+    // or the miss path's PyObject_GetItem / PyObject_SetItem failure.
+    // rc==0 is a miss with no exception; codegen runs the protocol call.
+    ListGet,         // args: obj, key
+    ListSet,         // args: obj, key, value
 };
 
 const char* op_name(Op op);
