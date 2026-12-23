@@ -638,7 +638,8 @@ sysroot. `make -C verify fast`: 905/905 impactful, 903
 byte-identical. `make -C verify verify`: 927/927 impactful, 925
 byte-identical, three cases ahead of the 924 baseline, nothing
 regressed. `STDERR_DIFFERS` is still `case_208.py` and
-`case_209.py`. The baseline was not refreshed. No timing was taken.
+`case_209.py`. That run is now `compiler/baseline-language.json`.
+The perf baseline was not replaced. No timing was taken.
 
 ## Order
 
