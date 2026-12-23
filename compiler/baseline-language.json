@@ -18,9 +18,9 @@
       "-O0"
     ]
   },
-  "total": 927,
-  "passing": 927,
-  "clean": 925,
+  "total": 936,
+  "passing": 936,
+  "clean": 934,
   "pass_rate": 100.0,
   "counts": {
     "STDERR_DIFFERS": 2
@@ -10331,8 +10331,34 @@
       }
     },
     {
+      "case": "float_call_loop.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_call_loop.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
       "case": "float_call_mat.py",
       "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_call_mat.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "float_call_trace.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_call_trace.py",
       "flags": [],
       "diagnostic": "",
       "normalizers": [],
@@ -10987,6 +11013,45 @@
       }
     },
     {
+      "case": "int_call_depth.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/int_call_depth.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "int_call_nqueens.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/int_call_nqueens.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "int_call_trace.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/int_call_trace.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
       "case": "int_frame_observe.py",
       "path": "/home/joe/work/pc/pyc/verify/corpus/language/int_frame_observe.py",
       "flags": [],
@@ -11119,6 +11184,45 @@
     {
       "case": "linecache_lazycache.py",
       "path": "/home/joe/work/pc/pyc/verify/corpus/language/linecache_lazycache.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "list_exact_aug.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/list_exact_aug.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "list_exact_index.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/list_exact_index.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "list_exact_kind.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/list_exact_kind.py",
       "flags": [],
       "diagnostic": "",
       "normalizers": [],
@@ -11927,6 +12031,19 @@
     {
       "case": "union_fwd_recursion.py",
       "path": "/home/joe/work/pc/pyc/verify/corpus/language/union_fwd_recursion.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "unpack_exact.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/unpack_exact.py",
       "flags": [],
       "diagnostic": "",
       "normalizers": [],

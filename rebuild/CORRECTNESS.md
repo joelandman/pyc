@@ -937,8 +937,9 @@ instruction pointer. No fast-math flag. `float_call_mat.py`,
 912 byte-identical. `make -C verify verify`: 936/936 impactful,
 934 byte-identical, nine cases ahead of the 927 baseline, nothing
 regressed. `STDERR_DIFFERS` is still `case_208.py` and
-`case_209.py`. The baseline was not refreshed. Spectralnorm on
-this host, `-O2`, 1 warmup and 7 runs, was 1.130s versus 1.501s
+`case_209.py`. That run is now `compiler/baseline-language.json`.
+Spectralnorm on this host, `-O2`, 1 warmup and 7 runs, was 1.130s
+versus 1.501s
 (1.33×, p25–p75 1.120–1.132 versus 1.479–1.510). Stdout matched.
 The run before this change, at `be241e7`, was 1.075s versus
 1.455s (1.35×, p25–p75 1.075–1.077 versus 1.439–1.455). The pyc
