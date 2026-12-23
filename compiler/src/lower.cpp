@@ -36,6 +36,7 @@ namespace pyc {
 // validated against the corpus, ahead of anything depending on it.
 std::set<std::string> int_locals(const std::vector<std::string>&,
                                  const std::vector<pyc::ast::stmt>&,
+                                 const std::set<std::string>&,
                                  const std::set<std::string>&);
 std::set<std::string> float_locals(const std::vector<std::string>&,
                                    const std::vector<pyc::ast::stmt>&,
@@ -2396,6 +2397,10 @@ private:
         int vararg_slot = -1, kwarg_slot = -1;
         if (a.vararg) { vararg_slot = (int)slotnames.size(); slotnames.push_back((*a.vararg)->arg); }
         if (a.kwarg)  { kwarg_slot  = (int)slotnames.size(); slotnames.push_back((*a.kwarg)->arg); }
+        // *args / **kwargs stay out of the int set. Named parameters do not.
+        std::set<std::string> star_names;
+        if (a.vararg) star_names.insert((*a.vararg)->arg);
+        if (a.kwarg) star_names.insert((*a.kwarg)->arg);
 
         // --- closure analysis -------------------------------------------
         std::vector<std::string> own_locals = function_locals(slotnames, n.body);
@@ -2422,7 +2427,7 @@ private:
             if (inner.count(l) && !comp_only_.count(l)) cellvars.push_back(l);
 
         if (std::getenv("PYC_DUMP_INTLOCALS")) {
-            std::set<std::string> ints = int_locals(slotnames, n.body, inner);
+            std::set<std::string> ints = int_locals(slotnames, n.body, inner, star_names);
             std::fprintf(stderr, "intlocals %s:", n.name.c_str());
             for (const std::string& l : own_locals)
                 std::fprintf(stderr, " %s%s", l.c_str(), ints.count(l) ? "*" : "");
@@ -2628,7 +2633,7 @@ private:
         // under the published (possibly mangled) local name, so the set on the
         // function has to use that spelling or the slot is never created.
         {
-            std::set<std::string> raw_ints = int_locals(slotnames, n.body, inner);
+            std::set<std::string> raw_ints = int_locals(slotnames, n.body, inner, star_names);
             int_locals_ = raw_ints;
             std::set<std::string> published;
             for (std::size_t i = 0; i < all_locals.size() && i < alias_raw.size(); ++i)
@@ -2715,6 +2720,57 @@ private:
             emit(ir::Instr{ir::Op::StoreLocal, {cell}, std::nullopt,
                            Ownership::NotAnObject, c, slot, 0, n.loc, std::nullopt});
             release(cell, n.loc);
+        }
+        // IntLoad of a state-0 slot raises UnboundLocalError instead of
+        // deopting. Copy each int parameter into its slot from the frame.
+        // Exact i64 lands in state 1 with no extra reference. Anything else
+        // lands in state 2. A parameter the body never stores would leak that
+        // state-2 reference, so drop it: later loads only incref .b.
+        {
+            std::set<std::string> param_writes = all_writes(n.body);
+            bool seed_ok = true;
+            for (const std::string& p : params) {
+                if (!int_locals_.count(p) || cells_.count(p)) continue;
+                auto sit = locals_.find(p);
+                if (sit == locals_.end()) continue;
+                std::uint32_t slot = sit->second;
+                ir::Value tok = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+                emit(ir::Instr{ir::Op::SlotTake, {}, tok, Ownership::Owned, p,
+                               slot, 0, n.loc, make_landing_pad(n.loc)});
+                mark_owned(tok);
+                ir::Value obj = call_capi_imm("PyTuple_GetItem", {tok}, 1, 1,
+                                              n.loc, &seed_ok);
+                if (!seed_ok) return false;
+                auto store_back = [&]() {
+                    emit(ir::Instr{ir::Op::StoreLocal, {obj}, std::nullopt,
+                                   Ownership::NotAnObject, p, slot, 0, n.loc,
+                                   std::nullopt});
+                };
+                if (param_writes.count(p)) {
+                    store_back();
+                    release(tok, n.loc);
+                    continue;
+                }
+                ir::Value iv = cur()->fresh(ir::Type{ir::Type::Kind::Int64, {}});
+                std::uint32_t okb = new_block("iparam.int");
+                std::uint32_t bad = new_block("iparam.obj");
+                std::uint32_t join = new_block("iparam.join");
+                emit(ir::Instr{ir::Op::IntUnbox, {obj}, iv, Ownership::NotAnObject,
+                               p, okb, bad, n.loc, std::nullopt});
+                set_block(okb);
+                store_back();
+                release(tok, n.loc);
+                emit_br(join, n.loc);
+                set_block(bad);
+                store_back();
+                // .b holds one new reference. This name is not stored again,
+                // so that reference would outlive the frame.
+                emit_decref(obj, n.loc);
+                release(tok, n.loc);
+                emit_br(join, n.loc);
+                set_block(join);
+                (void)iv;
+            }
         }
         quiet_locs_ = false;
 
@@ -3769,12 +3825,19 @@ private:
         return locals_.count(id) > 0;
     }
 
+    // Power leaf. An int expression is not one: `**` stays on PyNumber_*.
     bool is_float_leaf(const expr& e) const {
         if (std::holds_alternative<Call>(e.v) || std::holds_alternative<Subscript>(e.v))
             return true;
         if (const Name* n = std::get_if<Name>(&e.v))
             if (is_slot_leaf(n->id)) return true;
         return is_float_expr(e);
+    }
+
+    // Power leaf, or the int-expression shape. Float + − * only.
+    bool is_arith_leaf(const expr& e) const {
+        if (is_int_expr(e)) return true;
+        return is_float_leaf(e);
     }
 
     bool is_float_expr(const expr& e) const {
@@ -3793,28 +3856,27 @@ private:
             if (!b->left || !b->right) return false;
             if (std::holds_alternative<Div>(b->op.v))
                 return is_div_operand(*b->left) && is_div_operand(*b->right);
-            // ** operands are leaves, not div operands: no sitofp of an int.
+            // ** operands are power leaves, not int expressions.
+            if (std::holds_alternative<Pow>(b->op.v))
+                return is_float_leaf(*b->left) && is_float_leaf(*b->right);
             if (std::holds_alternative<Add>(b->op.v)
                 || std::holds_alternative<Sub>(b->op.v)
-                || std::holds_alternative<Mult>(b->op.v)
-                || std::holds_alternative<Pow>(b->op.v))
-                return is_float_leaf(*b->left) && is_float_leaf(*b->right);
+                || std::holds_alternative<Mult>(b->op.v)) {
+                if (is_int_expr(*b->left) && is_int_expr(*b->right)) return false;
+                return is_arith_leaf(*b->left) && is_arith_leaf(*b->right);
+            }
             return false;
         }
         return false;
     }
 
-    // Matches scope's div operand: call, subscript, slot leaf, float expr,
-    // exact const int, or int local. Not a general int expression.
+    // Call, subscript, slot leaf, float expr, or the int-expression shape.
     bool is_div_operand(const expr& e) const {
         if (std::holds_alternative<Call>(e.v) || std::holds_alternative<Subscript>(e.v))
             return true;
-        std::int64_t cv;
-        if (const_int_exact(e, &cv)) return true;
-        if (const Name* n = std::get_if<Name>(&e.v)) {
+        if (is_int_expr(e)) return true;
+        if (const Name* n = std::get_if<Name>(&e.v))
             if (is_slot_leaf(n->id)) return true;
-            return int_locals_.count(n->id) > 0;
-        }
         return is_float_expr(e);
     }
 
@@ -3857,6 +3919,11 @@ private:
     }
 
     bool emit_unbox_val(const ir::Value& obj, FVal* out, const SourceLoc& loc) {
+        // FloatUnbox writes through %float.scratch. Codegen allocates that
+        // alloca only when float_locals is non-empty. The sentinel is an
+        // alloca flag, not a frame local, so co_varnames stays put.
+        if (cur()->float_locals.empty())
+            cur()->float_locals.insert(".pyc.float.scratch");
         ir::Value dbl = cur()->fresh(ir::Type{ir::Type::Kind::Float64, {}});
         std::uint32_t okb = new_block("flt.ub.ok");
         std::uint32_t bad = new_block("flt.ub.bad");
@@ -3929,9 +3996,14 @@ private:
 
     bool emit_float_binop(ir::Op op, const char* sym, FVal lhs, FVal rhs,
                           FVal* out, const SourceLoc& loc) {
-        if (lhs.pure && rhs.pure) {
+        // dbl_ready covers a const int already in the exact range. That
+        // operand has no ok bit; treating it as a failed unbox would read
+        // an undefined value. The sum is a float, not an int.
+        if (lhs.dbl_ready() && rhs.dbl_ready()) {
             out->pure = true;
             out->always_obj = false;
+            out->from_int = false;
+            out->int_ready = false;
             out->dbl = emit_f64_op(op, {lhs.dbl, rhs.dbl}, loc);
             return true;
         }
@@ -3939,8 +4011,8 @@ private:
         std::uint32_t slow = new_block("flt.op.slow");
         std::uint32_t done = new_block("flt.op.done");
         std::vector<ir::Value> oks;
-        if (!lhs.pure) oks.push_back(lhs.ok);
-        if (!rhs.pure) oks.push_back(rhs.ok);
+        if (!lhs.dbl_ready()) oks.push_back(lhs.ok);
+        if (!rhs.dbl_ready()) oks.push_back(rhs.ok);
         branch_all_ok(oks, fast, slow, loc);
         set_block(fast);
         ir::Value fd = emit_f64_op(op, {lhs.dbl, rhs.dbl}, loc);
@@ -3967,6 +4039,8 @@ private:
         set_block(done);
         out->pure = false;
         out->always_obj = false;
+        out->from_int = false;
+        out->int_ready = false;
         out->ok = emit_kind_phi(ir::Type::Kind::Bool, Ownership::NotAnObject,
                                 {fok, sok}, {fast, slow_from}, loc);
         out->dbl = emit_kind_phi(ir::Type::Kind::Float64, Ownership::NotAnObject,
@@ -4202,13 +4276,7 @@ private:
     }
 
     bool emit_div_operand(const expr& e, FVal* out, const SourceLoc& loc) {
-        std::int64_t cv;
-        if (const_int_exact(e, &cv)) return emit_const_int_fval(cv, out, loc);
-        if (const Name* n = std::get_if<Name>(&e.v)) {
-            if (int_locals_.count(n->id) && !float_locals_.count(n->id))
-                return emit_int_name_fval(n->id, out, loc);
-        }
-        return emit_fval(e, out, loc);
+        return emit_num_operand(e, out, loc);
     }
 
     bool emit_fval(const expr& e, FVal* out, const SourceLoc& loc) {
@@ -4290,8 +4358,8 @@ private:
                 op = ir::Op::FloatMul; sym = "PyNumber_Multiply";
             } else return false;
             FVal lhs, rhs;
-            if (!emit_fval(*b->left, &lhs, loc)) return false;
-            if (!emit_fval(*b->right, &rhs, loc)) return false;
+            if (!emit_num_operand(*b->left, &lhs, loc)) return false;
+            if (!emit_num_operand(*b->right, &rhs, loc)) return false;
             return emit_float_binop(op, sym, lhs, rhs, out, loc);
         }
         return false;
@@ -4332,7 +4400,7 @@ private:
     bool store_float_computed(const std::string& name, std::uint32_t slot,
                               ir::Op op, const char* sym, FVal lhs, FVal rhs,
                               const SourceLoc& loc) {
-        if (lhs.pure && rhs.pure) {
+        if (lhs.dbl_ready() && rhs.dbl_ready()) {
             emit_float_store_dbl(name, slot, emit_f64_op(op, {lhs.dbl, rhs.dbl}, loc), loc);
             return true;
         }
@@ -4340,8 +4408,8 @@ private:
         std::uint32_t slow = new_block("flt.st.slow");
         std::uint32_t done = new_block("flt.st.done");
         std::vector<ir::Value> oks;
-        if (!lhs.pure) oks.push_back(lhs.ok);
-        if (!rhs.pure) oks.push_back(rhs.ok);
+        if (!lhs.dbl_ready()) oks.push_back(lhs.ok);
+        if (!rhs.dbl_ready()) oks.push_back(rhs.ok);
         branch_all_ok(oks, fast, slow, loc);
         set_block(fast);
         fast_drop(lhs, loc);
@@ -4512,9 +4580,17 @@ private:
     }
 
     bool redo_aug_boxed(const AugAssign& n, ir::Op iop, const std::string& name) {
+        // The i64 that missed lives on the other edge. Protocol operands come
+        // from the frame, not from that SSA value.
+        bool saved_fb = force_boxed_ints_;
+        auto saved_live = live_i64_;
+        force_boxed_ints_ = true;
+        live_i64_.clear();
         bool ok = true;
         ir::Value cur_v = lower_expr(*n.target, &ok);
         ir::Value rhs_b = ok ? lower_expr(*n.value, &ok) : ir::Value{};
+        force_boxed_ints_ = saved_fb;
+        live_i64_ = std::move(saved_live);
         const char* sym = iop == ir::Op::IntAddOvf ? "PyNumber_InPlaceAdd"
                         : iop == ir::Op::IntSubOvf ? "PyNumber_InPlaceSubtract"
                                                    : "PyNumber_InPlaceMultiply";
@@ -7869,8 +7945,9 @@ private:
 
     // Emit an i64 rvalue. On deopt (overflow, boxed slot) branch to deopt.
     // Returns false if the shape is not unboxable (caller uses boxed path).
+    // deopt_armed is set when some edge actually branches at deopt.
     bool emit_int_rvalue(const expr& e, ir::Value* out, std::uint32_t deopt,
-                         const SourceLoc& loc) {
+                         const SourceLoc& loc, bool* deopt_armed = nullptr) {
         ir::Type ty{ir::Type::Kind::Int64, {}};
         return std::visit(ov{
             [&](const Constant& c) -> bool {
@@ -7896,6 +7973,7 @@ private:
                 in.imm = it->second;
                 in.target = okb;
                 in.target_else = deopt;
+                if (deopt_armed) *deopt_armed = true;
                 emit(std::move(in));
                 set_block(okb);
                 return true;
@@ -7929,14 +8007,15 @@ private:
                     }
                 }
                 ir::Value l, r;
-                if (!emit_int_rvalue(*n.left, &l, deopt, loc)) return false;
-                if (!emit_int_rvalue(*n.right, &r, deopt, loc)) return false;
+                if (!emit_int_rvalue(*n.left, &l, deopt, loc, deopt_armed)) return false;
+                if (!emit_int_rvalue(*n.right, &r, deopt, loc, deopt_armed)) return false;
                 *out = cur()->fresh(ty);
                 std::uint32_t okb = new_block("int.op.ok");
                 ir::Instr in{op, {l, r}, *out, Ownership::NotAnObject,
                              "", 0, 0, loc, std::nullopt};
                 in.target = okb;
                 in.target_else = deopt;
+                if (deopt_armed) *deopt_armed = true;
                 std::int64_t blo, bhi;
                 if (expr_i64_bounds(e, &blo, &bhi)) in.text = "nsw";
                 emit(std::move(in));
@@ -7945,22 +8024,142 @@ private:
             },
             [&](const UnaryOp& n) -> bool {
                 if (std::holds_alternative<UAdd>(n.op.v))
-                    return emit_int_rvalue(*n.operand, out, deopt, loc);
+                    return emit_int_rvalue(*n.operand, out, deopt, loc, deopt_armed);
                 if (!std::holds_alternative<USub>(n.op.v)) return false;
                 ir::Value x;
-                if (!emit_int_rvalue(*n.operand, &x, deopt, loc)) return false;
+                if (!emit_int_rvalue(*n.operand, &x, deopt, loc, deopt_armed)) return false;
                 *out = cur()->fresh(ty);
                 std::uint32_t okb = new_block("int.neg.ok");
                 ir::Instr in{ir::Op::IntNegOvf, {x}, *out, Ownership::NotAnObject,
                              "", 0, 0, loc, std::nullopt};
                 in.target = okb;
                 in.target_else = deopt;
+                if (deopt_armed) *deopt_armed = true;
                 emit(std::move(in));
                 set_block(okb);
                 return true;
             },
             [&](const auto&) -> bool { return false; },
         }, e.v);
+    }
+
+    // Overflow and a failed unbox re-lower this expression with the protocol.
+    // The shape has no calls and no subscripts, so evaluating it again is the
+    // same operation. force_boxed keeps that re-lower off the i64 path.
+    ir::Value lower_int_expr_boxed(const expr& e, const SourceLoc& loc, bool* ok) {
+        {
+            bool gok = true;
+            call_capi("pyc_rt_gil_acquire", {}, loc, &gok);
+            if (!gok) { *ok = false; return {}; }
+        }
+        bool saved = force_boxed_ints_;
+        force_boxed_ints_ = true;
+        ir::Value obj = lower_expr(e, ok);
+        force_boxed_ints_ = saved;
+        return obj;
+    }
+
+    // i64 expression feeding `/` or float + − *. sitofp only inside
+    // [-2**53, 2**53], inclusive. Outside that range, and on i64 overflow,
+    // the object is the PyNumber_* result — not a sitofp of wrapped bits.
+    bool emit_int_expr_fval(const expr& e, FVal* out, const SourceLoc& loc) {
+        std::uint32_t deopt = new_block("iexpr.deopt");
+        ir::Value iv;
+        bool fast = emit_int_rvalue(e, &iv, deopt, loc, nullptr);
+        out->pure = false;
+        out->always_obj = false;
+        out->from_int = true;
+        out->int_ready = false;
+        std::uint32_t inb = 0, outb = 0, done = 0;
+        ir::Value dbl, ok1, h0, n0, ok0, h0b, zd, n1;
+        if (!fast) {
+            emit_br(deopt, loc);
+        } else {
+            done = new_block("iexpr.done");
+            std::uint32_t mid = new_block("iexpr.hi");
+            inb = new_block("iexpr.in");
+            outb = new_block("iexpr.out");
+            ir::Value lo = emit_i64(-kI64ExactDouble, loc);
+            ir::Value hi = emit_i64(kI64ExactDouble, loc);
+            ir::Value ge = emit_i64_cmp(iv, lo, /*sge*/ 5, loc);
+            emit_condbr(ge, mid, outb, loc);
+            set_block(mid);
+            ir::Value le = emit_i64_cmp(iv, hi, /*sle*/ 1, loc);
+            emit_condbr(le, inb, outb, loc);
+            set_block(inb);
+            dbl = emit_float_from_i64(iv, loc);
+            ok1 = emit_i32(1, loc);
+            h0 = emit_i32(0, loc);
+            n0 = emit_null(loc);
+            emit_br(done, loc);
+            set_block(outb);
+            ok0 = emit_i32(0, loc);
+            h0b = emit_i32(0, loc);
+            zd = emit_f64(0.0, loc);
+            n1 = emit_null(loc);
+            emit_br(done, loc);
+        }
+        set_block(deopt);
+        bool bok = true;
+        ir::Value obj = lower_int_expr_boxed(e, loc, &bok);
+        if (!bok || !obj.valid()) return false;
+        ir::Value okm = emit_i32(0, loc);
+        ir::Value hm = emit_i32(1, loc);
+        ir::Value zm = emit_f64(0.0, loc);
+        ir::Value zim = emit_i64(0, loc);
+        if (!fast) {
+            out->ok = okm;
+            out->has_obj = hm;
+            out->dbl = zm;
+            out->i64 = zim;
+            out->obj = obj;
+            return true;
+        }
+        std::uint32_t slow_from = static_cast<std::uint32_t>(blk_);
+        emit_br(done, loc);
+        forget(obj);
+        set_block(done);
+        out->ok = emit_kind_phi(ir::Type::Kind::Bool, Ownership::NotAnObject,
+                                {ok1, ok0, okm}, {inb, outb, slow_from}, loc);
+        out->has_obj = emit_kind_phi(ir::Type::Kind::Bool, Ownership::NotAnObject,
+                                     {h0, h0b, hm}, {inb, outb, slow_from}, loc);
+        out->dbl = emit_kind_phi(ir::Type::Kind::Float64, Ownership::NotAnObject,
+                                 {dbl, zd, zm}, {inb, outb, slow_from}, loc);
+        out->obj = emit_kind_phi(ir::Type::Kind::Boxed, Ownership::Owned,
+                                 {n0, n1, obj}, {inb, outb, slow_from}, loc);
+        out->i64 = emit_kind_phi(ir::Type::Kind::Int64, Ownership::NotAnObject,
+                                 {iv, iv, zim}, {inb, outb, slow_from}, loc);
+        return true;
+    }
+
+    // Int expression, or whatever emit_fval already accepts. A const i64
+    // already inside the exact-double range has no ok bit. Under a boxed
+    // re-lower the int stays an object so the float op takes PyNumber_*.
+    bool emit_num_operand(const expr& e, FVal* out, const SourceLoc& loc) {
+        if (is_int_expr(e) && !is_float_expr(e)) {
+            if (force_boxed_ints_) {
+                bool ok = true;
+                ir::Value obj = lower_expr(e, &ok);
+                if (!ok || !obj.valid()) return false;
+                out->pure = false;
+                out->always_obj = false;
+                out->from_int = true;
+                out->int_ready = false;
+                out->ok = emit_i32(0, loc);
+                out->has_obj = emit_i32(1, loc);
+                out->dbl = emit_f64(0.0, loc);
+                out->i64 = emit_i64(0, loc);
+                out->obj = obj;
+                return true;
+            }
+            std::int64_t cv = 0;
+            if (const_int_exact(e, &cv))
+                return emit_const_int_fval(cv, out, loc);
+            if (const Name* n = std::get_if<Name>(&e.v))
+                return emit_int_name_fval(n->id, out, loc);
+            return emit_int_expr_fval(e, out, loc);
+        }
+        return emit_fval(e, out, loc);
     }
 
     bool try_store_int(const std::string& name, const expr& value,
@@ -7994,14 +8193,6 @@ private:
                 }
                 return true;
             }
-            live_i64_[name] = iv;
-            {
-                std::int64_t blo, bhi;
-                if (expr_i64_bounds(value, &blo, &bhi))
-                    int_bounds_[name] = {blo, bhi};
-                else
-                    int_bounds_.erase(name);
-            }
         }
         std::uint32_t done = new_block("int.done");
         if (iv.valid()) {
@@ -8023,8 +8214,14 @@ private:
 
     bool redo_store_boxed(const std::string& name, const expr& value,
                           std::uint32_t slot, const SourceLoc& loc) {
+        bool saved_fb = force_boxed_ints_;
+        auto saved_live = live_i64_;
+        force_boxed_ints_ = true;
+        live_i64_.clear();
         bool ok = true;
         ir::Value boxed = lower_expr(value, &ok);
+        force_boxed_ints_ = saved_fb;
+        live_i64_ = std::move(saved_live);
         if (!ok) return false;
         emit(ir::Instr{ir::Op::StoreLocal, {boxed}, std::nullopt,
                        Ownership::NotAnObject, name, slot, 0, loc, std::nullopt});
@@ -8077,13 +8274,73 @@ private:
             if (owned_[i].id == v.id) { owned_.erase(owned_.begin() + (long)i); break; }
     }
 
+    // Value position: one IntBox, or PyNumber_* when the unbox or the i64
+    // op fails. A bare name is not this shape; the caller leaves it a load.
+    ir::Value lower_int_expr_value(const expr& e, bool* ok) {
+        const SourceLoc loc = expr_loc(e);
+        std::uint32_t deopt = new_block("ival.deopt");
+        ir::Value iv;
+        bool fast = emit_int_rvalue(e, &iv, deopt, loc, nullptr);
+        if (!fast) {
+            emit_br(deopt, loc);
+            set_block(deopt);
+            return lower_int_expr_boxed(e, loc, ok);
+        }
+        ir::Value boxed = emit_int_box(iv, loc);
+        mark_owned(boxed);
+        std::uint32_t done = new_block("ival.done");
+        std::uint32_t fast_end = static_cast<std::uint32_t>(blk_);
+        emit_br(done, loc);
+        // The box does not exist on the protocol edge. Drop it from the pad
+        // set before that edge builds one.
+        forget(boxed);
+        set_block(deopt);
+        ir::Value obj = lower_int_expr_boxed(e, loc, ok);
+        if (!*ok || !obj.valid()) { *ok = false; return {}; }
+        std::uint32_t slow_end = static_cast<std::uint32_t>(blk_);
+        emit_br(done, loc);
+        forget(obj);
+        set_block(done);
+        return emit_kind_phi(ir::Type::Kind::Boxed, Ownership::Owned,
+                             {boxed, obj}, {fast_end, slow_end}, loc);
+    }
+
+    // Value position of a float expression: one PyFloat_FromDouble on the
+    // fast edge. The slow edge is the object PyNumber_* already produced.
+    ir::Value lower_float_expr_value(const expr& e, bool* ok) {
+        const SourceLoc loc = expr_loc(e);
+        FVal v;
+        if (!emit_fval(e, &v, loc)) {
+            if (!diags_.had_error())
+                *ok = err("internal: float expression did not lower",
+                          "expression", loc);
+            else
+                *ok = false;
+            return {};
+        }
+        return materialize(v, loc, ok);
+    }
+
     ir::Value lower_expr(const expr& e, bool* ok) {
         ir::Value out;
         std::visit(ov{
             [&](const Constant& c) { out = lower_const(c, ok); },
             [&](const Name& n)     { out = lower_name(n, ok); },
             [&](const Call& c)     { out = lower_call(c, ok); },
-            [&](const BinOp& b)    { out = lower_binop(b, ok); },
+            [&](const BinOp& b) {
+                // Int before float: `i + j` is an int, not a sitofp.
+                // A boxed re-lower must take the protocol, or the deopt
+                // of `i + j` calls itself.
+                if (!force_boxed_ints_ && is_int_expr(e)) {
+                    out = lower_int_expr_value(e, ok);
+                    return;
+                }
+                if (!force_boxed_ints_ && is_float_expr(e)) {
+                    out = lower_float_expr_value(e, ok);
+                    return;
+                }
+                out = lower_binop(b, ok);
+            },
             [&](const BoolOp& n)        { out = lower_boolop(n, ok); },
             [&](const NamedExpr& n)     {
                 out = lower_expr(*n.value, ok);
@@ -8096,7 +8353,17 @@ private:
                 // consume our reference -- the expression still evaluates to it.
                 store_name_keep(std::get<Name>(n.target->v).id, out, n.loc);
             },
-            [&](const UnaryOp& n)       { out = lower_unaryop(n, ok); },
+            [&](const UnaryOp& n) {
+                if (!force_boxed_ints_ && is_int_expr(e)) {
+                    out = lower_int_expr_value(e, ok);
+                    return;
+                }
+                if (!force_boxed_ints_ && is_float_expr(e)) {
+                    out = lower_float_expr_value(e, ok);
+                    return;
+                }
+                out = lower_unaryop(n, ok);
+            },
             [&](const Lambda& n)        { out = lower_lambda(n, ok); },
             [&](const IfExp& n)         { out = lower_ifexp(n, ok); },
             [&](const Dict& n)          { out = lower_dict(n, ok); },

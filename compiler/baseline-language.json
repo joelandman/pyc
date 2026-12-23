@@ -18,9 +18,9 @@
       "-O0"
     ]
   },
-  "total": 914,
-  "passing": 914,
-  "clean": 912,
+  "total": 924,
+  "passing": 924,
+  "clean": 922,
   "pass_rate": 100.0,
   "counts": {
     "STDERR_DIFFERS": 2
@@ -10357,6 +10357,45 @@
       }
     },
     {
+      "case": "float_list_keep.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_list_keep.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "float_list_order.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_list_order.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "float_list_update.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_list_update.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
       "case": "float_mul_names.py",
       "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_mul_names.py",
       "flags": [],
@@ -10422,6 +10461,47 @@
       }
     },
     {
+      "case": "float_pow.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_pow.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [
+        "harness_tmpdir"
+      ],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 1,
+        "subject": 1
+      }
+    },
+    {
+      "case": "float_pow_mag.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_pow_mag.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "float_pow_subclass.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_pow_subclass.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
       "case": "float_rebind.py",
       "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_rebind.py",
       "flags": [],
@@ -10437,6 +10517,19 @@
     {
       "case": "float_subclass.py",
       "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_subclass.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "float_value_leaf.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/float_value_leaf.py",
       "flags": [],
       "diagnostic": "",
       "normalizers": [],
@@ -10857,6 +10950,45 @@
     {
       "case": "int_frame_observe.py",
       "path": "/home/joe/work/pc/pyc/verify/corpus/language/int_frame_observe.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "int_param_div.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/int_param_div.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "int_param_kind.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/int_param_kind.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "int_param_mat.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/int_param_mat.py",
       "flags": [],
       "diagnostic": "",
       "normalizers": [],

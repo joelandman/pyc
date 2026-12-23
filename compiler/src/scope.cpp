@@ -906,16 +906,19 @@ std::set<std::string> all_reads(const std::vector<stmt>& body);
 std::set<std::string> comp_only_locals(const std::vector<std::string>& params,
                                       const std::vector<stmt>& body);
 
-// The candidate set for one function body. Params are excluded: they arrive as
-// objects, so unboxing one means proving every caller passes an int, which is
-// not a function-local question.
+// The candidate set for one function body. A named parameter stays: the
+// argument object remains in the frame slot, and IntLoad fails closed when
+// that object is not an exact i64. *args and **kwargs are not ints. The
+// full slot list, stars included, is still what function_locals sees.
 //
 // Iterated to a fixpoint because candidacy is mutually recursive -- `a = b + 1`
 // is only int if b is -- and because dropping a name can invalidate a binding
-// that depended on it. It shrinks monotonically, so it terminates.
+// that depended on it. It shrinks monotonically, so it terminates. A name
+// erased below is not put back.
 std::set<std::string> int_locals(const std::vector<std::string>& params,
                                 const std::vector<stmt>& body,
-                                const std::set<std::string>& captured) {
+                                const std::set<std::string>& captured,
+                                const std::set<std::string>& stars) {
     IntCandidates c;
     for (const std::string& n : function_locals(params, body)) c.cand.insert(n);
     // A comprehension stores whatever the iterator yields into the target
@@ -929,7 +932,7 @@ std::set<std::string> int_locals(const std::vector<std::string>& params,
     // A captured name lives in a cell that an inner scope reads through; it
     // cannot also live in a register.
     for (const std::string& n : captured) c.cand.erase(n);
-    for (const std::string& p : params) c.cand.erase(p);
+    for (const std::string& s : stars) c.cand.erase(s);
     // locals()/vars()/eval/exec/dir read the frame. Unboxed values live in
     // tagged allocas, not the frame, so a function that mentions any of these
     // would silently omit them from locals() -- CHARTER I1.
@@ -945,16 +948,15 @@ std::set<std::string> int_locals(const std::vector<std::string>& params,
 // Float locals: every binding is a float expression, and the name is not a
 // parameter, a cell, a comprehension target, or an int local. A float
 // expression is a ConstFloat, a float-local name, unary +/− of one, + − *
-// of leaves, `/` of div operands, or `**` of two leaves. A leaf is a const
-// float, a float local, a call, a subscript, or any other local slot of
-// this function (parameter, unpack target). An int local is not a leaf and
-// not a power operand: no sitofp. A const int, a cell, a free name, and a
-// comp-only name are not power operands. `//` and `%` drop the name. A
-// function that reads locals/vars/eval/exec/dir gets none.
+// of arith leaves, `/` of div operands, or `**` of two power leaves. A power
+// leaf is a const float, a float local, a call, a subscript, or any other
+// local slot of this function. An int expression (const i64, int local,
+// + − * of those, unary +/−) is a div operand and an arith leaf, not a power
+// leaf. A const i64 already inside [-2**53, 2**53] is therefore a leaf of
+// those three float ops, so `+ 1` does not drop the expression. Both sides
+// being that int shape keeps the `+` `−` `*` an int, not a float. `//` and
+// `%` drop the name. A function that reads locals/vars/eval/exec/dir gets none.
 namespace {
-// Every integer in this closed range is an exact double. Same bound as lowering.
-constexpr long long kI64ExactDouble = 9007199254740992LL;
-
 struct FloatCandidates {
     std::set<std::string> cand;
     // Local slots that load as this function's locals, minus cells, int
@@ -969,19 +971,40 @@ struct FloatCandidates {
         return c && std::holds_alternative<ConstFloat>(c->value.v);
     }
 
-    // Const int whose value is an exact double. Bool is not an int. Empty
-    // digit text is not zero: strtoll("") returns 0.
-    static bool const_int_exact(const expr& e) {
+    // Same shape lowering treats as an i64 expression. Any i64, not only the
+    // exact-double subset: the range check happens when the value feeds `/`
+    // or a float `+` `−` `*`. Empty digit text parses as 0, matching strtoll.
+    static bool is_i64_const(const expr& e) {
         const Constant* c = std::get_if<Constant>(&e.v);
         if (!c) return false;
         const ConstBigInt* i = std::get_if<ConstBigInt>(&c->value.v);
-        if (!i || i->digits.empty()) return false;
+        if (!i) return false;
         errno = 0;
         char* end = nullptr;
-        long long v = std::strtoll(i->digits.c_str(), &end, 10);
-        if (errno == ERANGE || !end || end == i->digits.c_str() || *end)
-            return false;
-        return v >= -kI64ExactDouble && v <= kI64ExactDouble;
+        std::strtoll(i->digits.c_str(), &end, 10);
+        return !(errno == ERANGE || !end || *end);
+    }
+
+    bool is_int_shape(const expr& e) const {
+        if (is_i64_const(e)) return true;
+        if (const Name* n = std::get_if<Name>(&e.v))
+            return ints && ints->count(n->id) > 0;
+        if (const UnaryOp* u = std::get_if<UnaryOp>(&e.v)) {
+            if (!u->operand) return false;
+            if (!std::holds_alternative<UAdd>(u->op.v)
+                && !std::holds_alternative<USub>(u->op.v))
+                return false;
+            return is_int_shape(*u->operand);
+        }
+        if (const BinOp* b = std::get_if<BinOp>(&e.v)) {
+            if (!b->left || !b->right) return false;
+            if (!std::holds_alternative<Add>(b->op.v)
+                && !std::holds_alternative<Sub>(b->op.v)
+                && !std::holds_alternative<Mult>(b->op.v))
+                return false;
+            return is_int_shape(*b->left) && is_int_shape(*b->right);
+        }
+        return false;
     }
 
     bool is_float(const expr& e) const {
@@ -997,39 +1020,46 @@ struct FloatCandidates {
             if (!b->left || !b->right) return false;
             if (std::holds_alternative<Div>(b->op.v))
                 return is_div_operand(*b->left) && is_div_operand(*b->right);
+            if (std::holds_alternative<Pow>(b->op.v))
+                return is_leaf(*b->left) && is_leaf(*b->right);
             if (std::holds_alternative<Add>(b->op.v)
                 || std::holds_alternative<Sub>(b->op.v)
-                || std::holds_alternative<Mult>(b->op.v)
-                || std::holds_alternative<Pow>(b->op.v))
-                return is_leaf(*b->left) && is_leaf(*b->right);
+                || std::holds_alternative<Mult>(b->op.v)) {
+                // Two int shapes stay an int. One int shape next to a float
+                // leaf is a float op, which is what keeps `f + 1`.
+                if (is_int_shape(*b->left) && is_int_shape(*b->right)) return false;
+                return is_arith_leaf(*b->left) && is_arith_leaf(*b->right);
+            }
             return false;
         }
         return false;
     }
 
     // Call and Subscript unbox with PyFloat_CheckExact. A slot name unboxes
-    // the same way. An int local or an exact const int may sitofp. Anything
-    // else is not a div operand.
+    // the same way. An int expression may sitofp after a range check.
     bool is_div_operand(const expr& e) const {
         if (std::holds_alternative<Call>(e.v) || std::holds_alternative<Subscript>(e.v))
             return true;
-        if (const_int_exact(e)) return true;
-        if (const Name* n = std::get_if<Name>(&e.v)) {
+        if (is_int_shape(e)) return true;
+        if (const Name* n = std::get_if<Name>(&e.v))
             if (slots.count(n->id)) return true;
-            return ints && ints->count(n->id) > 0;
-        }
         return is_float(e);
     }
 
-    // Call, Subscript, and a local slot are leaves of + − * and **. A bare
-    // slot name is not a float expression: only the arithmetic result can be.
-    // An int local is not a leaf. A const int is not a power operand.
+    // Call, Subscript, and a local slot are power leaves. A bare slot name
+    // is not a float expression. An int expression is not a power operand.
     bool is_leaf(const expr& e) const {
         if (std::holds_alternative<Call>(e.v) || std::holds_alternative<Subscript>(e.v))
             return true;
         if (const Name* n = std::get_if<Name>(&e.v))
             if (slots.count(n->id)) return true;
         return is_float(e);
+    }
+
+    // Power leaf, or the int-expression shape. Used by float + − * only.
+    bool is_arith_leaf(const expr& e) const {
+        if (is_int_shape(e)) return true;
+        return is_leaf(e);
     }
 
     static bool float_aug(const operator_& op) {

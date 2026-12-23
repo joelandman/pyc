@@ -463,15 +463,119 @@ baseline, nothing regressed. The two `STDERR_DIFFERS` rows are still
 `case_208.py` and `case_209.py`. The baseline was not refreshed. No
 nbody timing was taken.
 
+## C11 — int parameters in registers
+
+**Status: closed.** Files: `compiler/src/scope.cpp`, `compiler/src/lower.cpp`.
+
+`mat` in `verify/perf/workloads/spectralnorm.py` is
+`return 1.0 / ((i + j) * (i + j + 1) / 2 + i + 1)`. Precedence makes
+that `1.0 / ((((i + j) * (i + j + 1)) / 2) + i + 1)`. N is 500, so the
+indexes in that program are `0..499` and the product fits in both i64
+and the 53-bit mantissa. The compiler still boxes every operator.
+`int_locals` inserts every slot and then erases the whole `slotnames`
+vector. That vector is the named parameters plus `*args` and
+`**kwargs`, so a parameter never becomes an int local. The comment
+there says unboxing a parameter would require proving every caller.
+That is the wrong fence: the argument object stays in the frame slot,
+and `IntLoad` / `pyc_rt_unbox_int` (`PyLong_CheckExact`, then
+`PyLong_AsLongLongAndOverflow`) already fails closed.
+
+Stopping the erase is not enough. `lower_binop` always calls
+`PyNumber_*`. `is_int_expr` already accepts a const i64, an int local,
+`+` `-` `*` of those, and unary `+`/`-`, and `emit_int_rvalue` already
+emits `IntAddOvf` / `IntSubOvf` / `IntMulOvf` / `IntNegOvf`. Nothing
+connects a value-position expression to that path, so `return (i + j)`
+still boxes at the add. `is_div_operand` accepts an int-local name and
+an exact const int, not a sum of them, so `(i + j) * (i + j + 1) / 2`
+is not a float expression. `is_float_leaf` does not accept an int
+local or a const int, so that quotient `+ i + 1` is not one either.
+`return` of a float name must stay a load of that object. `return` of
+a bare parameter must stay `LoadLocal`.
+
+**Fix.** A named parameter may stay an int candidate. An int
+expression stays i64 across the operators that already have an
+overflow check, and becomes a double only inside the existing exact
+range.
+
+- In `int_locals`, keep a posonly, positional, or keyword-only
+  parameter that survives the rules already there: a non-int
+  assignment, `del`, `global`, `nonlocal`, a capture, a comprehension
+  target, or any read of `locals` / `vars` / `eval` / `exec` / `dir`
+  drops it, the same as any other local. Still erase the `*args` name
+  and the `**kwargs` name. `function_locals` must still see the full
+  slot list. Do not re-insert a name the other rules dropped. The dump
+  under `PYC_DUMP_INTLOCALS` and the set published on the function use
+  the same predicate.
+- Do not make a parameter a float local. `float_locals` keeps erasing
+  parameters. An int local is still not a float local.
+- A value-position `+` `-` `*` (and unary `+`/`-`) whose operands are
+  int expressions uses `emit_int_rvalue`. Box once, with the existing
+  `IntBox`, where the value has to be an object. A failed unbox or an
+  i64 overflow uses `PyNumber_*` for that operation. This shape has no
+  calls and no subscripts, so the existing deopt that re-lowers the
+  expression is sound. Do not run both the fast op and the slow op.
+- That same int expression is a div operand, and a leaf of float
+  `+` `-` `*` . It is not a leaf of `**`. Scope and lowering accept
+  the same shape. A const int already in `[-2**53, 2**53]` is a leaf
+  of those three float ops, so `+ 1` does not drop the expression.
+- Where the i64 feeds `/` or float `+` `-` `*`, range-check that
+  temporary the way `emit_int_name_fval` range-checks a name. Sitofp
+  only for a value in `[-2**53, 2**53]` (`kI64ExactDouble` counts).
+  Outside that range, box the i64 and use `PyNumber_*`. On i64
+  overflow, do not sitofp; use `PyNumber_*` on the Python values.
+  Integer `//` is unchanged. `i / 3` with `i == 2**53 + 1` is the
+  integer quotient rounded to a float, not `float(i) / 3`.
+- The float fast path is the existing one: `fcmp oeq` against `0.0`
+  then plain `fdiv`, and `fadd` / `fsub` / `fmul` with no fast-math
+  flags. A float expression in value position boxes once with
+  `PyFloat_FromDouble`. A name that is already a float local still
+  loads as that object when it is the whole value.
+- `//`, `%`, `**`, shifts, and bitwise ops stay on `PyNumber_*`. Do
+  not teach `emit_int_rvalue` those operators. A parameter that is an
+  int candidate and is only used that way still loads as an object.
+- Bool fails `PyLong_CheckExact`. An int subclass fails it, so
+  `I.__add__` runs. A str parameter used in `+` takes `PyNumber_Add`.
+  `return i` of a non-int is the same object that was passed.
+
+**Also in this fix, nothing else.** Do not change the call ABI. Do
+not inline `mat`. Do not return a raw double. Do not emit `nsw`
+without a fit proof; a parameter has no bounds. Do not mark a new
+loop GIL-free. Do not change the warmup. Do not unbox list or tuple
+storage, and do not write `ob_fval`. Do not edit `codegen.cpp` or
+`rt/support.cpp`. Lambdas are not given a separate analysis.
+
+**Done.** A named parameter stays an int candidate. `*args` and
+`**kwargs` stay out. `PYC_DUMP_INTLOCALS` on `int_param_mat.py` prints
+`intlocals mat: i* j*` and no float locals for `mat`. The `-O2` LLVM
+of that function has 3 `llvm.sadd.with.overflow.i64`, 1
+`llvm.smul.with.overflow.i64`, 2 `sitofp`, 2 plain `fdiv`, 2 plain
+`fadd`, and `PyFloat_FromDouble` on the return. `PyNumber_Add` is on
+the overflow and unbox edges. There is no `nsw` and no fast-math
+flag. A value-position float unbox inserts the `.pyc.float.scratch`
+alloca flag when the function has no float local. That name is not a
+`co_varname`. The four new probes match the sysroot at `-O0` and
+`-O2`, and `int_aug_mul_overflow.py`, `float_plus_int.py`, and
+`int_true_div.py` still match at both. `nbody.py 200` and the
+spectralnorm workload match the sysroot. `make -C verify fast`:
+902/902 impactful, 900 byte-identical. `make -C verify verify`:
+924/924 impactful, 922 byte-identical, nothing regressed. The two
+`STDERR_DIFFERS` rows are still `case_208.py` and `case_209.py`.
+That run is now `compiler/baseline-language.json`. A later spectralnorm
+timing on this host was 1.088s versus 1.450s (1.33×), the same ratio
+as the C8 smoke. The perf baseline was not replaced.
+
 ## Order
 
-C1, C2, C4, C5, C6, C7, C8, C9, and C10 are closed. Unboxing may
-proceed only on top of a multiply that deopts when the product does
-not fit in i64. Do not unbox list storage. Exact `/` is `fdiv` after
-the zero-divisor check, not a libm call. A direct double return from
-`mat` is still open: it has to keep `mat`'s frame on tracebacks and
-tracers. Subscript `+=` and `-=` of an exact float store a new float
-into the existing list.
+C1, C2, C4, C5, C6, C7, C8, C9, C10, and C11 are closed. A named
+parameter stays an int candidate, and an int expression stays in i64
+until it is boxed at an object boundary or converted for an exact
+float op inside `[-2**53, 2**53]`. Unboxing may proceed only on top
+of a multiply that deopts when the product does not fit in i64. Do
+not unbox list storage. Exact `/` is `fdiv` after the zero-divisor
+check, not a libm call. A direct double return from `mat` is still
+later: it has to keep `mat`'s frame on tracebacks and tracers.
+Subscript `+=` and `-=` of an exact float store a new float into the
+existing list.
 
 ## Locations — `instr_ptr` for traceback carets
 
