@@ -1,4 +1,8 @@
+// Internal monitoring bits (PY_RETURN lives on interp->monitors.tools).
+// Py_BUILD_CORE has to be set before Python.h, same as frame.cpp.
+#define Py_BUILD_CORE 1
 #include "pyc/rt/support.hpp"
+#include "internal/pycore_interp.h"
 
 #include <marshal.h>      // PyMarshal_ReadObjectFromString
 #include <frameobject.h>   // PyFrame_New, for synthesised tracebacks
@@ -685,6 +689,8 @@ namespace {
 // reach, which is exactly what makes them keyword-only. kwdefaults is a dict
 // keyed by name rather than a tuple, because a REQUIRED keyword-only parameter
 // is a hole and a tuple cannot hold one.
+// Double entry of a float-returning function. The object entry stays PycImpl.
+using PycFloatImpl = double (*)(void*);
 struct Bound { PycImpl impl; int nargs; int nkwonly; int nposonly; int nlocals;
                char* name; const char* const* argnames;
                int vararg; int kwarg; int nfree; int firstlineno;
@@ -693,7 +699,14 @@ struct Bound { PycImpl impl; int nargs; int nkwonly; int nposonly; int nlocals;
                // Install func_vectorcall at creation. The two-call ceval
                // warmup stays the default; this is the i64 sum shape only.
                int direct_native;
-               std::atomic<uint32_t> warmup_calls{0}; };
+               std::atomic<uint32_t> warmup_calls{0};
+               // Trailing so the positional brace in pyc_rt_make_function
+               // still value-initialises warmup_calls. Set from the stash
+               // after the allocation succeeds.
+               PycFloatImpl fimpl = nullptr; };
+// One slot, consumed by the next pyc_rt_make_function. Not thread-local:
+// function creation for one program is single-threaded.
+void* g_float_impl = nullptr;
 std::unordered_map<PyObject*, Bound*> g_func_bound;
 std::unordered_map<PyObject*, Bound*> g_code_bound;
 std::unordered_map<PyObject*, Bound*> g_weakref_bound;
@@ -1425,7 +1438,193 @@ void ensure_func_watch() {
     PyFunction_AddWatcher(pyc_func_watch);
 }
 
+// Nesting: an f64 body can call another f64 body. One record per enter.
+// The parked object is separate and holds at most one steal, because leave
+// consumes it before the caller parks its own return.
+struct FloatFrame {
+    void* frame;
+    PyObject* prev_tls;
+    const char* const* prev_names;
+    int prev_n;
+    int recursive;
+    int ccall_armed;
+    PyObject* callable;
+    PyObject* arg0;
+};
+thread_local std::vector<FloatFrame> g_float_frames;
+thread_local PyObject* g_float_park = nullptr;
+
 }  // namespace
+
+// The next make_function adopts this pointer as its double entry. A later
+// make that was not stashed sees a null and stays object-only.
+void pyc_rt_stash_float_impl(void* impl) {
+    g_float_impl = impl;
+}
+
+static int float_return_monitored() {
+    PyThreadState* ts = PyThreadState_Get();
+    if (!ts || ts->tracing || !ts->interp) return 0;
+    return ts->interp->monitors.tools[PY_MONITORING_EVENT_PY_RETURN] != 0;
+}
+
+static void float_restore_tls(const FloatFrame& rec) {
+    tls_frame_locals = rec.prev_tls;
+    tls_frame_names = rec.prev_names;
+    tls_frame_nnames = rec.prev_n;
+}
+
+// Caller frame is current again after interp_leave, which is when C_RAISE
+// and C_RETURN must fire. PY_RETURN / PY_UNWIND already ran on `rec.frame`.
+static int float_fail(const FloatFrame& rec) {
+    if (rec.recursive) Py_LeaveRecursiveCall();
+    float_restore_tls(rec);
+    pyc_rt_interp_leave(rec.frame);
+    if (rec.ccall_armed > 0)
+        pyc_rt_profile_craise(rec.callable, rec.arg0);
+    return -1;
+}
+
+// 1: frame is bound, caller invokes `expect_impl` and then float_leave.
+// 0: not taken (warmup, shape, or a different callable). No exception.
+// -1: an exception is set. The caller must not also run the object call.
+// Warmup matches pyc_warmup_dispatch: the first kWarmupCalls native
+// dispatches stay on ceval, and this path does not count a call it refuses.
+int pyc_rt_float_enter(PyObject* callable, void* expect_impl,
+                       PyObject** args, Py_ssize_t nargs, void** frame_out) {
+    if (frame_out) *frame_out = nullptr;
+    if (!callable || !PyFunction_Check(callable)) return 0;
+    Bound* b = bound_from_func(callable);
+    if (!b || !b->fimpl) return 0;
+    if (reinterpret_cast<void*>(b->fimpl) != expect_impl) return 0;
+    if (b->vararg >= 0 || b->kwarg >= 0 || b->nkwonly != 0 || b->nfree != 0)
+        return 0;
+    if (nargs != b->nargs) return 0;
+    if (nargs > 0 && !args) return 0;
+    if (b->warmup_calls.load(std::memory_order_relaxed) < kWarmupCalls)
+        return 0;
+
+    PyObject* arg0 = (nargs > 0) ? args[0] : nullptr;
+    int armed = pyc_rt_profile_ccall(callable, arg0);
+    if (armed < 0) return -1;
+
+    PyObject* g = PyFunction_GET_GLOBALS(callable);
+    if (!g) g = globals_dict();
+    auto* co = reinterpret_cast<PyCodeObject*>(PyFunction_GET_CODE(callable));
+    if (!g || !co) {
+        PyErr_SetString(PyExc_SystemError, "pyc function has no code or globals");
+        if (armed > 0) pyc_rt_profile_craise(callable, arg0);
+        return -1;
+    }
+    void* fr = pyc_rt_interp_enter(co, g, nullptr, callable);
+    if (!fr) {
+        // interp_enter already popped the frame on RecursionError.
+        if (armed > 0) pyc_rt_profile_craise(callable, arg0);
+        return -1;
+    }
+    FloatFrame rec;
+    rec.frame = fr;
+    rec.prev_tls = tls_frame_locals;
+    rec.prev_names = tls_frame_names;
+    rec.prev_n = tls_frame_nnames;
+    rec.recursive = 0;
+    rec.ccall_armed = armed;
+    rec.callable = callable;
+    rec.arg0 = arg0;
+    tls_frame_locals = nullptr;
+    tls_frame_names = b->argnames;
+    tls_frame_nnames = b->nlocals;
+    for (Py_ssize_t i = 0; i < nargs; ++i)
+        pyc_rt_store_local(fr, static_cast<int>(i), args[i]);
+    if (Py_EnterRecursiveCall("")) return float_fail(rec);
+    rec.recursive = 1;
+    if (pyc_rt_profile_enter(fr) < 0) return float_fail(rec);
+    // Count only a call whose body is about to run. old == kWarmupCalls is
+    // the first native call; later object calls must hit the trampoline.
+    uint32_t old = b->warmup_calls.fetch_add(1, std::memory_order_relaxed);
+    if (old == kWarmupCalls)
+        PyFunction_SetVectorcall(reinterpret_cast<PyFunctionObject*>(callable),
+                                 func_vectorcall);
+    g_float_frames.push_back(rec);
+    if (frame_out) *frame_out = fr;
+    return 1;
+}
+
+// Steals. A null is not a return value (the f64 ret double 0 is the
+// register filler, not an object). One slot: leave runs before the caller
+// parks.
+void pyc_rt_float_park(PyObject* obj) {
+    if (!obj) return;
+    Py_XDECREF(g_float_park);
+    g_float_park = obj;
+}
+
+// 1: `value` is the callee's double. No new float object on this path
+// unless a PY_RETURN tool is armed, and that box is only for the event.
+// 0: `*out_obj` is the owned object the callee returned (const identity,
+// or a slow PyNumber result). -1: exception, already traced in the callee.
+int pyc_rt_float_leave(void* frame, double value, PyObject** out_obj) {
+    (void)frame;
+    if (g_float_frames.empty()) {
+        if (!PyErr_Occurred())
+            PyErr_SetString(PyExc_SystemError, "pyc float leave without a frame");
+        return -1;
+    }
+    FloatFrame rec = g_float_frames.back();
+    g_float_frames.pop_back();
+
+    if (PyErr_Occurred()) {
+        Py_XDECREF(g_float_park);
+        g_float_park = nullptr;
+        if (pyc_rt_profile_return(rec.frame, nullptr) < 0) {
+            if (rec.recursive) Py_LeaveRecursiveCall();
+            float_restore_tls(rec);
+            pyc_rt_interp_leave(rec.frame);
+            if (rec.ccall_armed > 0)
+                pyc_rt_profile_craise(rec.callable, rec.arg0);
+            return -1;
+        }
+        return float_fail(rec);
+    }
+
+    if (g_float_park) {
+        PyObject* obj = g_float_park;
+        g_float_park = nullptr;
+        if (pyc_rt_profile_return(rec.frame, obj) < 0) {
+            Py_DECREF(obj);
+            return float_fail(rec);
+        }
+        if (rec.recursive) Py_LeaveRecursiveCall();
+        float_restore_tls(rec);
+        pyc_rt_interp_leave(rec.frame);
+        if (rec.ccall_armed > 0 &&
+            pyc_rt_profile_creturn(rec.callable, rec.arg0) < 0) {
+            Py_DECREF(obj);
+            return -1;
+        }
+        if (out_obj) *out_obj = obj;
+        else Py_DECREF(obj);
+        return 0;
+    }
+
+    if (float_return_monitored()) {
+        PyObject* boxed = PyFloat_FromDouble(value);
+        if (!boxed) {
+            pyc_rt_profile_return(rec.frame, nullptr);
+            return float_fail(rec);
+        }
+        int pr = pyc_rt_profile_return(rec.frame, boxed);
+        Py_DECREF(boxed);
+        if (pr < 0) return float_fail(rec);
+    }
+    if (rec.recursive) Py_LeaveRecursiveCall();
+    float_restore_tls(rec);
+    pyc_rt_interp_leave(rec.frame);
+    if (rec.ccall_armed > 0 &&
+        pyc_rt_profile_creturn(rec.callable, rec.arg0) < 0)
+        return -1;
+    return 1;
+}
 
 PyObject* pyc_rt_invoke_code(PyObject* code, void* frame) {
     Bound* b = bound_from_code(code);
@@ -1453,6 +1652,10 @@ PyObject* pyc_rt_make_function(const char* name, PycImpl impl,
                                const int* locs, int nlocs,
                                const int* jtl, int njtl,
                                int direct_native) {
+    // Consume even when this make fails, so the next function cannot
+    // adopt a double entry that was not stashed for it.
+    void* saved_fimpl = g_float_impl;
+    g_float_impl = nullptr;
     ensure_func_watch();
     char* owned = strdup(name);
     if (!owned) return PyErr_NoMemory();
@@ -1463,6 +1666,7 @@ PyObject* pyc_rt_make_function(const char* name, PycImpl impl,
                                         jtl, njtl,
                                         nullptr, direct_native ? 1 : 0};
     if (!b) { std::free(owned); return PyErr_NoMemory(); }
+    b->fimpl = reinterpret_cast<PycFloatImpl>(saved_fimpl);
     PyCodeObject* co = make_func_code(b);
     if (!co) return nullptr;
     PyObject* g = globals_dict();

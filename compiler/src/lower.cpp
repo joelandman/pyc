@@ -238,6 +238,9 @@ public:
     bool lower_module(const ast::mod& node) {
         const Module* mm = std::get_if<Module>(&node.v);
         if (!mm) return err("only a module can be compiled", "mod", {});
+        // Which module names are a single unreplaced function. A call can
+        // take that function's double only when the name still means it.
+        note_float_scope(mm->body, true);
         mod_.functions.push_back(ir::Function{.name="__main__", .next_value=1});
         fn_idx_ = mod_.functions.size() - 1;
         cur()->blocks.push_back(ir::Block{"entry", {}});
@@ -293,6 +296,12 @@ private:
     std::map<std::string, std::uint32_t> locals_;
     std::set<std::string> int_locals_;
     std::set<std::string> float_locals_;
+    // Module-level function names a float call may target. One def, and
+    // nothing else stores, deletes, or star-imports over the name.
+    struct FloatBind { int defs = 0; bool killed = false; };
+    std::map<std::string, FloatBind> float_bind_;
+    bool float_bind_all_killed_ = false;
+    std::map<std::string, std::size_t> float_fn_;
     std::map<std::string, ir::Value> live_i64_;
     std::map<std::string, std::pair<std::int64_t, std::int64_t>> int_bounds_;
     std::vector<std::optional<std::int64_t>> loop_trips_;
@@ -2253,6 +2262,9 @@ private:
     }
 
     bool lower_functiondef(const FunctionDef& n) {
+        // Captured before push_back: fn_idx_ is still the enclosing function.
+        // A method's class_ns_ is set, so it is not the stable global name.
+        const bool defined_at_module = fn_idx_ == 0 && class_ns_.empty();
         const arguments& a = *n.args;
 
         // Positional params first, then keyword-only. They are ordinary slots;
@@ -2774,6 +2786,14 @@ private:
         }
         quiet_locs_ = false;
 
+        // Register before the body so a recursive call and every later
+        // function see the index. A rebound name does not change returns:
+        // float_ret is set only when the name is eligible too.
+        if (want_float_ret(n, defined_at_module, vararg_slot, kwarg_slot)) {
+            cur()->float_ret = true;
+            float_fn_[n.name] = fn_index;
+        }
+
         bool ok = true;
         func_globals_.push_back(glob_all);
         for (const stmt& s2 : n.body) if (!lower_stmt(s2)) { ok = false; break; }
@@ -2913,7 +2933,562 @@ private:
         return fv;
     }
 
+    void kill_float_name(const std::string& n) {
+        if (n.empty() || n == "_") return;
+        float_bind_[n].killed = true;
+    }
+    void note_float_def(const std::string& n) {
+        if (n.empty()) return;
+        float_bind_[n].defs++;
+    }
+    bool float_name_eligible(const std::string& n) const {
+        if (float_bind_all_killed_) return false;
+        auto it = float_bind_.find(n);
+        if (it == float_bind_.end()) return false;
+        return it->second.defs == 1 && !it->second.killed;
+    }
+    void note_float_expr_binds(const expr& e, bool module,
+                               const std::set<std::string>& globs) {
+        for (const std::string& n : walrus_writes(e))
+            if (module || globs.count(n)) kill_float_name(n);
+    }
+    void note_float_target(const expr& t, bool module,
+                           const std::set<std::string>& globs) {
+        if (const Name* n = std::get_if<Name>(&t.v)) {
+            if (module || globs.count(n->id)) kill_float_name(n->id);
+            return;
+        }
+        if (const Tuple* n = std::get_if<Tuple>(&t.v)) {
+            for (const expr& e : n->elts) note_float_target(e, module, globs);
+            return;
+        }
+        if (const List* n = std::get_if<List>(&t.v)) {
+            for (const expr& e : n->elts) note_float_target(e, module, globs);
+            return;
+        }
+        if (const Starred* n = std::get_if<Starred>(&t.v)) {
+            if (n->value) note_float_target(*n->value, module, globs);
+        }
+    }
+    void note_float_alias(const alias& a, bool dotted, bool module,
+                          const std::set<std::string>& globs) {
+        if (!a.asname && a.name == "*") {
+            float_bind_all_killed_ = true;
+            return;
+        }
+        std::string name = a.asname ? *a.asname : a.name;
+        if (dotted && !a.asname) {
+            auto dot = name.find('.');
+            if (dot != std::string::npos) name = name.substr(0, dot);
+        }
+        if (module || globs.count(name)) kill_float_name(name);
+    }
+    void note_float_pat_name(const std::optional<std::string>& name, bool module,
+                             const std::set<std::string>& globs) {
+        if (!name || name->empty() || *name == "_") return;
+        if (module || globs.count(*name)) kill_float_name(*name);
+    }
+    void note_float_pattern(const pattern& p, bool module,
+                            const std::set<std::string>& globs) {
+        std::visit(ov{
+            [&](const MatchAs& n) {
+                note_float_pat_name(n.name, module, globs);
+                if (n.pattern) note_float_pattern(**n.pattern, module, globs);
+            },
+            [&](const MatchStar& n) { note_float_pat_name(n.name, module, globs); },
+            [&](const MatchMapping& n) {
+                note_float_pat_name(n.rest, module, globs);
+                for (const expr& k : n.keys) note_float_expr_binds(k, module, globs);
+                for (const pattern& s : n.patterns)
+                    note_float_pattern(s, module, globs);
+            },
+            [&](const MatchOr& n) {
+                for (const pattern& s : n.patterns)
+                    note_float_pattern(s, module, globs);
+            },
+            [&](const MatchSequence& n) {
+                for (const pattern& s : n.patterns)
+                    note_float_pattern(s, module, globs);
+            },
+            [&](const MatchClass& n) {
+                if (n.cls) note_float_expr_binds(*n.cls, module, globs);
+                for (const pattern& s : n.patterns)
+                    note_float_pattern(s, module, globs);
+                for (const pattern& s : n.kwd_patterns)
+                    note_float_pattern(s, module, globs);
+            },
+            [&](const MatchValue& n) {
+                if (n.value) note_float_expr_binds(*n.value, module, globs);
+            },
+            [&](const MatchSingleton&) {},
+        }, p.v);
+    }
+    void note_float_args(const arguments& a, bool module,
+                         const std::set<std::string>& globs) {
+        auto ann = [&](const arg& p) {
+            if (p.annotation) note_float_expr_binds(**p.annotation, module, globs);
+        };
+        for (const arg& p : a.posonlyargs) ann(p);
+        for (const arg& p : a.args) ann(p);
+        if (a.vararg) ann(**a.vararg);
+        for (const arg& p : a.kwonlyargs) ann(p);
+        if (a.kwarg) ann(**a.kwarg);
+        for (const expr& d : a.defaults) note_float_expr_binds(d, module, globs);
+        for (const auto& kd : a.kw_defaults)
+            if (kd) note_float_expr_binds(**kd, module, globs);
+    }
+    void note_float_type_params(const std::vector<type_param>& tps, bool module,
+                                const std::set<std::string>& globs) {
+        for (const type_param& tp : tps) {
+            std::visit(ov{
+                [&](const TypeVar& n) {
+                    if (n.bound) note_float_expr_binds(**n.bound, module, globs);
+                    if (n.default_value)
+                        note_float_expr_binds(**n.default_value, module, globs);
+                },
+                [&](const ParamSpec& n) {
+                    if (n.default_value)
+                        note_float_expr_binds(**n.default_value, module, globs);
+                },
+                [&](const TypeVarTuple& n) {
+                    if (n.default_value)
+                        note_float_expr_binds(**n.default_value, module, globs);
+                },
+            }, tp.v);
+        }
+    }
+    template <class Def>
+    void note_float_def_stmt(const Def& n, bool module,
+                             const std::set<std::string>& globs, bool counts) {
+        if (counts && module) note_float_def(n.name);
+        else if (module || globs.count(n.name)) kill_float_name(n.name);
+        for (const expr& d : n.decorator_list)
+            note_float_expr_binds(d, module, globs);
+        if (n.args) note_float_args(*n.args, module, globs);
+        if (n.returns) note_float_expr_binds(**n.returns, module, globs);
+        note_float_type_params(n.type_params, module, globs);
+        note_float_scope(n.body, false);
+    }
+    void note_float_handler(const excepthandler& h, bool module,
+                            const std::set<std::string>& globs) {
+        const ExceptHandler& eh = std::get<ExceptHandler>(h.v);
+        if (eh.type) note_float_expr_binds(**eh.type, module, globs);
+        note_float_pat_name(eh.name, module, globs);
+        note_float_stmts(eh.body, module, globs);
+    }
+    void note_float_stmt(const stmt& s, bool module,
+                         const std::set<std::string>& globs) {
+        std::visit(ov{
+            [&](const FunctionDef& n) { note_float_def_stmt(n, module, globs, true); },
+            [&](const AsyncFunctionDef& n) {
+                note_float_def_stmt(n, module, globs, false);
+            },
+            [&](const ClassDef& n) {
+                if (module || globs.count(n.name)) kill_float_name(n.name);
+                for (const expr& b : n.bases) note_float_expr_binds(b, module, globs);
+                for (const keyword& k : n.keywords)
+                    if (k.value) note_float_expr_binds(*k.value, module, globs);
+                for (const expr& d : n.decorator_list)
+                    note_float_expr_binds(d, module, globs);
+                note_float_type_params(n.type_params, module, globs);
+                note_float_scope(n.body, false);
+            },
+            [&](const Assign& n) {
+                for (const expr& t : n.targets) note_float_target(t, module, globs);
+                if (n.value) note_float_expr_binds(*n.value, module, globs);
+            },
+            [&](const AugAssign& n) {
+                if (n.target) note_float_target(*n.target, module, globs);
+                if (n.value) note_float_expr_binds(*n.value, module, globs);
+            },
+            [&](const AnnAssign& n) {
+                if (n.value && n.target) note_float_target(*n.target, module, globs);
+                if (n.annotation) note_float_expr_binds(*n.annotation, module, globs);
+                if (n.value) note_float_expr_binds(**n.value, module, globs);
+            },
+            [&](const Delete& n) {
+                for (const expr& t : n.targets) note_float_target(t, module, globs);
+            },
+            [&](const For& n) {
+                if (n.target) note_float_target(*n.target, module, globs);
+                if (n.iter) note_float_expr_binds(*n.iter, module, globs);
+                note_float_stmts(n.body, module, globs);
+                note_float_stmts(n.orelse, module, globs);
+            },
+            [&](const AsyncFor& n) {
+                if (n.target) note_float_target(*n.target, module, globs);
+                if (n.iter) note_float_expr_binds(*n.iter, module, globs);
+                note_float_stmts(n.body, module, globs);
+                note_float_stmts(n.orelse, module, globs);
+            },
+            [&](const While& n) {
+                if (n.test) note_float_expr_binds(*n.test, module, globs);
+                note_float_stmts(n.body, module, globs);
+                note_float_stmts(n.orelse, module, globs);
+            },
+            [&](const If& n) {
+                if (n.test) note_float_expr_binds(*n.test, module, globs);
+                note_float_stmts(n.body, module, globs);
+                note_float_stmts(n.orelse, module, globs);
+            },
+            [&](const With& n) {
+                for (const withitem& w : n.items) {
+                    if (w.context_expr)
+                        note_float_expr_binds(*w.context_expr, module, globs);
+                    if (w.optional_vars)
+                        note_float_target(**w.optional_vars, module, globs);
+                }
+                note_float_stmts(n.body, module, globs);
+            },
+            [&](const AsyncWith& n) {
+                for (const withitem& w : n.items) {
+                    if (w.context_expr)
+                        note_float_expr_binds(*w.context_expr, module, globs);
+                    if (w.optional_vars)
+                        note_float_target(**w.optional_vars, module, globs);
+                }
+                note_float_stmts(n.body, module, globs);
+            },
+            [&](const Try& n) {
+                note_float_stmts(n.body, module, globs);
+                note_float_stmts(n.orelse, module, globs);
+                note_float_stmts(n.finalbody, module, globs);
+                for (const excepthandler& h : n.handlers)
+                    note_float_handler(h, module, globs);
+            },
+            [&](const TryStar& n) {
+                note_float_stmts(n.body, module, globs);
+                note_float_stmts(n.orelse, module, globs);
+                note_float_stmts(n.finalbody, module, globs);
+                for (const excepthandler& h : n.handlers)
+                    note_float_handler(h, module, globs);
+            },
+            [&](const Match& n) {
+                if (n.subject) note_float_expr_binds(*n.subject, module, globs);
+                for (const match_case& c : n.cases) {
+                    if (c.pattern) note_float_pattern(*c.pattern, module, globs);
+                    if (c.guard) note_float_expr_binds(**c.guard, module, globs);
+                    note_float_stmts(c.body, module, globs);
+                }
+            },
+            [&](const Import& n) {
+                for (const alias& a : n.names)
+                    note_float_alias(a, true, module, globs);
+            },
+            [&](const ImportFrom& n) {
+                for (const alias& a : n.names)
+                    note_float_alias(a, false, module, globs);
+            },
+            [&](const TypeAlias& n) {
+                if (n.name) note_float_target(*n.name, module, globs);
+                note_float_type_params(n.type_params, module, globs);
+                if (n.value) note_float_expr_binds(*n.value, module, globs);
+            },
+            [&](const Expr& n) {
+                if (n.value) note_float_expr_binds(*n.value, module, globs);
+            },
+            [&](const Return& n) {
+                if (n.value) note_float_expr_binds(**n.value, module, globs);
+            },
+            [&](const Assert& n) {
+                if (n.test) note_float_expr_binds(*n.test, module, globs);
+                if (n.msg) note_float_expr_binds(**n.msg, module, globs);
+            },
+            [&](const Raise& n) {
+                if (n.exc) note_float_expr_binds(**n.exc, module, globs);
+                if (n.cause) note_float_expr_binds(**n.cause, module, globs);
+            },
+            [&](const Global&) {}, [&](const Nonlocal&) {},
+            [&](const Pass&) {}, [&](const Break&) {}, [&](const Continue&) {},
+        }, s.v);
+    }
+    void note_float_stmts(const std::vector<stmt>& body, bool module,
+                          const std::set<std::string>& globs) {
+        for (const stmt& s : body) note_float_stmt(s, module, globs);
+    }
+    void note_float_scope(const std::vector<stmt>& body, bool module) {
+        std::set<std::string> globs;
+        if (!module) globs = declared_globals(body);
+        note_float_stmts(body, module, globs);
+    }
+
+    // Covers: every way out returns an arithmetic float. Falls: a path can
+    // reach the implicit None. Bad: a return that is not that float, or a
+    // try/with whose cleanup this entry does not replay.
+    enum class FloatRetKind { Covers, Falls, Bad };
+
+    bool is_float_return_expr(const expr& e) const {
+        if (const UnaryOp* u = std::get_if<UnaryOp>(&e.v)) {
+            if (u->operand && std::holds_alternative<UAdd>(u->op.v))
+                return is_float_return_expr(*u->operand);
+        }
+        if (std::holds_alternative<Name>(e.v)) return false;
+        return is_float_expr(e);
+    }
+    bool const_float_return(const expr& e) const {
+        if (const Constant* c = std::get_if<Constant>(&e.v))
+            return std::holds_alternative<ConstFloat>(c->value.v);
+        if (const UnaryOp* u = std::get_if<UnaryOp>(&e.v)) {
+            if (!u->operand) return false;
+            if (std::holds_alternative<UAdd>(u->op.v)
+                || std::holds_alternative<USub>(u->op.v))
+                return const_float_return(*u->operand);
+        }
+        return false;
+    }
+    FloatRetKind cover_stmts(const std::vector<stmt>& body) {
+        FloatRetKind k = FloatRetKind::Falls;
+        for (const stmt& s : body) {
+            FloatRetKind t = cover_stmt(s);
+            if (t == FloatRetKind::Bad) return FloatRetKind::Bad;
+            if (t == FloatRetKind::Covers) k = FloatRetKind::Covers;
+        }
+        return k;
+    }
+    FloatRetKind cover_stmt(const stmt& s) {
+        return std::visit(ov{
+            [&](const Return& n) -> FloatRetKind {
+                if (!n.value || !is_float_return_expr(**n.value))
+                    return FloatRetKind::Bad;
+                return FloatRetKind::Covers;
+            },
+            [&](const Raise&) -> FloatRetKind { return FloatRetKind::Covers; },
+            [&](const If& n) -> FloatRetKind {
+                FloatRetKind t = cover_stmts(n.body);
+                FloatRetKind e = cover_stmts(n.orelse);
+                if (t == FloatRetKind::Bad || e == FloatRetKind::Bad)
+                    return FloatRetKind::Bad;
+                if (t == FloatRetKind::Covers && e == FloatRetKind::Covers)
+                    return FloatRetKind::Covers;
+                return FloatRetKind::Falls;
+            },
+            [&](const For& n) -> FloatRetKind {
+                if (cover_stmts(n.body) == FloatRetKind::Bad
+                    || cover_stmts(n.orelse) == FloatRetKind::Bad)
+                    return FloatRetKind::Bad;
+                return FloatRetKind::Falls;
+            },
+            [&](const While& n) -> FloatRetKind {
+                if (cover_stmts(n.body) == FloatRetKind::Bad
+                    || cover_stmts(n.orelse) == FloatRetKind::Bad)
+                    return FloatRetKind::Bad;
+                return FloatRetKind::Falls;
+            },
+            [&](const Match& n) -> FloatRetKind {
+                for (const match_case& c : n.cases)
+                    if (cover_stmts(c.body) == FloatRetKind::Bad)
+                        return FloatRetKind::Bad;
+                return FloatRetKind::Falls;
+            },
+            [&](const Try&) -> FloatRetKind { return FloatRetKind::Bad; },
+            [&](const TryStar&) -> FloatRetKind { return FloatRetKind::Bad; },
+            [&](const With&) -> FloatRetKind { return FloatRetKind::Bad; },
+            [&](const AsyncWith&) -> FloatRetKind { return FloatRetKind::Bad; },
+            [&](const AsyncFor&) -> FloatRetKind { return FloatRetKind::Bad; },
+            [&](const FunctionDef&) -> FloatRetKind { return FloatRetKind::Falls; },
+            [&](const AsyncFunctionDef&) -> FloatRetKind { return FloatRetKind::Falls; },
+            [&](const ClassDef&) -> FloatRetKind { return FloatRetKind::Falls; },
+            [&](const AnnAssign&) -> FloatRetKind { return FloatRetKind::Falls; },
+            [&](const Assert&) -> FloatRetKind { return FloatRetKind::Falls; },
+            [&](const Assign&) -> FloatRetKind { return FloatRetKind::Falls; },
+            [&](const AugAssign&) -> FloatRetKind { return FloatRetKind::Falls; },
+            [&](const Break&) -> FloatRetKind { return FloatRetKind::Falls; },
+            [&](const Continue&) -> FloatRetKind { return FloatRetKind::Falls; },
+            [&](const Delete&) -> FloatRetKind { return FloatRetKind::Falls; },
+            [&](const Expr&) -> FloatRetKind { return FloatRetKind::Falls; },
+            [&](const Global&) -> FloatRetKind { return FloatRetKind::Falls; },
+            [&](const Import&) -> FloatRetKind { return FloatRetKind::Falls; },
+            [&](const ImportFrom&) -> FloatRetKind { return FloatRetKind::Falls; },
+            [&](const Nonlocal&) -> FloatRetKind { return FloatRetKind::Falls; },
+            [&](const Pass&) -> FloatRetKind { return FloatRetKind::Falls; },
+            [&](const TypeAlias&) -> FloatRetKind { return FloatRetKind::Falls; },
+        }, s.v);
+    }
+    bool want_float_ret(const FunctionDef& n, bool module_level,
+                        int vararg_slot, int kwarg_slot) {
+        if (!module_level || !n.decorator_list.empty() || !n.type_params.empty())
+            return false;
+        if (vararg_slot >= 0 || kwarg_slot >= 0) return false;
+        if (!cur()->freevars.empty()) return false;
+        if (!float_name_eligible(n.name)) return false;
+        return cover_stmts(n.body) == FloatRetKind::Covers;
+    }
+
+    struct FVal;
+    bool emit_return_float(const FVal& v, const std::vector<ir::Value>& snap,
+                           const SourceLoc& loc) {
+        {
+            bool gok = true;
+            call_capi("pyc_rt_gil_acquire", {}, loc, &gok);
+            if (!gok) return false;
+        }
+        if (!pop_open_handlers(loc)) return false;
+        drop_open_handled_exc(loc);
+        fast_drop(v, loc);
+        for (const ir::Value& o : snap)
+            if (!v.obj.valid() || o.id != v.obj.id) emit_decref(o, loc);
+        owned_.clear();
+        ir::Instr ret{ir::Op::ReturnFloat, {v.dbl}, std::nullopt,
+                      Ownership::NotAnObject, "", 0, 0, loc,
+                      make_landing_pad(loc)};
+        emit(std::move(ret));
+        return true;
+    }
+
+    bool lower_return_float(const expr& e, const SourceLoc& loc) {
+        FVal v;
+        if (!emit_fval(e, &v, loc)) {
+            if (!diags_.had_error())
+                return err("internal: float return did not lower", "return", loc);
+            return false;
+        }
+        // An i64 operand boxes as a PyLong. Returning it as a float would
+        // change the value the caller sees.
+        if (v.from_int) {
+            bool ok = true;
+            ir::Value obj = materialize(v, loc, &ok);
+            if (!ok || !obj.valid()) return false;
+            return finish_return(obj, loc);
+        }
+        if ((v.pure || v.dbl_ready()) && v.dbl.valid()) {
+            auto snap = owned_;
+            return emit_return_float(v, snap, loc);
+        }
+        if (!v.ok.valid() || !v.dbl.valid()) {
+            if (!diags_.had_error())
+                return err("internal: float return has no value", "return", loc);
+            return false;
+        }
+        auto snap = owned_;
+        std::uint32_t fast = new_block("fret.fast");
+        std::uint32_t slow = new_block("fret.slow");
+        emit_condbr(v.ok, fast, slow, loc);
+        set_block(fast);
+        if (!emit_return_float(v, snap, loc)) return false;
+        set_block(slow);
+        owned_ = snap;
+        bool ok = true;
+        ir::Value obj = materialize(v, loc, &ok);
+        if (!ok || !obj.valid()) return false;
+        return finish_return(obj, loc);
+    }
+
+    bool float_call_ok(const Call& c) const {
+        if (!c.func || !c.keywords.empty()) return false;
+        const Name* n = std::get_if<Name>(&c.func->v);
+        if (!n) return false;
+        if (locals_.count(n->id) || cells_.count(n->id) || comp_only_.count(n->id))
+            return false;
+        auto it = float_fn_.find(n->id);
+        if (it == float_fn_.end() || it->second >= mod_.functions.size())
+            return false;
+        const ir::Function& callee = mod_.functions[it->second];
+        if (!callee.float_ret || callee.nkwonly != 0 || !callee.freevars.empty())
+            return false;
+        for (const expr& a : c.args)
+            if (std::holds_alternative<Starred>(a.v)) return false;
+        return (int)c.args.size() == (int)callee.params.size();
+    }
+
+    bool emit_float_call(const Call& c, FVal* out, const SourceLoc& loc) {
+        const Name* n = std::get_if<Name>(&c.func->v);
+        if (!n) return false;
+        auto it = float_fn_.find(n->id);
+        if (it == float_fn_.end()) return false;
+        bool ok = true;
+        ir::Value callee = lower_expr(*c.func, &ok);
+        if (!ok || !callee.valid()) return false;
+        std::vector<ir::Value> args;
+        args.reserve(c.args.size());
+        for (const expr& a : c.args) {
+            ir::Value v = lower_expr(a, &ok);
+            if (!ok || !v.valid()) return false;
+            args.push_back(v);
+        }
+        if (!owns(callee)) mark_owned(callee);
+        for (const ir::Value& a : args)
+            if (!owns(a)) mark_owned(a);
+        if (cur()->float_locals.empty())
+            cur()->float_locals.insert(".pyc.float.scratch");
+
+        std::uint32_t okb = new_block("fcall.ok");
+        std::uint32_t elseb = new_block("fcall.else");
+        std::uint32_t uok = new_block("fcall.uok");
+        std::uint32_t ubad = new_block("fcall.ubad");
+        std::uint32_t done = new_block("fcall.done");
+        std::uint32_t pad = make_landing_pad(loc);
+        ir::Value dbl = cur()->fresh(ir::Type{ir::Type::Kind::Float64, {}});
+        ir::Instr cf{ir::Op::CallFloat, {}, dbl, Ownership::NotAnObject,
+                     "", 0, 0, loc, pad};
+        cf.args.push_back(callee);
+        for (const ir::Value& a : args) cf.args.push_back(a);
+        cf.target = okb;
+        cf.target_else = elseb;
+        cf.imm = static_cast<std::int64_t>(it->second);
+        cf.has_imm = true;
+        emit(std::move(cf));
+
+        auto drop_args = [&]() {
+            for (const ir::Value& a : args) emit_decref(a, loc);
+            emit_decref(callee, loc);
+        };
+        set_block(okb);
+        drop_args();
+        ir::Value ok1 = emit_i32(1, loc);
+        ir::Value nul1 = emit_null(loc);
+        emit_br(done, loc);
+
+        set_block(elseb);
+        drop_args();
+        // The call pad and both decref pads already copied the arg set.
+        // Later pads must not free them again.
+        forget(callee);
+        for (const ir::Value& a : args) forget(a);
+        ir::Value held = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+        emit(ir::Instr{ir::Op::FloatHeld, {}, held, Ownership::Owned,
+                       "", 0, 0, loc, std::nullopt});
+        mark_owned(held);
+        ir::Value udbl = cur()->fresh(ir::Type{ir::Type::Kind::Float64, {}});
+        ir::Instr un{ir::Op::FloatUnbox, {held}, udbl, Ownership::NotAnObject,
+                     "", 0, 0, loc, std::nullopt};
+        un.target = uok;
+        un.target_else = ubad;
+        emit(std::move(un));
+
+        set_block(uok);
+        emit_decref(held, loc);
+        ir::Value ok1b = emit_i32(1, loc);
+        ir::Value nul2 = emit_null(loc);
+        emit_br(done, loc);
+
+        set_block(ubad);
+        ir::Value ok0 = emit_i32(0, loc);
+        ir::Value z = emit_f64(0.0, loc);
+        emit_br(done, loc);
+
+        set_block(done);
+        forget(held);
+        out->pure = false;
+        out->always_obj = false;
+        out->from_int = false;
+        out->int_ready = false;
+        out->ok = emit_kind_phi(ir::Type::Kind::Bool, Ownership::NotAnObject,
+                                {ok1, ok1b, ok0}, {okb, uok, ubad}, loc);
+        out->dbl = emit_kind_phi(ir::Type::Kind::Float64, Ownership::NotAnObject,
+                                 {dbl, udbl, z}, {okb, uok, ubad}, loc);
+        out->obj = emit_kind_phi(ir::Type::Kind::Boxed, Ownership::Owned,
+                                 {nul1, nul2, held}, {okb, uok, ubad}, loc);
+        return true;
+    }
+
     bool lower_return(const Return& n) {
+        // A computed arithmetic float leaves as a double. A bare name, a
+        // unary-plus of a name, and a const-identity stay objects: `return s`
+        // is that object, and `return 1.0` is the co_consts float.
+        if (cur()->float_ret && n.value && fin_stack_.empty()
+            && is_float_return_expr(**n.value)
+            && !const_float_return(**n.value))
+            return lower_return_float(**n.value, n.loc);
         bool ok = true;
         ir::Value v;
         if (n.value) { v = lower_expr(**n.value, &ok); if (!ok) return false; }
@@ -4321,6 +4896,9 @@ private:
             FVal inner;
             if (!emit_fval(*u->operand, &inner, loc)) return false;
             return emit_float_neg(inner, out, loc);
+        }
+        if (const Call* c = std::get_if<Call>(&e.v)) {
+            if (float_call_ok(*c)) return emit_float_call(*c, out, loc);
         }
         if (std::holds_alternative<Call>(e.v) || std::holds_alternative<Subscript>(e.v)) {
             bool ok = true;

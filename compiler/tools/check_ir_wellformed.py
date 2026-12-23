@@ -30,13 +30,15 @@ GRN, RED, DIM, BOLD, RST = "\033[32m", "\033[31m", "\033[90m", "\033[1m", "\033[
 # for.head block reads as unterminated.
 #
 # Every ir::is_terminator operator, by its printed name. Float terminators
-# (float.load, float.unbox, float.div, float.pow) are included: omitting one
-# makes the block look unterminated. Codegen has its own is_terminator and
-# the two are coupled by nothing but attention.
+# (float.load, float.unbox, float.div, float.pow, call.float, ret.float)
+# are included: omitting one makes the block look unterminated. ret.float
+# is listed before ret so the longer name is the one that matches.
+# Codegen has its own is_terminator and the two are coupled by nothing
+# but attention.
 TERM = re.compile(
-    r"^    (?:%\d+ = )?(br|condbr|ret|ret\.err|iter\.next|raise"
+    r"^    (?:%\d+ = )?(br|condbr|ret\.float|ret\.err|ret|iter\.next|raise"
     r"|int\.load|int\.unbox|int\.add\.ovf|int\.sub\.ovf|int\.mul\.ovf|int\.neg\.ovf|range\.next"
-    r"|float\.load|float\.unbox|float\.div|float\.pow)\b")
+    r"|float\.load|float\.unbox|float\.div|float\.pow|call\.float)\b")
 BLOCK = re.compile(r"^  (\S+):$")
 QUOTED = re.compile(r'"(?:[^"\\\\]|\\\\.)*"')
 DEF = re.compile(r"^    %(\d+) = ")

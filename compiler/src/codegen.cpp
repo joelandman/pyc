@@ -97,6 +97,12 @@ private:
     // there is one per may-raise site, so the untraced location fast path
     // is a call there. The hot path still stores instr_ptr inline.
     bool cur_cold_ = false;
+    // Second entry of a float-return function: `define double @pyfN.f64`.
+    // Location slots replay the object entry's table; this pass must not
+    // append to fn_locs_ or the shared code object and the two entries
+    // disagree about which slot is which line.
+    bool emit_f64_ = false;
+    int loc_replay_ = 0;
     std::size_t cur_fn_ = 0;
     int main_loc_count_ = 0;
     std::vector<std::vector<int>> fn_locs_;
@@ -212,9 +218,57 @@ private:
         return x.id ? ("%v" + std::to_string(x.id)) : std::string("null");
     }
 
+    // Entry allocas are identical for the object entry and the double entry.
+    // %fcall.* are fixed names so a CallFloat can load them without a fresh()
+    // id that would diverge between the two discovery passes.
+    void emit_entry_prelude(const ir::Function& f,
+                            const std::vector<std::pair<std::string, std::size_t>>& hoisted,
+                            int nrange, bool call_float) {
+        for (const auto& [name, n] : hoisted)
+            o_ << "  " << name << " = alloca [" << n << " x ptr]\n";
+        if (!f.int_locals.empty()) o_ << "  %int.scratch = alloca i64\n";
+        if (!f.float_locals.empty()) o_ << "  %float.scratch = alloca double\n";
+        for (std::size_t s = 0; s < f.locals.size(); ++s) {
+            if (!f.int_locals.count(f.locals[s])) continue;
+            std::string p = "%islot" + std::to_string(s);
+            o_ << "  " << p << ".v = alloca i64\n";
+            o_ << "  " << p << ".b = alloca ptr\n";
+            o_ << "  " << p << ".s = alloca i8\n";
+            o_ << "  " << p << ".d = alloca i8\n";
+            o_ << "  store i8 0, ptr " << p << ".s\n";
+            o_ << "  store i8 0, ptr " << p << ".d\n";
+            o_ << "  store ptr null, ptr " << p << ".b\n";
+        }
+        for (std::size_t s = 0; s < f.locals.size(); ++s) {
+            if (!f.float_locals.count(f.locals[s])) continue;
+            std::string p = "%fslot" + std::to_string(s);
+            o_ << "  " << p << ".v = alloca double\n";
+            o_ << "  " << p << ".b = alloca ptr\n";
+            o_ << "  " << p << ".s = alloca i8\n";
+            o_ << "  " << p << ".d = alloca i8\n";
+            o_ << "  store i8 0, ptr " << p << ".s\n";
+            o_ << "  store i8 0, ptr " << p << ".d\n";
+            o_ << "  store ptr null, ptr " << p << ".b\n";
+        }
+        for (int r = 0; r < nrange; ++r) {
+            std::string p = "%rg" + std::to_string(r);
+            o_ << "  " << p << ".i = alloca i64\n";
+            o_ << "  " << p << ".e = alloca i64\n";
+            o_ << "  " << p << ".p = alloca i64\n";
+        }
+        if (call_float) {
+            o_ << "  %fcall.obj = alloca ptr\n";
+            o_ << "  %fcall.frame = alloca ptr\n";
+            o_ << "  store ptr null, ptr %fcall.obj\n";
+            o_ << "  store ptr null, ptr %fcall.frame\n";
+        }
+    }
+
     void emit_function(std::size_t idx) {
         const ir::Function& f = m_.functions[idx];
         bool is_main = (f.name == "__main__");
+        emit_f64_ = false;
+        loc_replay_ = 0;
 
         // Two passes. A phi's predecessor label is the LAST label its
         // predecessor block emitted, and a block can be a phi predecessor
@@ -251,52 +305,71 @@ private:
         bool ints = !f.int_locals.empty();
         bool floats = !f.float_locals.empty();
         int nrange = 0;
+        bool call_float = false;
         for (const ir::Block& b : f.blocks)
             for (const ir::Instr& in : b.instrs) {
                 if (in.op == ir::Op::RangeGuard && (int)in.target + 1 > nrange)
                     nrange = (int)in.target + 1;
                 if (in.op == ir::Op::RangeNext && (int)in.imm + 1 > nrange)
                     nrange = (int)in.imm + 1;
+                if (in.op == ir::Op::CallFloat) call_float = true;
             }
-        if (!hoisted.empty() || ints || floats || nrange) {
+        if (!hoisted.empty() || ints || floats || nrange || call_float) {
             o_ << "entry:\n";
-            for (const auto& [name, n] : hoisted)
-                o_ << "  " << name << " = alloca [" << n << " x ptr]\n";
-            if (ints) o_ << "  %int.scratch = alloca i64\n";
-            if (floats) o_ << "  %float.scratch = alloca double\n";
-            for (std::size_t s = 0; s < f.locals.size(); ++s) {
-                if (!f.int_locals.count(f.locals[s])) continue;
-                std::string p = "%islot" + std::to_string(s);
-                o_ << "  " << p << ".v = alloca i64\n";
-                o_ << "  " << p << ".b = alloca ptr\n";
-                o_ << "  " << p << ".s = alloca i8\n";
-                o_ << "  " << p << ".d = alloca i8\n";
-                o_ << "  store i8 0, ptr " << p << ".s\n";
-                o_ << "  store i8 0, ptr " << p << ".d\n";
-                o_ << "  store ptr null, ptr " << p << ".b\n";
-            }
-            for (std::size_t s = 0; s < f.locals.size(); ++s) {
-                if (!f.float_locals.count(f.locals[s])) continue;
-                std::string p = "%fslot" + std::to_string(s);
-                o_ << "  " << p << ".v = alloca double\n";
-                o_ << "  " << p << ".b = alloca ptr\n";
-                o_ << "  " << p << ".s = alloca i8\n";
-                o_ << "  " << p << ".d = alloca i8\n";
-                o_ << "  store i8 0, ptr " << p << ".s\n";
-                o_ << "  store i8 0, ptr " << p << ".d\n";
-                o_ << "  store ptr null, ptr " << p << ".b\n";
-            }
-            for (int r = 0; r < nrange; ++r) {
-                std::string p = "%rg" + std::to_string(r);
-                o_ << "  " << p << ".i = alloca i64\n";
-                o_ << "  " << p << ".e = alloca i64\n";
-                o_ << "  " << p << ".p = alloca i64\n";
-            }
+            emit_entry_prelude(f, hoisted, nrange, call_float);
             o_ << "  br label %bb0\n";
         }
         emit_blocks(f, idx, is_main);
         emit_jumptable();
         o_ << "}\n\n";
+        if (f.float_ret && !is_main) emit_f64_function(idx);
+    }
+
+    // Second entry: `define double @pyfN.f64(ptr %frame)`. Same IR as the
+    // object entry, replayed so location slots stay the shared code object's
+    // table. The body is not inlined into the caller; this function runs on
+    // the frame pyc_rt_float_enter pushed.
+    void emit_f64_function(std::size_t idx) {
+        const ir::Function& f = m_.functions[idx];
+        emit_f64_ = true;
+        loc_replay_ = 0;
+        jt_sites_.clear();
+        tail_label_.clear();
+        method_slot_.clear();
+        allocas_.clear();
+        int saved_tmp = tmp_;
+        std::ostringstream discard;
+        o_.swap(discard);
+        emit_blocks(f, idx, false);
+        o_.swap(discard);
+        auto hoisted = allocas_;
+        allocas_.clear();
+        tmp_ = saved_tmp;
+        loc_replay_ = 0;
+        jt_sites_.clear();
+
+        int nrange = 0;
+        bool call_float = false;
+        for (const ir::Block& b : f.blocks)
+            for (const ir::Instr& in : b.instrs) {
+                if (in.op == ir::Op::RangeGuard && (int)in.target + 1 > nrange)
+                    nrange = (int)in.target + 1;
+                if (in.op == ir::Op::RangeNext && (int)in.imm + 1 > nrange)
+                    nrange = (int)in.imm + 1;
+                if (in.op == ir::Op::CallFloat) call_float = true;
+            }
+        bool ints = !f.int_locals.empty();
+        bool floats = !f.float_locals.empty();
+        o_ << "define double " << fname(idx) << ".f64(ptr %frame) {\n";
+        if (!hoisted.empty() || ints || floats || nrange || call_float) {
+            o_ << "entry:\n";
+            emit_entry_prelude(f, hoisted, nrange, call_float);
+            o_ << "  br label %bb0\n";
+        }
+        emit_blocks(f, idx, false);
+        emit_jumptable();
+        o_ << "}\n\n";
+        emit_f64_ = false;
     }
 
     // --- Jump-redirect target selection ----------------------------------
@@ -381,9 +454,14 @@ private:
                 out.push_back(in.target);
                 if (in.text != "nsw") out.push_back(in.target_else);
                 break;
+            case ir::Op::CallFloat:
+                out.push_back(in.target);
+                out.push_back(in.target_else);
+                break;
             case ir::Op::Raise:
             case ir::Op::Return:
             case ir::Op::ReturnErr:
+            case ir::Op::ReturnFloat:
             default:
                 break;
         }
@@ -424,15 +502,17 @@ private:
         jt_targets_.clear();
         fn_jtl_[idx].clear();
         int nrange = 0;
+        bool call_float = false;
         for (const ir::Block& blk : f.blocks)
             for (const ir::Instr& in : blk.instrs) {
                 if (in.op == ir::Op::RangeGuard && (int)in.target + 1 > nrange)
                     nrange = (int)in.target + 1;
                 if (in.op == ir::Op::RangeNext && (int)in.imm + 1 > nrange)
                     nrange = (int)in.imm + 1;
+                if (in.op == ir::Op::CallFloat) call_float = true;
             }
         bool has_entry = has_allocas || !f.int_locals.empty()
-                      || !f.float_locals.empty() || nrange > 0;
+                      || !f.float_locals.empty() || nrange > 0 || call_float;
 
         // value id -> defining block (-1: not produced by any instruction in
         // this function: never usable on a jump path).
@@ -876,11 +956,19 @@ private:
 
     void emit_location(const ir::Instr& in, bool quiet) {
         int end_line = in.loc.end_line > 0 ? in.loc.end_line : in.loc.line;
-        int slot = (int)fn_locs_[cur_fn_].size() / 4;
-        fn_locs_[cur_fn_].push_back(in.loc.line);
-        fn_locs_[cur_fn_].push_back(end_line);
-        fn_locs_[cur_fn_].push_back(in.loc.col);
-        fn_locs_[cur_fn_].push_back(in.loc.end_col);
+        // The double entry shares the object entry's slot table. Replaying
+        // appends slots and the two functions disagree about which line a
+        // slot is.
+        int slot;
+        if (emit_f64_) {
+            slot = loc_replay_++;
+        } else {
+            slot = (int)fn_locs_[cur_fn_].size() / 4;
+            fn_locs_[cur_fn_].push_back(in.loc.line);
+            fn_locs_[cur_fn_].push_back(end_line);
+            fn_locs_[cur_fn_].push_back(in.loc.col);
+            fn_locs_[cur_fn_].push_back(in.loc.end_col);
+        }
         std::string units = "@.units" + std::to_string(cur_fn_);
         std::string args = "i32 " + std::to_string(slot)
                          + ", i32 " + std::to_string(in.loc.line)
@@ -1350,6 +1438,11 @@ private:
                 std::string names = t ? argnames_global(ti) : "null";
                 std::string clo = closure_arg(in);      // fills pre_
                 o_ << pre_.str(); pre_.str("");
+                if (t && t->float_ret) {
+                    need("declare void @pyc_rt_stash_float_impl(ptr)");
+                    o_ << "  call void @pyc_rt_stash_float_impl(ptr "
+                       << fname(ti) << ".f64)\n";
+                }
                 o_ << "  " << v(*in.result) << " = call ptr @pyc_rt_make_function(ptr "
                    << cstr(in.text) << ", ptr " << (t ? fname(ti) : "null")
                    << ", i32 " << (t ? (int)t->params.size() - t->nkwonly : 0)
@@ -1386,6 +1479,18 @@ private:
             }
             case Op::Return:
                 observe();
+                if (emit_f64_) {
+                    // A parked object is the real return (const identity, or
+                    // the slow PyNumber result). 0.0 is only the register
+                    // value; leave hands the object to the caller.
+                    if (!in.args.empty() && in.args[0].valid()) {
+                        need("declare void @pyc_rt_float_park(ptr)");
+                        o_ << "  call void @pyc_rt_float_park(ptr "
+                           << v(in.args[0]) << ")\n";
+                    }
+                    o_ << "  ret double 0x0000000000000000\n";
+                    break;
+                }
                 if (is_main) o_ << "  ret i32 0\n";
                 else if (!in.args.empty()) o_ << "  ret ptr " << v(in.args[0]) << "\n";
                 else { need("declare ptr @pyc_rt_none()");
@@ -1395,7 +1500,20 @@ private:
                 break;
             case Op::ReturnErr:
                 observe();
+                if (emit_f64_) {
+                    o_ << "  ret double 0x0000000000000000\n";
+                    break;
+                }
                 o_ << (is_main ? "  ret i32 -1\n" : "  ret ptr null\n");
+                break;
+            case Op::ReturnFloat:
+                emit_return_float(in);
+                break;
+            case Op::CallFloat:
+                emit_call_float(in, is_main);
+                break;
+            case Op::FloatHeld:
+                o_ << "  " << v(*in.result) << " = load ptr, ptr %fcall.obj\n";
                 break;
             case Op::I64Const:
                 o_ << "  " << v(*in.result) << " = add i64 0, " << in.text << "\n";
@@ -2375,6 +2493,118 @@ private:
            << v(in.args[0]) << ", ptr " << v(in.args[1]) << ", ptr " << p
            << ")\n";
         check(in, v(*in.result), true);
+    }
+
+    void emit_return_float(const ir::Instr& in) {
+        observe();
+        if (emit_f64_) {
+            o_ << "  ret double " << v(in.args[0]) << "\n";
+            return;
+        }
+        need("declare ptr @PyFloat_FromDouble(double)");
+        std::string b = fresh();
+        o_ << "  " << b << " = call ptr @PyFloat_FromDouble(double "
+           << v(in.args[0]) << ")\n";
+        check(in, b, true);
+        o_ << "  ret ptr " << b << "\n";
+    }
+
+    // Qualifying float call. Success defines the double in the block that
+    // branches to the IR ok target, so a later phi can list that target.
+    // enter 0 falls through to pyc_rt_call (warmup). enter/leave -1 is the
+    // callee's exception: the object call does not also run.
+    void emit_call_float(const ir::Instr& in, bool is_main) {
+        observe();
+        need("declare i32 @pyc_rt_float_enter(ptr, ptr, ptr, i64, ptr)");
+        need("declare i32 @pyc_rt_float_leave(ptr, double, ptr)");
+        need("declare ptr @pyc_rt_call(ptr, ptr, i64)");
+        std::size_t n = in.args.empty() ? 0 : in.args.size() - 1;
+        std::string arr = hoisted_alloca(n ? n : 1);
+        for (std::size_t i = 0; i < n; ++i) {
+            std::string p = fresh();
+            o_ << "  " << p << " = getelementptr [" << (n ? n : 1)
+               << " x ptr], ptr " << arr << ", i64 0, i64 " << i << "\n";
+            o_ << "  store ptr " << v(in.args[i + 1]) << ", ptr " << p << "\n";
+        }
+        std::string impl = "null";
+        if (in.has_imm && in.imm >= 0
+            && (std::size_t)in.imm < m_.functions.size())
+            impl = fname((std::size_t)in.imm) + ".f64";
+        std::string callee = in.args.empty() ? std::string("null")
+                                             : v(in.args[0]);
+        std::string rc = fresh();
+        o_ << "  " << rc << " = call i32 @pyc_rt_float_enter(ptr " << callee
+           << ", ptr " << impl << ", ptr " << arr << ", i64 " << n
+           << ", ptr %fcall.frame)\n";
+        std::string is1 = fresh();
+        std::string take = "ftake" + std::to_string(tmp_++);
+        std::string refuse = "fref" + std::to_string(tmp_++);
+        o_ << "  " << is1 << " = icmp eq i32 " << rc << ", 1\n";
+        o_ << "  br i1 " << is1 << ", label %" << take
+           << ", label %" << refuse << "\n";
+
+        std::string fail;
+        bool local_fail = false;
+        if (in.on_error) {
+            fail = "bb" + std::to_string(*in.on_error);
+        } else {
+            local_fail = true;
+            fail = "ffail" + std::to_string(tmp_++);
+        }
+
+        o_ << take << ":\n";
+        std::string fr = fresh();
+        o_ << "  " << fr << " = load ptr, ptr %fcall.frame\n";
+        if (impl == "null") {
+            o_ << "  " << v(*in.result)
+               << " = select i1 true, double 0x0000000000000000, double "
+               << "0x0000000000000000\n";
+            o_ << "  br label %" << fail << "\n";
+        } else {
+            o_ << "  " << v(*in.result) << " = call double " << impl
+               << "(ptr " << fr << ")\n";
+            std::string lv = fresh();
+            o_ << "  " << lv << " = call i32 @pyc_rt_float_leave(ptr " << fr
+               << ", double " << v(*in.result) << ", ptr %fcall.obj)\n";
+            std::string lv1 = fresh();
+            std::string got = "fgot" + std::to_string(tmp_++);
+            std::string lvelse = "flse" + std::to_string(tmp_++);
+            o_ << "  " << lv1 << " = icmp eq i32 " << lv << ", 1\n";
+            o_ << "  br i1 " << lv1 << ", label %" << got
+               << ", label %" << lvelse << "\n";
+            o_ << got << ":\n";
+            o_ << "  br label %bb" << in.target << "\n";
+            o_ << lvelse << ":\n";
+            std::string lv0 = fresh();
+            o_ << "  " << lv0 << " = icmp eq i32 " << lv << ", 0\n";
+            o_ << "  br i1 " << lv0 << ", label %bb" << in.target_else
+               << ", label %" << fail << "\n";
+        }
+
+        o_ << refuse << ":\n";
+        std::string is0 = fresh();
+        std::string callb = "fobj" + std::to_string(tmp_++);
+        o_ << "  " << is0 << " = icmp eq i32 " << rc << ", 0\n";
+        o_ << "  br i1 " << is0 << ", label %" << callb
+           << ", label %" << fail << "\n";
+        o_ << callb << ":\n";
+        std::string obj = fresh();
+        o_ << "  " << obj << " = call ptr @pyc_rt_call(ptr " << callee
+           << ", ptr " << arr << ", i64 " << n << ")\n";
+        std::string isnull = fresh();
+        std::string storeb = "fsto" + std::to_string(tmp_++);
+        o_ << "  " << isnull << " = icmp eq ptr " << obj << ", null\n";
+        o_ << "  br i1 " << isnull << ", label %" << fail
+           << ", label %" << storeb << "\n";
+        o_ << storeb << ":\n";
+        o_ << "  store ptr " << obj << ", ptr %fcall.obj\n";
+        o_ << "  br label %bb" << in.target_else << "\n";
+        if (local_fail) {
+            o_ << fail << ":\n";
+            if (emit_f64_) o_ << "  ret double 0x0000000000000000\n";
+            else if (is_main) o_ << "  ret i32 1\n";
+            else o_ << "  ret ptr null\n";
+        }
     }
 
     void emit_call(const ir::Instr& in) {

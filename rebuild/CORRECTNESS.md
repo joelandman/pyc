@@ -564,18 +564,93 @@ That run is now `compiler/baseline-language.json`. A later spectralnorm
 timing on this host was 1.088s versus 1.450s (1.33×), the same ratio
 as the C8 smoke. The perf baseline was not replaced.
 
+## C12 — a float call feeds its double to the caller
+
+**Status: closed.** Files: `compiler/src/lower.cpp`,
+`compiler/src/codegen.cpp`, `compiler/src/rt/support.cpp` if the
+trampoline needs a second entry, and `compiler/include/pyc/ir/ir.hpp`
+if the call needs a new opcode. Not `scope.cpp`.
+
+`s += mat(i, j) * a[j]` in `mul` and `at` is already a float
+expression. `s` is a float local. The product unboxes the call result
+and the list element, then `fmul` and `fadd`. Measured on the current
+`-O2` LLVM of that loop: `fmul` and `fadd` are present, and so are
+`pyc_rt_call`, `PyObject_GetItem`, and `PyFloat_FromDouble`. `mat`
+still returns a pointer. The caller boxes nothing it computed; it
+unboxes the object `mat` just built. After C11, spectralnorm on this
+host was 1.088s versus 1.450s (1.33×), the same ratio as before the
+indexes were in registers.
+
+A CPython slice of the same trip count put 12.5e6 calls of `mat` at
+1.218s and the same expression inlined, still boxed, at 1.095s. The
+call itself is about a tenth of a second. The statement that can move
+the program is the quotient arriving as a double.
+
+**Fix.** A call used as a float operand may receive the callee's
+double. The callee keeps its own frame.
+
+- The callee qualifies only when this compilation lowers it, the call
+  is a plain positional call of that function by a name that is not
+  assigned, deleted, or closed over, and every `return` value is an
+  arithmetic float expression. A bare name does not qualify: `return s`
+  of a float local is that object. A function with a free variable, a
+  decorator, `*args`, `**kwargs`, or a return that is not that
+  arithmetic expression does not qualify. A call with keywords, a
+  star, or the wrong number of arguments stays `pyc_rt_call`.
+- On the success path the float operand is that double. There is no
+  `PyFloat_FromDouble` of the result and no `FloatUnbox` of it. The
+  existing object entry is unchanged: a caller that needs an object
+  still gets a new float from `PyFloat_FromDouble`, and the vectorcall
+  trampoline still returns a pointer. The first two calls are still
+  the warmup ceval calls. Do not change `kWarmupCalls`.
+- The double entry runs on the callee's frame, the same frame a
+  traceback already names. `1.0 / j` with `j == 0` raises
+  `ZeroDivisionError` inside the callee, and the traceback names the
+  callee. Do not inline the body into the caller. Do not call the
+  native body with the caller's frame.
+- An exception from the callee propagates once. Do not also run the
+  object call. Arguments are evaluated once.
+- The other operand is unchanged. `a[j]` stays `PyObject_GetItem` and
+  the existing exact-float unbox. Do not specialize list layout, do
+  not write `ob_fval`, and do not give the list an unboxed array.
+- No fast-math flags. No new GIL-free loop. No `nsw` without a fit
+  proof.
+
+**Done.** A qualifying call used as a float operand takes the
+callee's double, and the callee keeps its frame. In the `-O2` LLVM
+of `float_call_mat.py`, `@pyf2_mul` has 5 `pyc_rt_float_enter` of
+`@pyf1_mat.f64`, 5 `call double @pyf1_mat.f64`, and 5
+`pyc_rt_float_leave`. The success path `fmul`s that double with the
+unboxed `PyObject_GetItem` of `a[j]` (5 `fmul`, 5 `fadd`, 5
+`PyObject_GetItem`). `@pyf3_go` still calls `mat(0, 0)` with
+`pyc_rt_call` (7 of those, and no float enter). `@pyf1_mat.f64`
+returns the `fdiv` as `ret double` (2 plain `fdiv`, 2 `fadd`, 2
+`sitofp`, no `nsw`). The object entry still boxes with
+`PyFloat_FromDouble`. No fast-math flag on `mat`, `mat.f64`, `mul`,
+or `go`. `float_call_mat.py`, `float_call_frame.py`,
+`float_call_kind.py`, `int_param_mat.py`, and `float_value_leaf.py`
+match the sysroot at `-O0` and `-O2`. The zero-divisor traceback is
+`ZeroDivisionError ['names', 'mul', 'mat']` on all three calls. A
+string returned through a non-qualifying call keeps its identity, a
+float `+=` of a str is `TypeError`, and a keyword call stays an
+object float. `nbody.py 200` and the spectralnorm workload match the
+sysroot. `make -C verify fast`: 905/905 impactful, 903
+byte-identical. `make -C verify verify`: 927/927 impactful, 925
+byte-identical, three cases ahead of the 924 baseline, nothing
+regressed. `STDERR_DIFFERS` is still `case_208.py` and
+`case_209.py`. The baseline was not refreshed. No timing was taken.
+
 ## Order
 
-C1, C2, C4, C5, C6, C7, C8, C9, C10, and C11 are closed. A named
-parameter stays an int candidate, and an int expression stays in i64
-until it is boxed at an object boundary or converted for an exact
-float op inside `[-2**53, 2**53]`. Unboxing may proceed only on top
-of a multiply that deopts when the product does not fit in i64. Do
-not unbox list storage. Exact `/` is `fdiv` after the zero-divisor
-check, not a libm call. A direct double return from `mat` is still
-later: it has to keep `mat`'s frame on tracebacks and tracers.
-Subscript `+=` and `-=` of an exact float store a new float into the
-existing list.
+C1, C2, C4, C5, C6, C7, C8, C9, C10, C11, and C12 are closed. A call
+used as a float operand may take the callee's double, and the callee
+keeps its frame. A named parameter stays an int candidate, and
+an int expression stays in i64 until it is boxed at an object
+boundary or converted for an exact float op inside `[-2**53, 2**53]`.
+Unboxing may proceed only on top of a multiply that deopts when the
+product does not fit in i64. Do not unbox list storage. Exact `/` is
+`fdiv` after the zero-divisor check, not a libm call. Subscript `+=`
+and `-=` of an exact float store a new float into the existing list.
 
 ## Locations — `instr_ptr` for traceback carets
 

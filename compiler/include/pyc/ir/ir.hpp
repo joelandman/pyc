@@ -203,6 +203,18 @@ enum class Op {
     FloatFromI64,    // sitofp of an i64 already in [-2**53, 2**53]
     IntBox,          // i64 -> owned PyLong (deopt of an int operand)
     FloatBox,        // double -> new owned exact float
+    // C12. A qualifying callee can hand its double to a float operand.
+    // ReturnFloat's arg is that double. The object entry boxes it
+    // (PyFloat_FromDouble, on_error on NULL). The double entry returns it.
+    // CallFloat is the call: args[0] is the callee object, the rest are the
+    // positional arguments (evaluated once). imm is the callee function
+    // index. target receives the double; target_else receives an object
+    // (warmup ceval, or a slow return parked by the double entry), which
+    // the next FloatHeld in that block loads. on_error is the callee's
+    // exception: the object call does not also run.
+    ReturnFloat,
+    CallFloat,
+    FloatHeld,       // owned object parked for the current CallFloat else edge
 };
 
 const char* op_name(Op op);
@@ -221,7 +233,8 @@ inline bool is_terminator(Op op) {
         || op == Op::IntAddOvf || op == Op::IntSubOvf
         || op == Op::IntMulOvf || op == Op::IntNegOvf || op == Op::RangeNext
         || op == Op::FloatLoad || op == Op::FloatUnbox
-        || op == Op::FloatDiv || op == Op::FloatPow;
+        || op == Op::FloatDiv || op == Op::FloatPow
+        || op == Op::ReturnFloat || op == Op::CallFloat;
 }
 
 struct Instr {
@@ -331,6 +344,10 @@ struct Function {
     // is faster than the warmup bytecode. Other functions stay on the
     // warmup so their callers' CALL caches can still specialize.
     bool direct_native = false;
+    // Every return is an arithmetic float expression (a bare name does not
+    // count) and this compilation owns the callee. Codegen also emits
+    // `double (ptr frame)`. The object entry stays `ptr (ptr frame)`.
+    bool float_ret = false;
 
     Value fresh(Type t = {}) { return Value{next_value++, std::move(t)}; }
 };

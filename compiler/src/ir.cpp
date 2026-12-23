@@ -80,6 +80,9 @@ const char* op_name(Op op) {
         case Op::FloatFromI64: return "float.from.i64";
         case Op::IntBox:      return "int.box";
         case Op::FloatBox:    return "float.box";
+        case Op::ReturnFloat: return "ret.float";
+        case Op::CallFloat:   return "call.float";
+        case Op::FloatHeld:   return "float.held";
     }
     return "?";
 }
@@ -119,6 +122,7 @@ std::string to_string(const Module& m) {
             o << "  ; floats:";
             for (const std::string& l : f.float_locals) o << " " << l;
         }
+        if (f.float_ret) o << "  ; floatret";
         o << "\n";
         for (std::size_t bi = 0; bi < f.blocks.size(); ++bi) {
             const Block& b = f.blocks[bi];
@@ -185,7 +189,8 @@ std::string to_string(const Module& m) {
                     || in.op == Op::IntSubOvf || in.op == Op::IntMulOvf
                     || in.op == Op::IntNegOvf
                     || in.op == Op::FloatLoad || in.op == Op::FloatUnbox
-                    || in.op == Op::FloatDiv || in.op == Op::FloatPow)
+                    || in.op == Op::FloatDiv || in.op == Op::FloatPow
+                    || in.op == Op::CallFloat)
                     o << " -> ok bb" << in.target << ", deopt bb" << in.target_else;
                 if (in.op == Op::RangeNext)
                     o << " -> body bb" << in.target << ", done bb" << in.target_else;
