@@ -15,6 +15,7 @@ section is that day's measurement.
 
 C1 (frames) and C2 (periodic GIL) are closed. Do not restart fusion
 unboxing of a non-index element, a tile, or an unboxed list layout.
+The numeric-loop handoff is [PERF_HANDOFF.md](PERF_HANDOFF.md).
 CHARTER remains binding. §4 product rules were not changed.
 
 ## 2026-11-18 — re-enabled the `sum` genexpr fusion; corrected, ~1.0x (1.18x needs unboxing)

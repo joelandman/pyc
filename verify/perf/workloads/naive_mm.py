@@ -1,8 +1,8 @@
 # Textbook ijk matrix multiply of seeded random floats.
 #
-# Sizes are pinned below. On this host, CPython 3.14.7 took 0.169s at
-# N=160. The same loop scaled with N**3, which puts these three sizes
-# at about 11s, 41s, and 87s. The seed makes the checksum repeatable.
+# Sizes are pinned below. On this host, one CPython 3.14.7 run of the
+# multiply alone took 8.960s, 44.488s, and 107.220s. The seed makes
+# the checksum repeatable. See rebuild/PERF_HANDOFF.md.
 
 import random
 
