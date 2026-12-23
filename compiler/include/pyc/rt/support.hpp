@@ -89,6 +89,45 @@ PyObject* pyc_rt_run_from_frame(PyObject* self, PyObject* args);
 
 // Vectorcall over an argument array.
 PyObject* pyc_rt_call(PyObject* callable, PyObject** args, Py_ssize_t nargs);
+
+// C14. 1: this call is quiet (warmup already past the ceval window, the
+// callable is `expect_impl`'s function, nothing is tracing). Counted once,
+// the same way float_enter counts a call it accepts. The caller then invokes
+// the direct entry. 0: not taken. No exception, and the warmup counter is
+// unchanged. The result of a direct call is `pyc_float_direct_status`:
+// 1 the returned double, 0 the owned object in `pyc_float_direct_obj`,
+// -1 an exception already set.
+int pyc_rt_float_quiet(PyObject* callable, void* expect_impl, Py_ssize_t nargs);
+// Raise/deopt edge of a direct call. `args` were already evaluated. Builds
+// one callee frame and does not count warmup again. 1: *frame_out is bound.
+// -1: exception set; the caller must not also run the object call.
+int pyc_rt_float_reenter(PyObject** args, Py_ssize_t nargs, void** frame_out);
+extern __thread int pyc_float_direct_status;
+extern __thread PyObject* pyc_float_direct_obj;
+
+// C15. Same quiet rule as float_quiet, for an integer direct entry.
+// nfree may be non-zero. 1: counted once, caller invokes @pyfN.i64.
+// 0: refused, warmup unchanged, no exception.
+int pyc_rt_int_quiet(PyObject* callable, void* expect_impl, Py_ssize_t nargs);
+// Framed reentry of a direct integer call. args were already evaluated.
+// Does not count warmup. 1: *frame_out is bound (closure cells installed).
+// -1: exception set, including RecursionError with this function on the
+// traceback. The caller must not also run the object call.
+int pyc_rt_int_reenter(PyObject** args, Py_ssize_t nargs, void** frame_out);
+// Pops the frame int_reenter pushed. result is owned or null. Returns it.
+PyObject* pyc_rt_int_leave(void* frame, PyObject* result);
+// 1 and *out set when closure[index] holds an exact i64. 0, no exception,
+// when the cell is empty, not an int, or does not fit.
+int pyc_rt_closure_i64(PyObject* fn, int index, int64_t* out);
+// 1: py_recursion_remaining was positive and is now one lower, and the C
+// stack check passed. 0: unchanged, no exception (a C-stack error is
+// cleared so the framed reentry can raise it with a frame).
+int pyc_rt_int_depth_enter(void);
+void pyc_rt_int_depth_leave(void);
+// Direct-call result. 1: the returned i64. 0: owned object in
+// pyc_int_direct_obj. -1: exception already set.
+extern __thread int pyc_int_direct_status;
+extern __thread PyObject* pyc_int_direct_obj;
 PyObject* pyc_rt_call_kw(PyObject* callable, PyObject** args, Py_ssize_t npos,
                           PyObject* kwnames);
 PyObject* pyc_rt_call_ex(PyObject* callable, PyObject* args, PyObject* kwargs);
@@ -212,6 +251,22 @@ int pyc_rt_raise_from(PyObject* exc, PyObject* cause);
 // CPython's wording ("not enough values to unpack (expected 3, got 2)")
 // is part of observable behaviour and belongs where it can be read.
 PyObject* pyc_rt_unpack(PyObject* value, Py_ssize_t n);
+
+// 1: `value` is an exact list or an exact tuple of length `n`. `out[0..n)`
+// receives a new reference to each element. No tuple is allocated. `out`
+// may be null when `n == 0`.
+// 0: not an exact list or exact tuple (null, a subclass, anything else).
+// No exception is set.
+// -1: an exact list or tuple whose length is not `n`. ValueError is set
+// with the same text as pyc_rt_unpack, and `out` is left untouched.
+int pyc_rt_unpack_exact(PyObject* value, Py_ssize_t n, PyObject** out);
+
+// `seq` is the owned result of PySequence_Tuple(value), or null if that
+// call failed. On success the same reference is returned. A length other
+// than `n` decrefs `seq` and sets the ValueError pyc_rt_unpack uses. A
+// null `seq` with TypeError set is rewritten to
+// "cannot unpack non-iterable %s object".
+PyObject* pyc_rt_unpack_seq(PyObject* value, PyObject* seq, Py_ssize_t n);
 
 // Make a class-body value behave like a method when it needs to.
 //

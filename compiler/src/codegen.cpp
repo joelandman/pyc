@@ -68,6 +68,10 @@ public:
         // Thread state and frame-field offsets for the untraced location
         // store. Defined in frame.cpp; the driver does not include Python.h.
         o_ << "@pyc_rt_tstate = external thread_local global ptr\n";
+        o_ << "@pyc_float_direct_status = external thread_local global i32\n";
+        o_ << "@pyc_float_direct_obj = external thread_local global ptr\n";
+        o_ << "@pyc_int_direct_status = external thread_local global i32\n";
+        o_ << "@pyc_int_direct_obj = external thread_local global ptr\n";
         o_ << "@pyc_rt_loc_abi = external constant "
               "{ i64, i64, i64, i64, i64, i64, i64, i64, i64 }\n\n";
         fn_locs_.assign(m_.functions.size(), {});
@@ -223,9 +227,12 @@ private:
     // id that would diverge between the two discovery passes.
     void emit_entry_prelude(const ir::Function& f,
                             const std::vector<std::pair<std::string, std::size_t>>& hoisted,
+                            const std::vector<std::pair<std::string, std::size_t>>& hoisted64,
                             int nrange, bool call_float) {
         for (const auto& [name, n] : hoisted)
             o_ << "  " << name << " = alloca [" << n << " x ptr]\n";
+        for (const auto& [name, n] : hoisted64)
+            o_ << "  " << name << " = alloca [" << n << " x i64]\n";
         if (!f.int_locals.empty()) o_ << "  %int.scratch = alloca i64\n";
         if (!f.float_locals.empty()) o_ << "  %float.scratch = alloca double\n";
         for (std::size_t s = 0; s < f.locals.size(); ++s) {
@@ -285,6 +292,7 @@ private:
         int saved_tmp = tmp_;
         std::ostringstream discard;
         allocas_.clear();
+        allocas_i64_.clear();
         method_slot_.clear();
         o_.swap(discard);
         emit_blocks(f, idx, is_main);
@@ -293,12 +301,14 @@ private:
         fn_locs_[idx].clear();
         jt_sites_.clear();
         auto hoisted = allocas_;
+        auto hoisted64 = allocas_i64_;
         allocas_.clear();
+        allocas_i64_.clear();
         tmp_ = saved_tmp;
         // After the discovery pass: the entry-block decision (hoisted
         // allocas) is only known now, and it decides whether bb0 may be a
         // jump target (an entry block must have no predecessors).
-        prepare_jump_targets(f, idx, !hoisted.empty());
+        prepare_jump_targets(f, idx, !hoisted.empty() || !hoisted64.empty());
 
         o_ << (is_main ? "define i32 " : "define ptr ") << fname(idx)
             << "(ptr %frame) {\n";
@@ -314,15 +324,18 @@ private:
                     nrange = (int)in.imm + 1;
                 if (in.op == ir::Op::CallFloat) call_float = true;
             }
-        if (!hoisted.empty() || ints || floats || nrange || call_float) {
+        if (!hoisted.empty() || !hoisted64.empty() || ints || floats || nrange
+            || call_float) {
             o_ << "entry:\n";
-            emit_entry_prelude(f, hoisted, nrange, call_float);
+            emit_entry_prelude(f, hoisted, hoisted64, nrange, call_float);
             o_ << "  br label %bb0\n";
         }
         emit_blocks(f, idx, is_main);
         emit_jumptable();
         o_ << "}\n\n";
         if (f.float_ret && !is_main) emit_f64_function(idx);
+        if (f.float_direct && !is_main) emit_direct_function(idx);
+        if (f.int_direct && !is_main) emit_int_direct_function(idx);
     }
 
     // Second entry: `define double @pyfN.f64(ptr %frame)`. Same IR as the
@@ -337,13 +350,16 @@ private:
         tail_label_.clear();
         method_slot_.clear();
         allocas_.clear();
+        allocas_i64_.clear();
         int saved_tmp = tmp_;
         std::ostringstream discard;
         o_.swap(discard);
         emit_blocks(f, idx, false);
         o_.swap(discard);
         auto hoisted = allocas_;
+        auto hoisted64 = allocas_i64_;
         allocas_.clear();
+        allocas_i64_.clear();
         tmp_ = saved_tmp;
         loc_replay_ = 0;
         jt_sites_.clear();
@@ -361,9 +377,10 @@ private:
         bool ints = !f.int_locals.empty();
         bool floats = !f.float_locals.empty();
         o_ << "define double " << fname(idx) << ".f64(ptr %frame) {\n";
-        if (!hoisted.empty() || ints || floats || nrange || call_float) {
+        if (!hoisted.empty() || !hoisted64.empty() || ints || floats || nrange
+            || call_float) {
             o_ << "entry:\n";
-            emit_entry_prelude(f, hoisted, nrange, call_float);
+            emit_entry_prelude(f, hoisted, hoisted64, nrange, call_float);
             o_ << "  br label %bb0\n";
         }
         emit_blocks(f, idx, false);
@@ -1323,12 +1340,16 @@ private:
                 check(in, v(*in.result), true);
                 break;
             }
-            case Op::Unpack: {
-                observe();
-                need("declare ptr @pyc_rt_unpack(ptr, i64)");
-                o_ << "  " << v(*in.result) << " = call ptr @pyc_rt_unpack(ptr "
-                   << v(in.args[0]) << ", i64 " << in.imm << ")\n";
-                check(in, v(*in.result), true);
+            case Op::Unpack:
+                emit_unpack(in, is_main);
+                break;
+            case Op::UnpackLoad: {
+                // The buffer holds new references. This load moves one; it
+                // does not incref, and it cannot fail.
+                std::string ep = fresh();
+                o_ << "  " << ep << " = getelementptr inbounds ptr, ptr "
+                   << v(in.args[0]) << ", i64 " << in.imm << "\n";
+                o_ << "  " << v(*in.result) << " = load ptr, ptr " << ep << "\n";
                 break;
             }
             case Op::Raise: {
@@ -1623,6 +1644,21 @@ private:
                 break;
             case Op::ListSet:
                 emit_list_set(in, is_main);
+                break;
+            case Op::CallInt:
+                emit_call_int(in, is_main);
+                break;
+            case Op::IntAnd:
+            case Op::IntOr:
+            case Op::IntXor:
+            case Op::IntBitNot:
+            case Op::IntLShift:
+            case Op::IntRShift:
+            case Op::IntRecur:
+            case Op::ReturnInt:
+            case Op::IntBail:
+            case Op::IntPropagate:
+                // Direct-only. The framed function does not carry these.
                 break;
         }
     }
@@ -2409,6 +2445,124 @@ private:
         else o_ << "  ret ptr null\n";
     }
 
+    // Exact list/tuple of length imm: the helper writes new refs into a
+    // hoisted buffer and no tuple is allocated. Anything else, including a
+    // subclass, takes the miss edge: PySequence_Tuple, then the arity check,
+    // then PyObject_GetItem. A starred unpack does not come here.
+    void emit_unpack(const ir::Instr& in, bool is_main) {
+        observe();
+        const std::int64_t n = in.imm;
+        need("declare i32 @pyc_rt_unpack_exact(ptr, i64, ptr)");
+        need("declare ptr @PySequence_Tuple(ptr)");
+        need("declare ptr @pyc_rt_unpack_seq(ptr, ptr, i64)");
+        need("declare void @pyc_rt_decref(ptr)");
+        bool local_fail = false;
+        std::string fail = list_fail_label(in, local_fail);
+        std::string not1 = "unn" + std::to_string(tmp_++);
+        std::string miss = "unm" + std::to_string(tmp_++);
+        std::string join = "unj" + std::to_string(tmp_++);
+        std::string arr;
+        std::string base = "null";
+        if (n > 0) {
+            need("declare ptr @PyObject_GetItem(ptr, ptr)");
+            need("declare void @pyc_rt_incref(ptr)");
+            arr = hoisted_alloca(static_cast<std::size_t>(n));
+            base = fresh();
+            o_ << "  " << base << " = getelementptr [" << n
+               << " x ptr], ptr " << arr << ", i64 0, i64 0\n";
+        }
+        std::string rc = fresh();
+        o_ << "  " << rc << " = call i32 @pyc_rt_unpack_exact(ptr "
+           << v(in.args[0]) << ", i64 " << n << ", ptr " << base << ")\n";
+        std::string is1 = fresh();
+        o_ << "  " << is1 << " = icmp eq i32 " << rc << ", 1\n";
+        o_ << "  br i1 " << is1 << ", label %" << join
+           << ", label %" << not1 << "\n";
+        o_ << not1 << ":\n";
+        std::string is0 = fresh();
+        o_ << "  " << is0 << " = icmp eq i32 " << rc << ", 0\n";
+        o_ << "  br i1 " << is0 << ", label %" << miss
+           << ", label %" << fail << "\n";
+        o_ << miss << ":\n";
+        std::string seq = fresh();
+        o_ << "  " << seq << " = call ptr @PySequence_Tuple(ptr "
+           << v(in.args[0]) << ")\n";
+        std::string tup = fresh();
+        o_ << "  " << tup << " = call ptr @pyc_rt_unpack_seq(ptr "
+           << v(in.args[0]) << ", ptr " << seq << ", i64 " << n << ")\n";
+        std::string tnull = fresh();
+        o_ << "  " << tnull << " = icmp eq ptr " << tup << ", null\n";
+        if (n <= 0) {
+            std::string ok0 = "unf" + std::to_string(tmp_++);
+            o_ << "  br i1 " << tnull << ", label %" << fail
+               << ", label %" << ok0 << "\n";
+            o_ << ok0 << ":\n";
+            o_ << "  call void @pyc_rt_decref(ptr " << tup << ")\n";
+            o_ << "  br label %" << join << "\n";
+            emit_list_fail_block(local_fail, fail, is_main);
+            o_ << join << ":\n";
+            o_ << "  " << v(*in.result)
+               << " = select i1 true, ptr null, ptr null\n";
+            tail_label_[cur_block_] = join;
+            return;
+        }
+        std::string fill = "unf" + std::to_string(tmp_++);
+        o_ << "  br i1 " << tnull << ", label %" << fail
+           << ", label %" << fill << "\n";
+        struct Clean {
+            std::string label;
+            std::vector<std::string> prior;
+        };
+        std::vector<Clean> cleans;
+        std::vector<std::string> got;
+        for (std::int64_t i = 0; i < n; ++i) {
+            o_ << fill << ":\n";
+            int slot = const_slot('i', std::to_string(i));
+            std::string cp = fresh();
+            std::string idx = fresh();
+            o_ << "  " << cp << " = getelementptr inbounds ptr, ptr @.pyconsts, i64 "
+               << slot << "\n";
+            o_ << "  " << idx << " = load ptr, ptr " << cp << "\n";
+            o_ << "  call void @pyc_rt_incref(ptr " << idx << ")\n";
+            std::string item = fresh();
+            o_ << "  " << item << " = call ptr @PyObject_GetItem(ptr " << tup
+               << ", ptr " << idx << ")\n";
+            o_ << "  call void @pyc_rt_decref(ptr " << idx << ")\n";
+            std::string bad = fresh();
+            o_ << "  " << bad << " = icmp eq ptr " << item << ", null\n";
+            std::string cok = "uno" + std::to_string(tmp_++);
+            std::string cfail = "unc" + std::to_string(tmp_++);
+            o_ << "  br i1 " << bad << ", label %" << cfail
+               << ", label %" << cok << "\n";
+            cleans.push_back(Clean{cfail, got});
+            o_ << cok << ":\n";
+            std::string ep = fresh();
+            o_ << "  " << ep << " = getelementptr [" << n
+               << " x ptr], ptr " << arr << ", i64 0, i64 " << i << "\n";
+            o_ << "  store ptr " << item << ", ptr " << ep << "\n";
+            got.push_back(item);
+            if (i + 1 == n) {
+                o_ << "  call void @pyc_rt_decref(ptr " << tup << ")\n";
+                o_ << "  br label %" << join << "\n";
+            } else {
+                fill = "unf" + std::to_string(tmp_++);
+                o_ << "  br label %" << fill << "\n";
+            }
+        }
+        for (const Clean& c : cleans) {
+            o_ << c.label << ":\n";
+            for (const std::string& g : c.prior)
+                o_ << "  call void @pyc_rt_decref(ptr " << g << ")\n";
+            o_ << "  call void @pyc_rt_decref(ptr " << tup << ")\n";
+            o_ << "  br label %" << fail << "\n";
+        }
+        emit_list_fail_block(local_fail, fail, is_main);
+        o_ << join << ":\n";
+        o_ << "  " << v(*in.result) << " = getelementptr inbounds i8, ptr "
+           << base << ", i64 0\n";
+        tail_label_[cur_block_] = join;
+    }
+
     void emit_list_get(const ir::Instr& in, bool is_main) {
         observe();
         need("declare i32 @pyc_rt_list_get(ptr, ptr, ptr)");
@@ -2574,7 +2728,13 @@ private:
         allocas_.push_back({name, n});
         return name;
     }
+    std::string hoisted_alloca_i64(std::size_t n) {
+        std::string name = fresh();
+        allocas_i64_.push_back({name, n});
+        return name;
+    }
     std::vector<std::pair<std::string, std::size_t>> allocas_;
+    std::vector<std::pair<std::string, std::size_t>> allocas_i64_;
     // LookupMethod result id -> hoisted `[1 x ptr]` that holds the borrowed
     // self (or null). Filled while emitting the lookup, read by the call.
     std::map<std::uint32_t, std::string> method_slot_;
@@ -2617,11 +2777,701 @@ private:
         o_ << "  ret ptr " << b << "\n";
     }
 
+    static int local_slot(const ir::Function& f, const std::string& name) {
+        for (std::size_t i = 0; i < f.locals.size(); ++i)
+            if (f.locals[i] == name) return (int)i;
+        return -1;
+    }
+
+    static bool direct_loud_ok(const ir::Instr& in) {
+        using ir::Op;
+        switch (in.op) {
+            case Op::F64Const: case Op::I64Const: case Op::IntConst:
+            case Op::ConstNull: case Op::IntCmp: case Op::IntLoad:
+            case Op::FloatFromI64: case Op::FloatAdd: case Op::FloatSub:
+            case Op::FloatMul: case Op::FloatNeg: case Op::FloatDiv:
+            case Op::IntAddOvf: case Op::IntSubOvf: case Op::IntMulOvf:
+            case Op::IntNegOvf: case Op::CondBr: case Op::Br: case Op::Phi:
+            case Op::ReturnFloat: case Op::Nop: case Op::DecRef:
+                return true;
+            case Op::CallCApi:
+                // fret.fast acquires a GIL the direct body never released.
+                return in.text == "pyc_rt_gil_acquire";
+            default:
+                return false;
+        }
+    }
+
+    static bool direct_block_ok(const ir::Block& b) {
+        if (b.label.compare(0, 6, "unwind") == 0) return false;
+        bool loud = false;
+        for (const ir::Instr& in : b.instrs) {
+            if (in.quiet_loc) continue;
+            loud = true;
+            if (!direct_loud_ok(in)) return false;
+        }
+        return loud;
+    }
+
+    static const ir::Instr* direct_last_loud(const ir::Block& b) {
+        const ir::Instr* t = nullptr;
+        for (const ir::Instr& in : b.instrs)
+            if (!in.quiet_loc) t = &in;
+        return t;
+    }
+
+    // Real successors only. IntLoad / overflow / zero-divisor else edges
+    // always bail, even when the IR target block looks pure: that edge is
+    // the framed reentry, not another unboxed block.
+    static void direct_succs(const ir::Block& b, const std::vector<char>& ok,
+                             std::vector<std::uint32_t>& out) {
+        const ir::Instr* t = direct_last_loud(b);
+        if (!t) return;
+        auto real = [&](std::uint32_t dst) {
+            if (dst < ok.size() && ok[dst]) out.push_back(dst);
+        };
+        using ir::Op;
+        switch (t->op) {
+            case Op::Br:
+                real(t->target);
+                break;
+            case Op::CondBr:
+                real(t->target);
+                real(t->target_else);
+                break;
+            case Op::IntLoad:
+            case Op::FloatDiv:
+            case Op::IntNegOvf:
+                real(t->target);
+                break;
+            case Op::IntAddOvf:
+            case Op::IntSubOvf:
+            case Op::IntMulOvf:
+                real(t->target);
+                break;
+            default:
+                break;
+        }
+    }
+
+    static std::string direct_tail(std::uint32_t bi, const ir::Instr& term) {
+        if (term.op == ir::Op::FloatDiv)
+            return "dfdiv" + std::to_string(bi);
+        return "dbb" + std::to_string(bi);
+    }
+
+    static const char* direct_llty(const ir::Value& val) {
+        switch (val.type.kind) {
+            case ir::Type::Kind::Int64: return "i64";
+            case ir::Type::Kind::Float64: return "double";
+            case ir::Type::Kind::Bool: return "i32";
+            default: return "ptr";
+        }
+    }
+
+    // `define double @pyfN.direct(i64/double...)`. No frame pointer. The
+    // success path returns the double. A raise or deopt boxes the incoming
+    // arguments and runs the framed body once.
+    void emit_direct_function(std::size_t idx) {
+        const ir::Function& f = m_.functions[idx];
+        if (f.direct_params.size() != f.params.size()) return;
+        const std::size_t nblk = f.blocks.size();
+        std::vector<char> ok(nblk, 0);
+        for (std::size_t i = 0; i < nblk; ++i)
+            ok[i] = direct_block_ok(f.blocks[i]) ? 1 : 0;
+        std::uint32_t first = 0;
+        bool have_first = false;
+        for (std::size_t i = 0; i < nblk; ++i) {
+            for (const ir::Instr& in : f.blocks[i].instrs) {
+                if (in.quiet_loc) continue;
+                first = (std::uint32_t)i;
+                have_first = true;
+                break;
+            }
+            if (have_first) break;
+        }
+        if (!have_first || !ok[first]) return;
+
+        std::vector<std::vector<std::uint32_t>> succs(nblk);
+        for (std::size_t i = 0; i < nblk; ++i) {
+            if (!ok[i]) continue;
+            direct_succs(f.blocks[i], ok, succs[i]);
+        }
+        std::vector<char> reach(nblk, 0);
+        std::vector<std::uint32_t> q{first};
+        reach[first] = 1;
+        for (std::size_t qi = 0; qi < q.size(); ++qi) {
+            for (std::uint32_t s : succs[q[qi]]) {
+                if (!reach[s]) {
+                    reach[s] = 1;
+                    q.push_back(s);
+                }
+            }
+        }
+        std::vector<std::vector<std::uint32_t>> preds(nblk);
+        for (std::uint32_t b = 0; b < nblk; ++b) {
+            if (!reach[b]) continue;
+            for (std::uint32_t s : succs[b]) preds[s].push_back(b);
+        }
+        bool saw_ret = false;
+        for (std::uint32_t b = 0; b < nblk; ++b) {
+            if (!reach[b]) continue;
+            bool has_phi = false;
+            for (const ir::Instr& in : f.blocks[b].instrs) {
+                if (in.quiet_loc) continue;
+                if (in.op == ir::Op::ReturnFloat && !in.args.empty())
+                    saw_ret = true;
+                if (in.op != ir::Op::Phi) continue;
+                has_phi = true;
+                if (in.phi_blocks.size() != in.args.size()) return;
+                std::size_t listed = 0;
+                for (std::uint32_t p : in.phi_blocks) {
+                    if (p >= nblk || !reach[p]) continue;
+                    for (std::uint32_t s : succs[p])
+                        if (s == b) { ++listed; break; }
+                }
+                if (listed != preds[b].size()) return;
+            }
+            if (b == first && has_phi) return;
+        }
+        if (!saw_ret) return;
+        for (std::size_t i = 0; i < f.params.size(); ++i)
+            if (local_slot(f, f.params[i]) < 0) return;
+
+        auto edge = [&](std::uint32_t dst) {
+            if (dst < nblk && reach[dst])
+                return std::string("dbb") + std::to_string(dst);
+            return std::string("dbail");
+        };
+
+        o_ << "define double " << fname(idx) << ".direct(";
+        for (std::size_t i = 0; i < f.direct_params.size(); ++i) {
+            if (i) o_ << ", ";
+            o_ << (f.direct_params[i] == 'd' ? "double " : "i64 ")
+               << "%a" << i;
+        }
+        o_ << ") {\nentry:\n";
+        for (std::size_t i = 0; i < f.params.size(); ++i) {
+            int slot = local_slot(f, f.params[i]);
+            const bool is_d = f.direct_params[i] == 'd';
+            const char* base = is_d ? "%fslot" : "%islot";
+            const char* vty = is_d ? "double" : "i64";
+            o_ << "  " << base << slot << ".v = alloca " << vty << "\n";
+            o_ << "  " << base << slot << ".b = alloca ptr\n";
+            o_ << "  " << base << slot << ".s = alloca i8\n";
+            o_ << "  " << base << slot << ".d = alloca i8\n";
+            o_ << "  store " << vty << " %a" << i << ", ptr " << base << slot
+               << ".v\n";
+            o_ << "  store i8 1, ptr " << base << slot << ".s\n";
+            o_ << "  store i8 0, ptr " << base << slot << ".d\n";
+            o_ << "  store ptr null, ptr " << base << slot << ".b\n";
+        }
+        const std::size_t nargs = f.direct_params.size();
+        o_ << "  %re.fr = alloca ptr\n";
+        o_ << "  %re.obj = alloca ptr\n";
+        if (nargs)
+            o_ << "  %re.arg = alloca [" << nargs << " x ptr]\n";
+        o_ << "  store i32 -1, ptr @pyc_float_direct_status\n";
+        o_ << "  store ptr null, ptr @pyc_float_direct_obj\n";
+        o_ << "  br label %dbb" << first << "\n";
+
+        for (std::uint32_t bi = 0; bi < nblk; ++bi) {
+            if (!reach[bi]) continue;
+            const ir::Block& b = f.blocks[bi];
+            o_ << "dbb" << bi << ":\n";
+            for (const ir::Instr& in : b.instrs) {
+                if (in.quiet_loc || in.op != ir::Op::Phi || !in.result) continue;
+                o_ << "  " << v(*in.result) << " = phi "
+                   << direct_llty(*in.result) << " ";
+                bool any = false;
+                for (std::size_t i = 0; i < in.args.size(); ++i) {
+                    std::uint32_t p = in.phi_blocks[i];
+                    if (p >= nblk || !reach[p]) continue;
+                    bool edge_ok = false;
+                    for (std::uint32_t s : succs[p])
+                        if (s == bi) { edge_ok = true; break; }
+                    if (!edge_ok) continue;
+                    const ir::Instr* term = direct_last_loud(f.blocks[p]);
+                    std::string tail = term ? direct_tail(p, *term)
+                                            : ("dbb" + std::to_string(p));
+                    o_ << (any ? ", " : "") << "[ " << v(in.args[i])
+                       << ", %" << tail << " ]";
+                    any = true;
+                }
+                o_ << "\n";
+            }
+            bool closed = false;
+            for (const ir::Instr& in : b.instrs) {
+                if (in.quiet_loc || in.op == ir::Op::Phi) continue;
+                using ir::Op;
+                switch (in.op) {
+                    case Op::F64Const:
+                        if (in.text.rfind("bits:", 0) == 0) {
+                            std::string iv = fresh();
+                            o_ << "  " << iv << " = add i64 0, "
+                               << in.text.substr(5) << "\n";
+                            o_ << "  " << v(*in.result) << " = bitcast i64 "
+                               << iv << " to double\n";
+                        } else {
+                            o_ << "  " << v(*in.result)
+                               << " = select i1 true, double " << in.text
+                               << ", double " << in.text << "\n";
+                        }
+                        break;
+                    case Op::I64Const:
+                        o_ << "  " << v(*in.result) << " = add i64 0, "
+                           << in.text << "\n";
+                        break;
+                    case Op::IntConst:
+                        o_ << "  " << v(*in.result) << " = add i32 0, "
+                           << in.text << "\n";
+                        break;
+                    case Op::ConstNull:
+                        o_ << "  " << v(*in.result)
+                           << " = select i1 true, ptr null, ptr null\n";
+                        break;
+                    case Op::IntCmp: {
+                        const char* pred = "eq";
+                        switch (in.imm) {
+                            case 0: pred = "slt"; break;
+                            case 1: pred = "sle"; break;
+                            case 2: pred = "eq"; break;
+                            case 3: pred = "ne"; break;
+                            case 4: pred = "sgt"; break;
+                            case 5: pred = "sge"; break;
+                        }
+                        std::string c = fresh();
+                        o_ << "  " << c << " = icmp " << pred << " i64 "
+                           << v(in.args[0]) << ", " << v(in.args[1]) << "\n";
+                        o_ << "  " << v(*in.result) << " = zext i1 " << c
+                           << " to i32\n";
+                        break;
+                    }
+                    case Op::IntLoad:
+                        o_ << "  " << v(*in.result) << " = load i64, ptr "
+                           << islot((std::uint32_t)in.imm) << ".v\n";
+                        o_ << "  br label %" << edge(in.target) << "\n";
+                        closed = true;
+                        break;
+                    case Op::FloatFromI64:
+                        o_ << "  " << v(*in.result) << " = sitofp i64 "
+                           << v(in.args[0]) << " to double\n";
+                        break;
+                    case Op::FloatAdd:
+                    case Op::FloatSub:
+                    case Op::FloatMul: {
+                        const char* op = in.op == Op::FloatAdd ? "fadd"
+                                       : in.op == Op::FloatSub ? "fsub"
+                                                               : "fmul";
+                        o_ << "  " << v(*in.result) << " = " << op
+                           << " double " << v(in.args[0]) << ", "
+                           << v(in.args[1]) << "\n";
+                        break;
+                    }
+                    case Op::FloatNeg:
+                        o_ << "  " << v(*in.result) << " = fneg double "
+                           << v(in.args[0]) << "\n";
+                        break;
+                    case Op::FloatDiv: {
+                        std::string z = fresh();
+                        std::string fd = "dfdiv" + std::to_string(bi);
+                        o_ << "  " << z << " = fcmp oeq double "
+                           << v(in.args[1]) << ", 0x0000000000000000\n";
+                        o_ << "  br i1 " << z << ", label %dbail, label %"
+                           << fd << "\n";
+                        o_ << fd << ":\n";
+                        o_ << "  " << v(*in.result) << " = fdiv double "
+                           << v(in.args[0]) << ", " << v(in.args[1]) << "\n";
+                        o_ << "  br label %" << edge(in.target) << "\n";
+                        closed = true;
+                        break;
+                    }
+                    case Op::IntAddOvf:
+                    case Op::IntSubOvf:
+                    case Op::IntMulOvf: {
+                        const char* intr = "sadd";
+                        const char* ll = "add";
+                        if (in.op == Op::IntSubOvf) { intr = "ssub"; ll = "sub"; }
+                        if (in.op == Op::IntMulOvf) { intr = "smul"; ll = "mul"; }
+                        if (in.text == "nsw") {
+                            o_ << "  " << v(*in.result) << " = " << ll
+                               << " nsw i64 " << v(in.args[0]) << ", "
+                               << v(in.args[1]) << "\n";
+                            o_ << "  br label %" << edge(in.target) << "\n";
+                        } else {
+                            std::string name = std::string("@llvm.") + intr
+                                             + ".with.overflow.i64";
+                            need("declare {i64, i1} " + name + "(i64, i64)");
+                            std::string agg = fresh(), ov = fresh();
+                            o_ << "  " << agg << " = call {i64, i1} " << name
+                               << "(i64 " << v(in.args[0]) << ", i64 "
+                               << v(in.args[1]) << ")\n";
+                            o_ << "  " << v(*in.result)
+                               << " = extractvalue {i64, i1} " << agg
+                               << ", 0\n";
+                            o_ << "  " << ov
+                               << " = extractvalue {i64, i1} " << agg
+                               << ", 1\n";
+                            o_ << "  br i1 " << ov << ", label %dbail, label %"
+                               << edge(in.target) << "\n";
+                        }
+                        closed = true;
+                        break;
+                    }
+                    case Op::IntNegOvf: {
+                        need("declare {i64, i1} @llvm.ssub.with.overflow.i64(i64, i64)");
+                        std::string agg = fresh(), ov = fresh();
+                        o_ << "  " << agg
+                           << " = call {i64, i1} @llvm.ssub.with.overflow.i64(i64 0, i64 "
+                           << v(in.args[0]) << ")\n";
+                        o_ << "  " << v(*in.result)
+                           << " = extractvalue {i64, i1} " << agg << ", 0\n";
+                        o_ << "  " << ov
+                           << " = extractvalue {i64, i1} " << agg << ", 1\n";
+                        o_ << "  br i1 " << ov << ", label %dbail, label %"
+                           << edge(in.target) << "\n";
+                        closed = true;
+                        break;
+                    }
+                    case Op::CondBr: {
+                        std::string c = fresh();
+                        o_ << "  " << c << " = icmp ne i32 " << v(in.args[0])
+                           << ", 0\n";
+                        o_ << "  br i1 " << c << ", label %" << edge(in.target)
+                           << ", label %" << edge(in.target_else) << "\n";
+                        closed = true;
+                        break;
+                    }
+                    case Op::Br:
+                        o_ << "  br label %" << edge(in.target) << "\n";
+                        closed = true;
+                        break;
+                    case Op::ReturnFloat:
+                        o_ << "  store i32 1, ptr @pyc_float_direct_status\n";
+                        o_ << "  ret double " << v(in.args[0]) << "\n";
+                        closed = true;
+                        break;
+                    case Op::DecRef:
+                        need("declare void @pyc_rt_decref(ptr)");
+                        o_ << "  call void @pyc_rt_decref(ptr "
+                           << v(in.args[0]) << ")\n";
+                        break;
+                    case Op::CallCApi:
+                    case Op::Nop:
+                        break;
+                    default:
+                        break;
+                }
+            }
+            if (!closed) o_ << "  br label %dbail\n";
+        }
+
+        need("declare i32 @pyc_rt_float_reenter(ptr, i64, ptr)");
+        need("declare i32 @pyc_rt_float_leave(ptr, double, ptr)");
+        need("declare void @pyc_rt_decref(ptr)");
+        need("declare ptr @PyLong_FromLongLong(i64)");
+        need("declare ptr @PyFloat_FromDouble(double)");
+        o_ << "dbail:\n";
+        if (nargs) {
+            for (std::size_t i = 0; i < nargs; ++i) {
+                std::string p = fresh();
+                o_ << "  " << p << " = getelementptr [" << nargs
+                   << " x ptr], ptr %re.arg, i64 0, i64 " << i << "\n";
+                o_ << "  store ptr null, ptr " << p << "\n";
+            }
+            for (std::size_t i = 0; i < nargs; ++i) {
+                const bool is_d = f.direct_params[i] == 'd';
+                std::string bx = fresh(), isnull = fresh();
+                std::string okb = "dbox" + std::to_string(tmp_++);
+                if (is_d) {
+                    o_ << "  " << bx
+                       << " = call ptr @PyFloat_FromDouble(double %a" << i
+                       << ")\n";
+                } else {
+                    o_ << "  " << bx
+                       << " = call ptr @PyLong_FromLongLong(i64 %a" << i
+                       << ")\n";
+                }
+                o_ << "  " << isnull << " = icmp eq ptr " << bx << ", null\n";
+                o_ << "  br i1 " << isnull << ", label %dboxfail, label %"
+                   << okb << "\n";
+                o_ << okb << ":\n";
+                std::string p = fresh();
+                o_ << "  " << p << " = getelementptr [" << nargs
+                   << " x ptr], ptr %re.arg, i64 0, i64 " << i << "\n";
+                o_ << "  store ptr " << bx << ", ptr " << p << "\n";
+            }
+        }
+        std::string rcr = fresh();
+        o_ << "  " << rcr << " = call i32 @pyc_rt_float_reenter(ptr "
+           << (nargs ? "%re.arg" : "null") << ", i64 " << nargs
+           << ", ptr %re.fr)\n";
+        auto decref_re = [&]() {
+            for (std::size_t i = 0; i < nargs; ++i) {
+                std::string p = fresh(), bv = fresh();
+                o_ << "  " << p << " = getelementptr [" << nargs
+                   << " x ptr], ptr %re.arg, i64 0, i64 " << i << "\n";
+                o_ << "  " << bv << " = load ptr, ptr " << p << "\n";
+                o_ << "  call void @pyc_rt_decref(ptr " << bv << ")\n";
+            }
+        };
+        decref_re();
+        std::string rc1 = fresh();
+        std::string dcall = "dcall" + std::to_string(tmp_++);
+        o_ << "  " << rc1 << " = icmp eq i32 " << rcr << ", 1\n";
+        o_ << "  br i1 " << rc1 << ", label %" << dcall
+           << ", label %dre.fail\n";
+        o_ << dcall << ":\n";
+        std::string fr = fresh(), dv = fresh(), lv = fresh();
+        o_ << "  " << fr << " = load ptr, ptr %re.fr\n";
+        o_ << "  " << dv << " = call double " << fname(idx) << ".f64(ptr "
+           << fr << ")\n";
+        o_ << "  " << lv << " = call i32 @pyc_rt_float_leave(ptr " << fr
+           << ", double " << dv << ", ptr %re.obj)\n";
+        std::string lv1 = fresh();
+        std::string dok = "dok" + std::to_string(tmp_++);
+        std::string dls = "dls" + std::to_string(tmp_++);
+        o_ << "  " << lv1 << " = icmp eq i32 " << lv << ", 1\n";
+        o_ << "  br i1 " << lv1 << ", label %" << dok
+           << ", label %" << dls << "\n";
+        o_ << dok << ":\n";
+        o_ << "  store i32 1, ptr @pyc_float_direct_status\n";
+        o_ << "  ret double " << dv << "\n";
+        o_ << dls << ":\n";
+        std::string lv0 = fresh();
+        std::string dheld = "dheld" + std::to_string(tmp_++);
+        o_ << "  " << lv0 << " = icmp eq i32 " << lv << ", 0\n";
+        o_ << "  br i1 " << lv0 << ", label %" << dheld
+           << ", label %dre.fail\n";
+        o_ << dheld << ":\n";
+        std::string obj = fresh();
+        o_ << "  " << obj << " = load ptr, ptr %re.obj\n";
+        o_ << "  store ptr " << obj << ", ptr @pyc_float_direct_obj\n";
+        o_ << "  store i32 0, ptr @pyc_float_direct_status\n";
+        o_ << "  ret double 0x0000000000000000\n";
+        if (nargs) {
+            o_ << "dboxfail:\n";
+            decref_re();
+            o_ << "  store i32 -1, ptr @pyc_float_direct_status\n";
+            o_ << "  ret double 0x0000000000000000\n";
+        }
+        o_ << "dre.fail:\n";
+        o_ << "  store i32 -1, ptr @pyc_float_direct_status\n";
+        o_ << "  ret double 0x0000000000000000\n";
+        o_ << "}\n\n";
+    }
+
+    // text "direct": unboxed arguments. The quiet edge is only the direct
+    // call. A refusal boxes those same values and uses float_enter.
+    void emit_call_float_direct(const ir::Instr& in, bool is_main) {
+        observe();
+        need("declare i32 @pyc_rt_float_quiet(ptr, ptr, i64)");
+        need("declare i32 @pyc_rt_float_enter(ptr, ptr, ptr, i64, ptr)");
+        need("declare i32 @pyc_rt_float_leave(ptr, double, ptr)");
+        need("declare ptr @pyc_rt_call(ptr, ptr, i64)");
+        need("declare void @pyc_rt_decref(ptr)");
+        need("declare ptr @PyLong_FromLongLong(i64)");
+        need("declare ptr @PyFloat_FromDouble(double)");
+        std::size_t n = in.args.empty() ? 0 : in.args.size() - 1;
+        std::string arr = hoisted_alloca(n ? n : 1);
+        std::string impl = "null";
+        std::string dname = "null";
+        if (in.has_imm && in.imm >= 0
+            && (std::size_t)in.imm < m_.functions.size()) {
+            impl = fname((std::size_t)in.imm) + ".f64";
+            dname = fname((std::size_t)in.imm) + ".direct";
+        }
+        std::string callee = in.args.empty() ? std::string("null")
+                                             : v(in.args[0]);
+        auto tag = [&](const char* p) {
+            return std::string(p) + std::to_string(tmp_++);
+        };
+        std::string qdir = tag("qdir");
+        std::string qst = tag("qst");
+        std::string qok = tag("qok");
+        std::string qbad = tag("qbad");
+        std::string qheld = tag("qheld");
+        std::string qjoin = tag("qjoin");
+        std::string framed = tag("qfrm");
+        std::string boxfail = tag("qbox");
+        std::string take = tag("ftake");
+        std::string refuse = tag("fref");
+        std::string dropf = tag("fdrop");
+        std::string got = tag("fgot");
+        std::string lvelse = tag("flse");
+        std::string callb = tag("fobj");
+        std::string storeb = tag("fsto");
+        std::string fail;
+        bool local_fail = false;
+        if (in.on_error) {
+            fail = "bb" + std::to_string(*in.on_error);
+        } else {
+            local_fail = true;
+            fail = tag("ffail");
+        }
+        const bool have_frm = impl != "null";
+
+        std::string rcq = fresh();
+        o_ << "  " << rcq << " = call i32 @pyc_rt_float_quiet(ptr " << callee
+           << ", ptr " << impl << ", i64 " << n << ")\n";
+        std::string isq = fresh();
+        o_ << "  " << isq << " = icmp eq i32 " << rcq << ", 1\n";
+        o_ << "  br i1 " << isq << ", label %" << qdir
+           << ", label %" << framed << "\n";
+
+        o_ << qdir << ":\n";
+        std::string d_dir = fresh();
+        o_ << "  " << d_dir << " = call double " << dname << "(";
+        for (std::size_t i = 0; i < n; ++i) {
+            const ir::Value& a = in.args[i + 1];
+            const char* ty = a.type.kind == ir::Type::Kind::Float64
+                                 ? "double" : "i64";
+            if (i) o_ << ", ";
+            o_ << ty << " " << v(a);
+        }
+        o_ << ")\n";
+        o_ << "  br label %" << qst << "\n";
+
+        o_ << qst << ":\n";
+        std::string st = fresh(), st1 = fresh();
+        o_ << "  " << st << " = load i32, ptr @pyc_float_direct_status\n";
+        o_ << "  " << st1 << " = icmp eq i32 " << st << ", 1\n";
+        o_ << "  br i1 " << st1 << ", label %" << qok
+           << ", label %" << qbad << "\n";
+        o_ << qok << ":\n";
+        o_ << "  br label %" << qjoin << "\n";
+        o_ << qbad << ":\n";
+        std::string st0 = fresh();
+        o_ << "  " << st0 << " = icmp eq i32 " << st << ", 0\n";
+        o_ << "  br i1 " << st0 << ", label %" << qheld
+           << ", label %" << fail << "\n";
+        o_ << qheld << ":\n";
+        std::string heldo = fresh();
+        o_ << "  " << heldo << " = load ptr, ptr @pyc_float_direct_obj\n";
+        o_ << "  store ptr " << heldo << ", ptr %fcall.obj\n";
+        o_ << "  br label %bb" << in.target_else << "\n";
+
+        o_ << framed << ":\n";
+        const std::size_t an = n ? n : 1;
+        for (std::size_t i = 0; i < n; ++i) {
+            std::string p = fresh();
+            o_ << "  " << p << " = getelementptr [" << an
+               << " x ptr], ptr " << arr << ", i64 0, i64 " << i << "\n";
+            o_ << "  store ptr null, ptr " << p << "\n";
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            const ir::Value& a = in.args[i + 1];
+            bool is_f = a.type.kind == ir::Type::Kind::Float64;
+            std::string bx = fresh(), isnull = fresh(), okb = tag("qbk");
+            if (is_f) {
+                o_ << "  " << bx << " = call ptr @PyFloat_FromDouble(double "
+                   << v(a) << ")\n";
+            } else {
+                o_ << "  " << bx << " = call ptr @PyLong_FromLongLong(i64 "
+                   << v(a) << ")\n";
+            }
+            o_ << "  " << isnull << " = icmp eq ptr " << bx << ", null\n";
+            o_ << "  br i1 " << isnull << ", label %" << boxfail
+               << ", label %" << okb << "\n";
+            o_ << okb << ":\n";
+            std::string p = fresh();
+            o_ << "  " << p << " = getelementptr [" << an
+               << " x ptr], ptr " << arr << ", i64 0, i64 " << i << "\n";
+            o_ << "  store ptr " << bx << ", ptr " << p << "\n";
+        }
+        auto decref_boxes = [&]() {
+            for (std::size_t i = 0; i < n; ++i) {
+                std::string p = fresh(), bv = fresh();
+                o_ << "  " << p << " = getelementptr [" << an
+                   << " x ptr], ptr " << arr << ", i64 0, i64 " << i << "\n";
+                o_ << "  " << bv << " = load ptr, ptr " << p << "\n";
+                o_ << "  call void @pyc_rt_decref(ptr " << bv << ")\n";
+            }
+        };
+        std::string rc = fresh(), is1 = fresh();
+        o_ << "  " << rc << " = call i32 @pyc_rt_float_enter(ptr " << callee
+           << ", ptr " << impl << ", ptr " << arr << ", i64 " << n
+           << ", ptr %fcall.frame)\n";
+        o_ << "  " << is1 << " = icmp eq i32 " << rc << ", 1\n";
+        o_ << "  br i1 " << is1 << ", label %" << take
+           << ", label %" << refuse << "\n";
+
+        o_ << take << ":\n";
+        decref_boxes();
+        std::string fr = fresh();
+        std::string d_frm = fresh();
+        o_ << "  " << fr << " = load ptr, ptr %fcall.frame\n";
+        if (!have_frm) {
+            o_ << "  " << d_frm
+               << " = select i1 true, double 0x0000000000000000, double "
+                  "0x0000000000000000\n";
+            o_ << "  br label %" << fail << "\n";
+        } else {
+            o_ << "  " << d_frm << " = call double " << impl << "(ptr " << fr
+               << ")\n";
+            std::string lv = fresh(), lv1 = fresh();
+            o_ << "  " << lv << " = call i32 @pyc_rt_float_leave(ptr " << fr
+               << ", double " << d_frm << ", ptr %fcall.obj)\n";
+            o_ << "  " << lv1 << " = icmp eq i32 " << lv << ", 1\n";
+            o_ << "  br i1 " << lv1 << ", label %" << got
+               << ", label %" << lvelse << "\n";
+            o_ << got << ":\n";
+            o_ << "  br label %" << qjoin << "\n";
+            o_ << lvelse << ":\n";
+            std::string lv0 = fresh();
+            o_ << "  " << lv0 << " = icmp eq i32 " << lv << ", 0\n";
+            o_ << "  br i1 " << lv0 << ", label %bb" << in.target_else
+               << ", label %" << fail << "\n";
+        }
+
+        o_ << refuse << ":\n";
+        std::string is0 = fresh();
+        o_ << "  " << is0 << " = icmp eq i32 " << rc << ", 0\n";
+        o_ << "  br i1 " << is0 << ", label %" << callb
+           << ", label %" << dropf << "\n";
+        o_ << dropf << ":\n";
+        decref_boxes();
+        o_ << "  br label %" << fail << "\n";
+        o_ << callb << ":\n";
+        std::string obj = fresh(), isnull = fresh();
+        o_ << "  " << obj << " = call ptr @pyc_rt_call(ptr " << callee
+           << ", ptr " << arr << ", i64 " << n << ")\n";
+        decref_boxes();
+        o_ << "  " << isnull << " = icmp eq ptr " << obj << ", null\n";
+        o_ << "  br i1 " << isnull << ", label %" << fail
+           << ", label %" << storeb << "\n";
+        o_ << storeb << ":\n";
+        o_ << "  store ptr " << obj << ", ptr %fcall.obj\n";
+        o_ << "  br label %bb" << in.target_else << "\n";
+
+        o_ << boxfail << ":\n";
+        decref_boxes();
+        o_ << "  br label %" << fail << "\n";
+
+        o_ << qjoin << ":\n";
+        o_ << "  " << v(*in.result) << " = phi double [ " << d_dir << ", %"
+           << qok << " ]";
+        if (have_frm)
+            o_ << ", [ " << d_frm << ", %" << got << " ]";
+        o_ << "\n";
+        o_ << "  br label %bb" << in.target << "\n";
+        if (local_fail) {
+            o_ << fail << ":\n";
+            if (emit_f64_) o_ << "  ret double 0x0000000000000000\n";
+            else if (is_main) o_ << "  ret i32 1\n";
+            else o_ << "  ret ptr null\n";
+        }
+    }
+
     // Qualifying float call. Success defines the double in the block that
     // branches to the IR ok target, so a later phi can list that target.
     // enter 0 falls through to pyc_rt_call (warmup). enter/leave -1 is the
     // callee's exception: the object call does not also run.
     void emit_call_float(const ir::Instr& in, bool is_main) {
+        if (in.text == "direct") {
+            emit_call_float_direct(in, is_main);
+            return;
+        }
         observe();
         need("declare i32 @pyc_rt_float_enter(ptr, ptr, ptr, i64, ptr)");
         need("declare i32 @pyc_rt_float_leave(ptr, double, ptr)");
@@ -2713,6 +3563,540 @@ private:
             else if (is_main) o_ << "  ret i32 1\n";
             else o_ << "  ret ptr null\n";
         }
+    }
+
+    static std::vector<int> csv_ints(const std::string& s) {
+        std::vector<int> out;
+        int cur = 0;
+        bool any = false;
+        for (char c : s) {
+            if (c == ',') {
+                if (any) out.push_back(cur);
+                cur = 0;
+                any = false;
+            } else if (c >= '0' && c <= '9') {
+                any = true;
+                cur = cur * 10 + (c - '0');
+            }
+        }
+        if (any) out.push_back(cur);
+        return out;
+    }
+
+    // Quiet integer call. Refusal is the object call. An accepted call that
+    // cannot stay in i64 enters the framed body once and does not also call.
+    void emit_call_int(const ir::Instr& in, bool is_main) {
+        observe();
+        need("declare i32 @pyc_rt_int_quiet(ptr, ptr, i64)");
+        need("declare i32 @pyc_rt_int_reenter(ptr, i64, ptr)");
+        need("declare ptr @pyc_rt_int_leave(ptr, ptr)");
+        need("declare i32 @pyc_rt_unbox_int(ptr, ptr)");
+        need("declare i32 @pyc_rt_closure_i64(ptr, i32, ptr)");
+        need("declare ptr @pyc_rt_call(ptr, ptr, i64)");
+        need("declare ptr @PyLong_FromLongLong(i64)");
+        need("declare void @pyc_rt_decref(ptr)");
+        std::size_t n = in.args.empty() ? 0 : in.args.size() - 1;
+        std::vector<int> frees = csv_ints(in.text);
+        std::size_t nall = n + frees.size();
+        std::size_t nslot = nall ? nall : 1;
+        std::string arr = hoisted_alloca(n ? n : 1);
+        std::string i64s = hoisted_alloca_i64(nslot);
+        std::string frs = hoisted_alloca(1);
+        std::string impl = "null";
+        std::string iname = "null";
+        if (in.has_imm && in.imm >= 0
+            && (std::size_t)in.imm < m_.functions.size()) {
+            impl = fname((std::size_t)in.imm);
+            iname = impl + ".i64";
+        }
+        std::string callee = in.args.empty() ? std::string("null") : v(in.args[0]);
+        for (std::size_t i = 0; i < n; ++i) {
+            std::string p = fresh();
+            o_ << "  " << p << " = getelementptr [" << (n ? n : 1)
+               << " x ptr], ptr " << arr << ", i64 0, i64 " << i << "\n";
+            o_ << "  store ptr " << v(in.args[i + 1]) << ", ptr " << p << "\n";
+        }
+        bool local_fail = false;
+        std::string fail = list_fail_label(in, local_fail);
+        std::string q = fresh(), q1 = fresh();
+        std::string unbox = "iun" + std::to_string(tmp_++);
+        std::string objp = "iobj" + std::to_string(tmp_++);
+        o_ << "  " << q << " = call i32 @pyc_rt_int_quiet(ptr " << callee
+           << ", ptr " << impl << ", i64 " << n << ")\n";
+        o_ << "  " << q1 << " = icmp eq i32 " << q << ", 1\n";
+        o_ << "  br i1 " << q1 << ", label %" << unbox
+           << ", label %" << objp << "\n";
+
+        o_ << objp << ":\n";
+        std::string obj = fresh(), onull = fresh();
+        std::string objok = "iok" + std::to_string(tmp_++);
+        std::string join = "ijn" + std::to_string(tmp_++);
+        o_ << "  " << obj << " = call ptr @pyc_rt_call(ptr " << callee
+           << ", ptr " << arr << ", i64 " << n << ")\n";
+        o_ << "  " << onull << " = icmp eq ptr " << obj << ", null\n";
+        o_ << "  br i1 " << onull << ", label %" << fail
+           << ", label %" << objok << "\n";
+        o_ << objok << ":\n";
+        o_ << "  br label %" << join << "\n";
+
+        o_ << unbox << ":\n";
+        std::string gocall = "igo" + std::to_string(tmp_++);
+        std::string reent = "ire" + std::to_string(tmp_++);
+        auto gep64 = [&](std::size_t i) {
+            std::string p = fresh();
+            o_ << "  " << p << " = getelementptr [" << nslot
+               << " x i64], ptr " << i64s << ", i64 0, i64 " << i << "\n";
+            return p;
+        };
+        if (nall == 0) {
+            o_ << "  br label %" << gocall << "\n";
+        } else {
+            for (std::size_t i = 0; i < nall; ++i) {
+                std::string p = gep64(i);
+                std::string ok = fresh(), ok1 = fresh();
+                if (i < n) {
+                    o_ << "  " << ok << " = call i32 @pyc_rt_unbox_int(ptr "
+                       << v(in.args[i + 1]) << ", ptr " << p << ")\n";
+                } else {
+                    o_ << "  " << ok
+                       << " = call i32 @pyc_rt_closure_i64(ptr " << callee
+                       << ", i32 " << frees[i - n] << ", ptr " << p << ")\n";
+                }
+                o_ << "  " << ok1 << " = icmp eq i32 " << ok << ", 1\n";
+                std::string cont = (i + 1 == nall)
+                    ? gocall
+                    : ("iu" + std::to_string(tmp_++));
+                o_ << "  br i1 " << ok1 << ", label %" << cont
+                   << ", label %" << reent << "\n";
+                if (cont != gocall) o_ << cont << ":\n";
+            }
+        }
+
+        o_ << gocall << ":\n";
+        std::vector<std::string> lds;
+        for (std::size_t i = 0; i < nall; ++i) {
+            std::string p = gep64(i);
+            std::string ld = fresh();
+            o_ << "  " << ld << " = load i64, ptr " << p << "\n";
+            lds.push_back(ld);
+        }
+        std::string res = fresh();
+        o_ << "  " << res << " = call i64 " << iname << "(";
+        for (std::size_t i = 0; i < lds.size(); ++i)
+            o_ << (i ? ", " : "") << "i64 " << lds[i];
+        o_ << ")\n";
+        std::string st = fresh(), is1 = fresh();
+        std::string box = "ibx" + std::to_string(tmp_++);
+        std::string not1 = "in1" + std::to_string(tmp_++);
+        o_ << "  " << st << " = load i32, ptr @pyc_int_direct_status\n";
+        o_ << "  " << is1 << " = icmp eq i32 " << st << ", 1\n";
+        o_ << "  br i1 " << is1 << ", label %" << box
+           << ", label %" << not1 << "\n";
+        o_ << box << ":\n";
+        std::string lng = fresh(), lnull = fresh();
+        std::string boxok = "ibk" + std::to_string(tmp_++);
+        o_ << "  " << lng << " = call ptr @PyLong_FromLongLong(i64 " << res
+           << ")\n";
+        o_ << "  " << lnull << " = icmp eq ptr " << lng << ", null\n";
+        o_ << "  br i1 " << lnull << ", label %" << fail
+           << ", label %" << boxok << "\n";
+        o_ << boxok << ":\n";
+        o_ << "  br label %" << join << "\n";
+        o_ << not1 << ":\n";
+        std::string is0 = fresh();
+        std::string park = "ipk" + std::to_string(tmp_++);
+        o_ << "  " << is0 << " = icmp eq i32 " << st << ", 0\n";
+        o_ << "  br i1 " << is0 << ", label %" << park
+           << ", label %" << fail << "\n";
+        o_ << park << ":\n";
+        std::string held = fresh();
+        o_ << "  " << held << " = load ptr, ptr @pyc_int_direct_obj\n";
+        o_ << "  store ptr null, ptr @pyc_int_direct_obj\n";
+        o_ << "  br label %" << join << "\n";
+
+        o_ << reent << ":\n";
+        std::string rc = fresh(), rc1 = fresh();
+        std::string ibody = "iib" + std::to_string(tmp_++);
+        o_ << "  " << rc << " = call i32 @pyc_rt_int_reenter(ptr "
+           << (n ? arr : "null") << ", i64 " << n << ", ptr " << frs << ")\n";
+        o_ << "  " << rc1 << " = icmp eq i32 " << rc << ", 1\n";
+        o_ << "  br i1 " << rc1 << ", label %" << ibody
+           << ", label %" << fail << "\n";
+        o_ << ibody << ":\n";
+        std::string fr = fresh(), raw = fresh(), out = fresh(), outn = fresh();
+        std::string reok = "irk" + std::to_string(tmp_++);
+        o_ << "  " << fr << " = load ptr, ptr " << frs << "\n";
+        o_ << "  " << raw << " = call ptr " << impl << "(ptr " << fr << ")\n";
+        o_ << "  " << out << " = call ptr @pyc_rt_int_leave(ptr " << fr
+           << ", ptr " << raw << ")\n";
+        o_ << "  " << outn << " = icmp eq ptr " << out << ", null\n";
+        o_ << "  br i1 " << outn << ", label %" << fail
+           << ", label %" << reok << "\n";
+        o_ << reok << ":\n";
+        o_ << "  br label %" << join << "\n";
+
+        emit_list_fail_block(local_fail, fail, is_main);
+        o_ << join << ":\n";
+        o_ << "  " << v(*in.result) << " = phi ptr [ " << obj << ", %"
+           << objok << " ], [ " << lng << ", %" << boxok << " ], [ " << held
+           << ", %" << park << " ], [ " << out << ", %" << reok << " ]\n";
+        tail_label_[cur_block_] = join;
+    }
+
+    static std::string ibb_name(std::uint32_t b) {
+        return "ibb" + std::to_string(b);
+    }
+    static std::string ibb_tail(std::uint32_t b, const ir::Instr& term) {
+        if (term.op == ir::Op::IntLShift) return ibb_name(b) + ".s";
+        return ibb_name(b);
+    }
+
+    // `define i64 @pyfN.i64(i64...)`. No frame pointer. Success returns the
+    // i64. Recursion failure, a value that does not fit, or a shift that
+    // does not fit builds one frame and runs the framed body once.
+    void emit_int_direct_function(std::size_t idx) {
+        const ir::Function& f = m_.functions[idx];
+        if (f.idirect.empty()) return;
+        if (f.int_arg_ids.size() != f.params.size() + f.int_free.size()) return;
+        const std::size_t nargs = f.params.size();
+        const std::size_t nall = f.int_arg_ids.size();
+        const std::uint32_t nblk = (std::uint32_t)f.idirect.size();
+        auto edge = [&](std::uint32_t dst) {
+            if (dst < nblk) return ibb_name(dst);
+            return std::string("ibail");
+        };
+
+        need("declare i32 @pyc_rt_int_depth_enter()");
+        need("declare void @pyc_rt_int_depth_leave()");
+        need("declare i32 @pyc_rt_int_reenter(ptr, i64, ptr)");
+        need("declare ptr @pyc_rt_int_leave(ptr, ptr)");
+        need("declare i32 @pyc_rt_unbox_int(ptr, ptr)");
+        need("declare void @pyc_rt_decref(ptr)");
+        need("declare ptr @PyLong_FromLongLong(i64)");
+        need("declare {i64, i1} @llvm.sadd.with.overflow.i64(i64, i64)");
+        need("declare {i64, i1} @llvm.ssub.with.overflow.i64(i64, i64)");
+        need("declare {i64, i1} @llvm.smul.with.overflow.i64(i64, i64)");
+
+        o_ << "define i64 " << fname(idx) << ".i64(";
+        for (std::size_t i = 0; i < nall; ++i) {
+            if (i) o_ << ", ";
+            o_ << "i64 %a" << i;
+        }
+        o_ << ") {\nentry:\n";
+        for (std::size_t i = 0; i < nall; ++i)
+            o_ << "  %v" << f.int_arg_ids[i] << " = add i64 %a" << i
+               << ", 0\n";
+        o_ << "  store i32 -1, ptr @pyc_int_direct_status\n";
+        o_ << "  store ptr null, ptr @pyc_int_direct_obj\n";
+        o_ << "  %ire.fr = alloca ptr\n";
+        o_ << "  %ire.i64 = alloca i64\n";
+        if (nargs)
+            o_ << "  %ire.arg = alloca [" << nargs << " x ptr]\n";
+        std::string de = fresh(), de1 = fresh();
+        o_ << "  " << de << " = call i32 @pyc_rt_int_depth_enter()\n";
+        o_ << "  " << de1 << " = icmp eq i32 " << de << ", 1\n";
+        o_ << "  br i1 " << de1 << ", label %ibb0, label %irecur\n";
+
+        for (std::uint32_t bi = 0; bi < nblk; ++bi) {
+            const ir::Block& blk = f.idirect[bi];
+            o_ << ibb_name(bi) << ":\n";
+            for (const ir::Instr& in : blk.instrs) {
+                if (in.op != ir::Op::Phi || !in.result) continue;
+                const char* ty = "i64";
+                if (in.result->type.kind == ir::Type::Kind::Bool) ty = "i32";
+                o_ << "  " << v(*in.result) << " = phi " << ty << " ";
+                for (std::size_t i = 0; i < in.args.size() && i < in.phi_blocks.size();
+                     ++i) {
+                    std::uint32_t p = in.phi_blocks[i];
+                    std::string tail = "ibail";
+                    if (p < nblk && !f.idirect[p].instrs.empty())
+                        tail = ibb_tail(p, f.idirect[p].instrs.back());
+                    o_ << (i ? ", " : "") << "[ " << v(in.args[i]) << ", %"
+                       << tail << " ]";
+                }
+                o_ << "\n";
+            }
+            bool closed = false;
+            for (const ir::Instr& in : blk.instrs) {
+                if (in.op == ir::Op::Phi) continue;
+                using ir::Op;
+                switch (in.op) {
+                    case Op::I64Const:
+                        o_ << "  " << v(*in.result) << " = add i64 0, "
+                           << in.text << "\n";
+                        break;
+                    case Op::IntCmp: {
+                        const char* pred = "eq";
+                        switch (in.imm) {
+                            case 0: pred = "slt"; break;
+                            case 1: pred = "sle"; break;
+                            case 2: pred = "eq"; break;
+                            case 3: pred = "ne"; break;
+                            case 4: pred = "sgt"; break;
+                            case 5: pred = "sge"; break;
+                            default: break;
+                        }
+                        std::string c = fresh();
+                        o_ << "  " << c << " = icmp " << pred << " i64 "
+                           << v(in.args[0]) << ", " << v(in.args[1]) << "\n";
+                        o_ << "  " << v(*in.result) << " = zext i1 " << c
+                           << " to i32\n";
+                        break;
+                    }
+                    case Op::IntAnd:
+                    case Op::IntOr:
+                    case Op::IntXor: {
+                        const char* op = in.op == Op::IntAnd ? "and"
+                                       : in.op == Op::IntOr ? "or" : "xor";
+                        o_ << "  " << v(*in.result) << " = " << op << " i64 "
+                           << v(in.args[0]) << ", " << v(in.args[1]) << "\n";
+                        break;
+                    }
+                    case Op::IntBitNot:
+                        o_ << "  " << v(*in.result) << " = xor i64 "
+                           << v(in.args[0]) << ", -1\n";
+                        break;
+                    case Op::IntAddOvf:
+                    case Op::IntSubOvf:
+                    case Op::IntMulOvf: {
+                        const char* intr = "sadd";
+                        if (in.op == Op::IntSubOvf) intr = "ssub";
+                        if (in.op == Op::IntMulOvf) intr = "smul";
+                        std::string name = std::string("@llvm.") + intr
+                                         + ".with.overflow.i64";
+                        std::string agg = fresh(), ov = fresh();
+                        o_ << "  " << agg << " = call {i64, i1} " << name
+                           << "(i64 " << v(in.args[0]) << ", i64 "
+                           << v(in.args[1]) << ")\n";
+                        o_ << "  " << v(*in.result)
+                           << " = extractvalue {i64, i1} " << agg << ", 0\n";
+                        o_ << "  " << ov
+                           << " = extractvalue {i64, i1} " << agg << ", 1\n";
+                        o_ << "  br i1 " << ov << ", label %ibail, label %"
+                           << edge(in.target) << "\n";
+                        closed = true;
+                        break;
+                    }
+                    case Op::IntNegOvf: {
+                        std::string agg = fresh(), ov = fresh();
+                        o_ << "  " << agg
+                           << " = call {i64, i1} @llvm.ssub.with.overflow.i64(i64 0, i64 "
+                           << v(in.args[0]) << ")\n";
+                        o_ << "  " << v(*in.result)
+                           << " = extractvalue {i64, i1} " << agg << ", 0\n";
+                        o_ << "  " << ov
+                           << " = extractvalue {i64, i1} " << agg << ", 1\n";
+                        o_ << "  br i1 " << ov << ", label %ibail, label %"
+                           << edge(in.target) << "\n";
+                        closed = true;
+                        break;
+                    }
+                    case Op::IntLShift: {
+                        std::string a = v(in.args[0]);
+                        std::string b = v(in.args[1]);
+                        std::string mx = fresh(), mn = fresh();
+                        std::string bneg = fresh(), bwide = fresh(), badc = fresh();
+                        std::string clamp = fresh(), lo = fresh(), hi = fresh();
+                        std::string ge = fresh(), le = fresh(), inr = fresh();
+                        std::string goodc = fresh(), fit = fresh();
+                        o_ << "  " << mx << " = add i64 0, 9223372036854775807\n";
+                        o_ << "  " << mn << " = xor i64 " << mx << ", -1\n";
+                        o_ << "  " << bneg << " = icmp slt i64 " << b << ", 0\n";
+                        o_ << "  " << bwide << " = icmp sge i64 " << b
+                           << ", 64\n";
+                        o_ << "  " << badc << " = or i1 " << bneg << ", "
+                           << bwide << "\n";
+                        o_ << "  " << clamp << " = and i64 " << b << ", 63\n";
+                        o_ << "  " << lo << " = ashr i64 " << mn << ", "
+                           << clamp << "\n";
+                        o_ << "  " << hi << " = lshr i64 " << mx << ", "
+                           << clamp << "\n";
+                        o_ << "  " << ge << " = icmp sge i64 " << a << ", "
+                           << lo << "\n";
+                        o_ << "  " << le << " = icmp sle i64 " << a << ", "
+                           << hi << "\n";
+                        o_ << "  " << inr << " = and i1 " << ge << ", " << le
+                           << "\n";
+                        o_ << "  " << goodc << " = icmp eq i1 " << badc
+                           << ", false\n";
+                        o_ << "  " << fit << " = and i1 " << inr << ", "
+                           << goodc << "\n";
+                        std::string slot = ibb_name(bi) + ".s";
+                        o_ << "  br i1 " << fit << ", label %" << slot
+                           << ", label %ibail\n";
+                        o_ << slot << ":\n";
+                        o_ << "  " << v(*in.result) << " = shl i64 " << a
+                           << ", " << clamp << "\n";
+                        o_ << "  br label %" << edge(in.target) << "\n";
+                        closed = true;
+                        break;
+                    }
+                    case Op::IntRShift: {
+                        std::string a = v(in.args[0]);
+                        std::string b = v(in.args[1]);
+                        std::string bneg = fresh(), clamp = fresh();
+                        std::string ash = fresh(), sign = fresh(), wide = fresh();
+                        o_ << "  " << bneg << " = icmp slt i64 " << b << ", 0\n";
+                        o_ << "  " << clamp << " = and i64 " << b << ", 63\n";
+                        o_ << "  " << ash << " = ashr i64 " << a << ", "
+                           << clamp << "\n";
+                        o_ << "  " << sign << " = ashr i64 " << a << ", 63\n";
+                        o_ << "  " << wide << " = icmp sge i64 " << b
+                           << ", 64\n";
+                        o_ << "  " << v(*in.result) << " = select i1 " << wide
+                           << ", i64 " << sign << ", i64 " << ash << "\n";
+                        o_ << "  br i1 " << bneg << ", label %ibail, label %"
+                           << edge(in.target) << "\n";
+                        closed = true;
+                        break;
+                    }
+                    case Op::IntRecur: {
+                        o_ << "  " << v(*in.result) << " = call i64 "
+                           << fname(idx) << ".i64(";
+                        for (std::size_t i = 0; i < in.args.size(); ++i)
+                            o_ << (i ? ", " : "") << "i64 " << v(in.args[i]);
+                        o_ << ")\n";
+                        std::string st = fresh(), is1 = fresh(), is0 = fresh();
+                        std::string split = "irs" + std::to_string(tmp_++);
+                        std::string take = "irt" + std::to_string(tmp_++);
+                        o_ << "  " << st
+                           << " = load i32, ptr @pyc_int_direct_status\n";
+                        o_ << "  " << is1 << " = icmp eq i32 " << st << ", 1\n";
+                        o_ << "  br i1 " << is1 << ", label %" << edge(in.target)
+                           << ", label %" << split << "\n";
+                        o_ << split << ":\n";
+                        o_ << "  " << is0 << " = icmp eq i32 " << st << ", 0\n";
+                        o_ << "  br i1 " << is0 << ", label %" << take
+                           << ", label %iprop\n";
+                        o_ << take << ":\n";
+                        std::string obj = fresh();
+                        o_ << "  " << obj
+                           << " = load ptr, ptr @pyc_int_direct_obj\n";
+                        o_ << "  store ptr null, ptr @pyc_int_direct_obj\n";
+                        o_ << "  call void @pyc_rt_decref(ptr " << obj << ")\n";
+                        o_ << "  br label %ibail\n";
+                        closed = true;
+                        break;
+                    }
+                    case Op::CondBr: {
+                        std::string c = fresh();
+                        o_ << "  " << c << " = icmp ne i32 " << v(in.args[0])
+                           << ", 0\n";
+                        o_ << "  br i1 " << c << ", label %" << edge(in.target)
+                           << ", label %" << edge(in.target_else) << "\n";
+                        closed = true;
+                        break;
+                    }
+                    case Op::Br:
+                        o_ << "  br label %" << edge(in.target) << "\n";
+                        closed = true;
+                        break;
+                    case Op::ReturnInt:
+                        o_ << "  call void @pyc_rt_int_depth_leave()\n";
+                        o_ << "  store i32 1, ptr @pyc_int_direct_status\n";
+                        o_ << "  store ptr null, ptr @pyc_int_direct_obj\n";
+                        o_ << "  ret i64 " << v(in.args[0]) << "\n";
+                        closed = true;
+                        break;
+                    case Op::IntBail:
+                        o_ << "  br label %ibail\n";
+                        closed = true;
+                        break;
+                    case Op::IntPropagate:
+                        o_ << "  br label %iprop\n";
+                        closed = true;
+                        break;
+                    default:
+                        o_ << "  br label %ibail\n";
+                        closed = true;
+                        break;
+                }
+            }
+            if (!closed) o_ << "  br label %ibail\n";
+        }
+
+        auto decref_args = [&]() {
+            for (std::size_t i = 0; i < nargs; ++i) {
+                std::string p = fresh(), bv = fresh();
+                o_ << "  " << p << " = getelementptr [" << nargs
+                   << " x ptr], ptr %ire.arg, i64 0, i64 " << i << "\n";
+                o_ << "  " << bv << " = load ptr, ptr " << p << "\n";
+                o_ << "  call void @pyc_rt_decref(ptr " << bv << ")\n";
+            }
+        };
+        o_ << "irecur:\n  br label %ibox\n";
+        o_ << "ibail:\n  call void @pyc_rt_int_depth_leave()\n  br label %ibox\n";
+        o_ << "iprop:\n  call void @pyc_rt_int_depth_leave()\n";
+        o_ << "  store i32 -1, ptr @pyc_int_direct_status\n";
+        o_ << "  ret i64 0\n";
+        o_ << "ibox:\n";
+        if (nargs) {
+            for (std::size_t i = 0; i < nargs; ++i) {
+                std::string p = fresh();
+                o_ << "  " << p << " = getelementptr [" << nargs
+                   << " x ptr], ptr %ire.arg, i64 0, i64 " << i << "\n";
+                o_ << "  store ptr null, ptr " << p << "\n";
+            }
+            for (std::size_t i = 0; i < nargs; ++i) {
+                std::string bx = fresh(), isnull = fresh();
+                std::string okb = "ibox" + std::to_string(tmp_++);
+                o_ << "  " << bx << " = call ptr @PyLong_FromLongLong(i64 %a"
+                   << i << ")\n";
+                o_ << "  " << isnull << " = icmp eq ptr " << bx << ", null\n";
+                o_ << "  br i1 " << isnull << ", label %iboxfail, label %"
+                   << okb << "\n";
+                o_ << okb << ":\n";
+                std::string p = fresh();
+                o_ << "  " << p << " = getelementptr [" << nargs
+                   << " x ptr], ptr %ire.arg, i64 0, i64 " << i << "\n";
+                o_ << "  store ptr " << bx << ", ptr " << p << "\n";
+            }
+        }
+        std::string rc = fresh(), rc1 = fresh();
+        o_ << "  " << rc << " = call i32 @pyc_rt_int_reenter(ptr "
+           << (nargs ? "%ire.arg" : "null") << ", i64 " << nargs
+           << ", ptr %ire.fr)\n";
+        if (nargs) decref_args();
+        std::string icall = "icall" + std::to_string(tmp_++);
+        o_ << "  " << rc1 << " = icmp eq i32 " << rc << ", 1\n";
+        o_ << "  br i1 " << rc1 << ", label %" << icall
+           << ", label %ifail\n";
+        o_ << icall << ":\n";
+        std::string fr = fresh(), obj = fresh(), out = fresh(), outn = fresh();
+        o_ << "  " << fr << " = load ptr, ptr %ire.fr\n";
+        o_ << "  " << obj << " = call ptr " << fname(idx) << "(ptr " << fr
+           << ")\n";
+        o_ << "  " << out << " = call ptr @pyc_rt_int_leave(ptr " << fr
+           << ", ptr " << obj << ")\n";
+        o_ << "  " << outn << " = icmp eq ptr " << out << ", null\n";
+        o_ << "  br i1 " << outn << ", label %ifail, label %iunbox\n";
+        o_ << "iunbox:\n";
+        std::string uok = fresh(), uok1 = fresh();
+        o_ << "  " << uok << " = call i32 @pyc_rt_unbox_int(ptr " << out
+           << ", ptr %ire.i64)\n";
+        o_ << "  " << uok1 << " = icmp eq i32 " << uok << ", 1\n";
+        o_ << "  br i1 " << uok1 << ", label %ifit, label %ipark\n";
+        o_ << "ifit:\n";
+        std::string iv = fresh();
+        o_ << "  " << iv << " = load i64, ptr %ire.i64\n";
+        o_ << "  call void @pyc_rt_decref(ptr " << out << ")\n";
+        o_ << "  store i32 1, ptr @pyc_int_direct_status\n";
+        o_ << "  store ptr null, ptr @pyc_int_direct_obj\n";
+        o_ << "  ret i64 " << iv << "\n";
+        o_ << "ipark:\n";
+        o_ << "  store ptr " << out << ", ptr @pyc_int_direct_obj\n";
+        o_ << "  store i32 0, ptr @pyc_int_direct_status\n";
+        o_ << "  ret i64 0\n";
+        if (nargs) {
+            o_ << "iboxfail:\n";
+            decref_args();
+            o_ << "  store i32 -1, ptr @pyc_int_direct_status\n";
+            o_ << "  ret i64 0\n";
+        }
+        o_ << "ifail:\n";
+        o_ << "  store i32 -1, ptr @pyc_int_direct_status\n";
+        o_ << "  ret i64 0\n";
+        o_ << "}\n\n";
     }
 
     void emit_call(const ir::Instr& in) {

@@ -37,6 +37,7 @@ const char* op_name(Op op) {
         case Op::BuildClass:  return "buildclass";
         case Op::Raise:       return "raise";
         case Op::Unpack:      return "unpack";
+        case Op::UnpackLoad:  return "unpack.load";
         case Op::ConstComplex: return "const.complex";
         case Op::IntConst:    return "int.const";
         case Op::ConstNull:   return "const.null";
@@ -85,6 +86,17 @@ const char* op_name(Op op) {
         case Op::FloatHeld:   return "float.held";
         case Op::ListGet:     return "list.get";
         case Op::ListSet:     return "list.set";
+        case Op::CallInt:     return "call.int";
+        case Op::IntAnd:      return "int.and";
+        case Op::IntOr:       return "int.or";
+        case Op::IntXor:      return "int.xor";
+        case Op::IntBitNot:   return "int.bitnot";
+        case Op::IntLShift:   return "int.lshift";
+        case Op::IntRShift:   return "int.rshift";
+        case Op::IntRecur:    return "int.recur";
+        case Op::ReturnInt:   return "ret.int";
+        case Op::IntBail:     return "int.bail";
+        case Op::IntPropagate: return "int.propagate";
     }
     return "?";
 }
@@ -125,6 +137,11 @@ std::string to_string(const Module& m) {
             for (const std::string& l : f.float_locals) o << " " << l;
         }
         if (f.float_ret) o << "  ; floatret";
+        if (f.float_direct) o << "  ; direct:" << f.direct_params;
+        if (f.int_direct) {
+            o << "  ; intdirect";
+            for (const std::string& nm : f.int_free) o << " " << nm;
+        }
         o << "\n";
         for (std::size_t bi = 0; bi < f.blocks.size(); ++bi) {
             const Block& b = f.blocks[bi];

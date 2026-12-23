@@ -714,9 +714,179 @@ p25–p75 1.292–1.312 versus 1.724–1.739). Stdout matched. That is
 the same band as the C10 run (1.310s versus 1.734s). The perf
 baseline was not replaced.
 
+## C14 — a quiet float call does not build a frame
+
+**Status: closed.** Files: `compiler/src/lower.cpp`,
+`compiler/src/codegen.cpp`, `compiler/src/rt/support.cpp`,
+`compiler/include/pyc/rt/support.hpp`,
+`compiler/include/pyc/ir/ir.hpp`, `compiler/src/ir.cpp`.
+Not `scope.cpp`. Not the generated C-API table.
+
+C12 passes the callee's double back to the caller. The success path
+still calls `pyc_rt_float_enter`, which builds a frame, stores the
+arguments, and enters the profile and recursion machinery.
+`pyc_rt_float_leave` tears that frame down. `mat` is that call,
+about 12.5 million times in spectralnorm. The body is arithmetic on
+its parameters.
+
+**Fix.** A C12 float call whose body contains no other call may run
+a direct entry when nothing is tracing.
+
+- The direct entry is `define double @pyfN.direct` with one unboxed
+  argument per parameter: `i64` for an int expression, `double` for
+  a float expression. It takes no frame pointer. On the success path
+  it does not call `pyc_rt_interp_enter`, `pyc_rt_profile_enter`,
+  `pyc_rt_profile_ccall`, or `Py_EnterRecursiveCall`.
+- The caller uses that entry only when a runtime check says the call
+  is quiet: warmup is already past `kWarmupCalls`, the callable is
+  the function this call compiled, and no trace function, profile
+  function, or monitoring tool is armed. Otherwise the existing
+  framed `pyc_rt_float_enter` and `@pyfN.f64` path runs, unchanged.
+  A call the quiet check refuses does not count as a warmup call.
+  A call it accepts counts once, the same way enter does.
+- The success path does not allocate a `PyFloat` for the result and
+  does not box the arguments it already holds as `i64` or `double`.
+- A zero divisor, an overflow, or any other edge that must raise or
+  deopt does not also run the object call. That edge may enter the
+  framed body once, using the argument values already evaluated.
+  The traceback names the callee, as it does today. The argument
+  expressions run once.
+- A body that contains a call, a subscript, an attribute, or an
+  assigned name stays on the framed entry. `mat(0, 0)` from a
+  non-float position stays `pyc_rt_call`. Do not inline the callee.
+  Do not change `kWarmupCalls`. No fast-math flags. No new GIL-free
+  loop. No `nsw` without a fit proof.
+
+**Done.** `mat` has `define double @pyf1_mat.direct(i64, i64)`. In
+`@pyf2_mul` the quiet edge is `pyc_rt_float_quiet` then
+`call double @pyf1_mat.direct`. That block does not call
+`pyc_rt_interp_enter`. A deopt calls `pyc_rt_float_reenter` and then
+the framed body once. `@pyf3_go` still uses `pyc_rt_call` (7 calls).
+No fast-math flag. `float_call_mat.py`, `float_call_frame.py`,
+`float_call_kind.py`, `float_call_trace.py`, and `int_param_mat.py`
+match the sysroot at `-O0` and `-O2`. The zero-divisor traceback
+still names `mat`. `make -C verify fast`: 909/909 impactful, 907
+byte-identical. `make -C verify verify`: 931/931 impactful, 929
+byte-identical, four cases ahead of the 927 baseline, nothing
+regressed. `STDERR_DIFFERS` is still `case_208.py` and
+`case_209.py`. The baseline was not refreshed. Spectralnorm on this
+host, `-O2`, 1 warmup and 7 runs, was 1.120s versus 1.508s (1.35×,
+p25–p75 1.117–1.126 versus 1.492–1.520). Stdout matched. The run
+before this change was 1.101s versus 1.482s (1.35×). Same band.
+The perf baseline was not replaced.
+
+## C15 — a quiet integer call passes raw integers
+
+**Status: closed.** Files: `compiler/src/lower.cpp`,
+`compiler/src/codegen.cpp`, `compiler/src/rt/support.cpp`,
+`compiler/include/pyc/rt/support.hpp`,
+`compiler/include/pyc/ir/ir.hpp`, `compiler/src/ir.cpp`.
+Not `scope.cpp`. Not the generated C-API table.
+
+`rec` in nqueens is the program. Before this slice it was 0.706s
+versus 0.814s on this host (1.15×). `row`, `cols`, `ld`, and `rd`
+are parameters. `n` and `limit` are closure cells read on every
+call. The call still passes and returns objects and builds a frame.
+
+**Fix.** A function whose parameters are ints, whose free variables
+are ints it only reads, and whose body is int arithmetic, bitwise
+ops, shifts, comparisons, `if`, `while`, assignment, and calls to
+itself, may run a direct entry when nothing is tracing. Every
+return is an int.
+
+- The direct entry is `define i64 @pyfN.i64` with one `i64` per
+  parameter and one `i64` per read-only free int. It takes no frame
+  pointer. The success path does not call `pyc_rt_interp_enter`,
+  `pyc_rt_profile_enter`, or `pyc_rt_profile_ccall`.
+- The recursive call passes those integers through. It does not
+  load the cells again and it does not box the arguments.
+- The caller uses that entry only when the call is quiet: warmup is
+  past `kWarmupCalls`, the callable is the function this call
+  compiled, and no trace function, profile function, or monitoring
+  tool is armed. Otherwise the existing object call runs. A refused
+  check does not count a warmup call. An accepted one counts once.
+- The direct path checks the recursion depth without building a
+  frame. On `RecursionError`, on an `i64` that does not fit, or on
+  a shift that does not fit, it enters the framed body once with
+  the values already evaluated. It does not also run the object
+  call. The traceback names the function. No `nsw` without a fit
+  proof. Python `~` stays the framed path unless the value fits in
+  `i64`.
+- Do not inline the callee. Do not change `kWarmupCalls`. No new
+  GIL-free loop. No fast-math flags.
+
+**Done.** `rec` is `define i64 @pyf2_rec.i64(i64, i64, i64, i64, i64, i64)`
+for `row`, `cols`, `ld`, `rd`, `limit`, and `n`. The recursive edge
+is `call i64 @pyf2_rec.i64` and does not call `pyc_rt_interp_enter`.
+There is no `nsw` and no fast-math flag. A shift that does not fit
+bails before that call. `int_call_nqueens.py`, `int_call_depth.py`,
+`int_call_trace.py`, `recursion_limit.py`, and the nqueens workload
+match the sysroot at `-O0` and `-O2`. The depth probe still raises
+`RecursionError`. `make -C verify fast`: 912/912 impactful, 910
+byte-identical. `make -C verify verify`: 934/934 impactful, 932
+byte-identical, seven cases ahead of the 927 baseline, nothing
+regressed. The baseline was not refreshed. nqueens on this host,
+`-O2`, 1 warmup and 7 runs, N=13, was 0.687s versus 0.798s (1.16×,
+p25–p75 0.681–0.694 versus 0.792–0.800). Stdout matched. The run
+before this change was 0.706s versus 0.814s (1.15×). The pyc
+quartile moved down by about 0.02s. The perf baseline was not
+replaced.
+
+## C16 — an exact list or tuple unpacks without a new tuple
+
+**Status: closed.** Files: `compiler/src/lower.cpp`,
+`compiler/src/codegen.cpp`, `compiler/src/rt/support.cpp`,
+`compiler/include/pyc/rt/support.hpp`. Not `scope.cpp`. Not the
+generated C-API table.
+
+`pyc_rt_unpack` turns the value into a tuple with
+`PySequence_Tuple`, then each target is `PyObject_GetItem`. A list
+of three floats in the nbody pair loop pays for a new tuple on
+every unpack. The elements stay boxed. This slice does not change
+the `for` iterator and does not change starred unpack.
+
+**Fix.** A fixed unpack of an exact list or an exact tuple whose
+size is the target count loads those slots. It does not allocate
+a tuple.
+
+- `PyList_CheckExact` or `PyTuple_CheckExact`, and the size equals
+  the target count. A list or tuple subclass is not exact. Use
+  `PyList_GET_ITEM` or `PyTuple_GET_ITEM` and return a new
+  reference. Do not encode a list or tuple layout in LLVM. Do the
+  macros in the runtime.
+- Any other object, including a custom iterable, stays on
+  `pyc_rt_unpack`. A starred target stays on `pyc_rt_unpack_ex`.
+- A size mismatch raises the same `ValueError` text
+  `pyc_rt_unpack` raises today, including the count that was
+  found. Do not report a subclass through the exact path.
+- The loaded object is the object that was stored. Nested unpack
+  still works. No new GIL-free loop. Do not write `ob_fval`. Do
+  not give the list an unboxed layout.
+
+**Done.** The helper is `pyc_rt_unpack_exact`. A fixed unpack of an
+exact list or exact tuple of the right length loads the slots and
+does not allocate a tuple. The miss edge still calls
+`PySequence_Tuple`. A starred unpack stays on `pyc_rt_unpack_ex`.
+No fast-math flag. `unpack_exact.py`, `float_list_order.py`, and
+`nbody.py 200` match the sysroot at `-O0` and `-O2`.
+`make -C verify fast`: 913/913 impactful, 911 byte-identical.
+`make -C verify verify`: 935/935 impactful, 933 byte-identical,
+eight cases ahead of the 927 baseline, nothing regressed.
+`STDERR_DIFFERS` is still `case_208.py` and `case_209.py`. The
+baseline was not refreshed. nbody on this host, `-O2`, 1 warmup
+and 7 runs, argv `500000`, was 1.306s versus 1.737s (1.33×,
+p25–p75 1.289–1.313 versus 1.727–1.742). Stdout matched. The run
+before this change was 1.295s versus 1.770s (1.37×). Same band.
+The perf baseline was not replaced.
+
 ## Order
 
-C1, C2, C4, C5, C6, C7, C8, C9, C10, C11, C12, and C13 are closed.
+C1, C2, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, and
+C16 are closed. An exact list or tuple of the right length may
+unpack by slot, and every other iterable stays on
+`PySequence_Tuple`. A quiet integer call may pass raw integers,
+and a traced or raising call keeps its frame. A quiet float call
+may skip the callee frame, and a traced or raising call keeps it.
 An exact list subscript may load or store the boxed element
 directly, and every other subscript stays on `PyObject_GetItem` and
 `PyObject_SetItem`. A call used as a float operand may take the

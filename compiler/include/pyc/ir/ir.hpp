@@ -87,8 +87,14 @@ enum class Op {
     // A complex literal. `text` is "<real> <imag>"; both are raw doubles,
     // so this cannot go through the generic PyObject* call path.
     ConstComplex,
-    // Unpack a value into exactly `imm` items, yielding a tuple.
+    // Fixed unpack of `imm` targets. The result is not a PyObject: it is a
+    // pointer to `imm` new references written by the runtime (exact list or
+    // tuple) or by the miss edge. Not owned and never decref'd. `imm == 0`
+    // yields a null pointer and still checks arity.
     Unpack,
+    // Load item `imm` from an Unpack buffer. Moves the reference; no incref.
+    // Cannot fail and carries no location of its own.
+    UnpackLoad,
     // Raise an exception; always transfers to the error edge.
     Raise,
     // Build a class from a populated namespace dict. `text` is the class
@@ -212,6 +218,9 @@ enum class Op {
     // (warmup ceval, or a slow return parked by the double entry), which
     // the next FloatHeld in that block loads. on_error is the callee's
     // exception: the object call does not also run.
+    // text "direct": the positional arguments are already i64 or double,
+    // and the caller may use @pyfN.direct when the runtime says the call
+    // is quiet. The framed enter path stays the refusal edge.
     ReturnFloat,
     CallFloat,
     FloatHeld,       // owned object parked for the current CallFloat else edge
@@ -222,6 +231,27 @@ enum class Op {
     // rc==0 is a miss with no exception; codegen runs the protocol call.
     ListGet,         // args: obj, key
     ListSet,         // args: obj, key, value
+    // C15. Quiet integer call. CallInt is not a terminator: the runtime
+    // check, the unbox, and the framed reentry rejoin on one owned object.
+    // args[0] is the callee, the rest are the positional arguments
+    // (evaluated once). imm is the callee function index. text is the
+    // comma-separated closure-tuple indices of the read-only int frees.
+    // on_error is the callee exception; a refused quiet check is the
+    // object call, and a failed unbox enters the framed body once.
+    CallInt,
+    // Direct-only. Bitwise ops of two fitting i64s stay in i64 (no nsw).
+    // Shifts are terminators: target is the fitting result, target_else
+    // is the value or count that does not fit.
+    IntAnd, IntOr, IntXor, IntBitNot,
+    IntLShift, IntRShift,
+    // Direct recursive edge: args are the i64 parameters then the i64
+    // frees. target is status 1 (result i64). The other statuses leave
+    // the direct body; codegen branches them to the framed reentry or
+    // the exception edge. Not used in the framed function.
+    IntRecur,
+    ReturnInt,       // direct return of an i64
+    IntBail,         // direct value/shift does not fit
+    IntPropagate,    // direct child raised; do not recompute
 };
 
 const char* op_name(Op op);
@@ -241,7 +271,10 @@ inline bool is_terminator(Op op) {
         || op == Op::IntMulOvf || op == Op::IntNegOvf || op == Op::RangeNext
         || op == Op::FloatLoad || op == Op::FloatUnbox
         || op == Op::FloatDiv || op == Op::FloatPow
-        || op == Op::ReturnFloat || op == Op::CallFloat;
+        || op == Op::ReturnFloat || op == Op::CallFloat
+        || op == Op::IntLShift || op == Op::IntRShift
+        || op == Op::IntRecur || op == Op::ReturnInt
+        || op == Op::IntBail || op == Op::IntPropagate;
 }
 
 struct Instr {
@@ -355,6 +388,23 @@ struct Function {
     // count) and this compilation owns the callee. Codegen also emits
     // `double (ptr frame)`. The object entry stays `ptr (ptr frame)`.
     bool float_ret = false;
+    // C14. Arithmetic on parameters only: codegen emits
+    // `define double @pyfN.direct` with one unboxed argument per parameter
+    // and no frame pointer. `direct_params` is 'i' (i64) or 'd' (double)
+    // per parameter. The bool stays set for a zero-argument entry, whose
+    // parameter string is empty. A body with a call, subscript, attribute,
+    // or assigned name leaves both clear and stays on the framed entry.
+    bool float_direct = false;
+    std::string direct_params;
+    // C15. `define i64 @pyfN.i64` with one i64 per parameter and one i64
+    // per read-only free int. idirect is that body. int_arg_ids are the
+    // value ids of those incoming i64s (parameters, then frees). The
+    // framed blocks stay the traced and deopt path.
+    bool int_direct = false;
+    std::vector<int> int_free_idx;
+    std::vector<std::string> int_free;
+    std::vector<std::uint32_t> int_arg_ids;
+    std::vector<Block> idirect;
 
     Value fresh(Type t = {}) { return Value{next_value++, std::move(t)}; }
 };

@@ -302,6 +302,9 @@ private:
     std::map<std::string, FloatBind> float_bind_;
     bool float_bind_all_killed_ = false;
     std::map<std::string, std::size_t> float_fn_;
+    // Qualifying integer functions, registered only after their framed body
+    // is lowered, so a self-call inside that body stays an object call.
+    std::map<std::string, std::size_t> int_fn_;
     std::map<std::string, ir::Value> live_i64_;
     std::map<std::string, std::pair<std::int64_t, std::int64_t>> int_bounds_;
     std::vector<std::optional<std::int64_t>> loop_trips_;
@@ -2821,9 +2824,18 @@ private:
         if (want_float_ret(n, defined_at_module, vararg_slot, kwarg_slot)) {
             cur()->float_ret = true;
             float_fn_[n.name] = fn_index;
+            std::string spec;
+            if (direct_params_of(n, &spec)) {
+                cur()->float_direct = true;
+                cur()->direct_params = std::move(spec);
+            }
         }
 
+        // Before the body, so a self-call can use the direct entry once
+        // warmup has passed. The framed fallback stays a CallInt too: quiet
+        // refusal is the object call, and a direct bail does not call it.
         bool ok = true;
+        build_int_direct(n);
         func_globals_.push_back(glob_all);
         for (const stmt& s2 : n.body) if (!lower_stmt(s2)) { ok = false; break; }
         func_globals_.pop_back();
@@ -3333,6 +3345,676 @@ private:
             [&](const TypeAlias&) -> FloatRetKind { return FloatRetKind::Falls; },
         }, s.v);
     }
+    // Parameter names, i64 constants, float constants, unary +/- and
+    // + - * /. A call, subscript, attribute, walrus, or any other node
+    // stays on the framed entry. Pow stays framed: its domain check is
+    // a library call, not this entry.
+    bool direct_expr(const expr& e) const {
+        if (const Constant* c = std::get_if<Constant>(&e.v)) {
+            if (std::holds_alternative<ConstFloat>(c->value.v)) return true;
+            const ConstBigInt* i = std::get_if<ConstBigInt>(&c->value.v);
+            std::int64_t tmp;
+            return i && parse_i64(i->digits, &tmp);
+        }
+        if (const Name* n = std::get_if<Name>(&e.v)) return is_param(n->id);
+        if (const UnaryOp* u = std::get_if<UnaryOp>(&e.v)) {
+            if (!u->operand) return false;
+            if (!std::holds_alternative<UAdd>(u->op.v)
+                && !std::holds_alternative<USub>(u->op.v))
+                return false;
+            return direct_expr(*u->operand);
+        }
+        if (const BinOp* b = std::get_if<BinOp>(&e.v)) {
+            if (!b->left || !b->right) return false;
+            if (!std::holds_alternative<Add>(b->op.v)
+                && !std::holds_alternative<Sub>(b->op.v)
+                && !std::holds_alternative<Mult>(b->op.v)
+                && !std::holds_alternative<Div>(b->op.v))
+                return false;
+            return direct_expr(*b->left) && direct_expr(*b->right);
+        }
+        return false;
+    }
+    // One return of that expression, and any number of passes. Every
+    // parameter is an int local or a float local, so the direct entry
+    // has an unboxed argument for each.
+    bool direct_params_of(const FunctionDef& n, std::string* spec) const {
+        spec->clear();
+        int returns = 0;
+        for (const stmt& s : n.body) {
+            if (std::holds_alternative<Pass>(s.v)) continue;
+            const Return* r = std::get_if<Return>(&s.v);
+            if (!r || !r->value || !direct_expr(**r->value)) return false;
+            ++returns;
+        }
+        if (returns != 1) return false;
+        for (const std::string& p : cur()->params) {
+            if (int_locals_.count(p)) *spec += 'i';
+            else if (float_locals_.count(p)) *spec += 'd';
+            else return false;
+        }
+        return true;
+    }
+
+    // C15. Direct i64 body for a function whose parameters are ints, whose
+    // free variables are ints it only reads (the recursive name is not one),
+    // and whose body is int arithmetic, bitwise ops, shifts, comparisons,
+    // if, while, assignment, and calls to itself. Failure leaves the framed
+    // function in place and does not register the name.
+    void build_int_direct(const FunctionDef& n) {
+        const arguments& a = *n.args;
+        if (!n.decorator_list.empty() || !n.type_params.empty()) return;
+        if (a.vararg || a.kwarg || !a.kwonlyargs.empty() || !a.defaults.empty())
+            return;
+        if (!cur()->cellvars.empty()) return;
+        if (cur()->params.empty() && n.body.empty()) return;
+        for (const std::string& p : cur()->params)
+            if (!int_locals_.count(p) || cells_.count(p)) return;
+
+        std::vector<int> free_idx;
+        std::vector<std::string> free_names;
+        for (int i = 0; i < (int)cur()->freevars.size(); ++i) {
+            const std::string& fv = cur()->freevars[i];
+            if (fv == n.name) continue;
+            if (fv == "__class__" || fv == "__classdict__") return;
+            free_idx.push_back(i);
+            free_names.push_back(fv);
+        }
+
+        struct Bld {
+            std::vector<ir::Block> blocks;
+            std::uint32_t cur = 0;
+            std::uint32_t bail = 1;
+            bool failed = false;
+            ir::Function* fn = nullptr;
+            std::uint32_t nb(const char* lab) {
+                blocks.push_back(ir::Block{lab, {}});
+                return (std::uint32_t)blocks.size() - 1;
+            }
+            ir::Value i64() {
+                return fn->fresh(ir::Type{ir::Type::Kind::Int64, {}});
+            }
+            ir::Value i32() {
+                return fn->fresh(ir::Type{ir::Type::Kind::Bool, {}});
+            }
+            void emit(ir::Instr in) {
+                if (failed) return;
+                if (cur >= blocks.size()) { failed = true; return; }
+                if (!blocks[cur].instrs.empty()
+                    && ir::is_terminator(blocks[cur].instrs.back().op)) {
+                    failed = true;
+                    return;
+                }
+                blocks[cur].instrs.push_back(std::move(in));
+            }
+        };
+        Bld b;
+        b.fn = cur();
+        b.nb("entry");
+        b.nb("ibail");
+        b.nb("iprop");
+        {
+            ir::Instr bail;
+            bail.op = ir::Op::IntBail;
+            b.blocks[1].instrs.push_back(bail);
+            ir::Instr prop;
+            prop.op = ir::Op::IntPropagate;
+            b.blocks[2].instrs.push_back(prop);
+        }
+        b.cur = 0;
+
+        using Env = std::map<std::string, ir::Value>;
+        Env env;
+        // eval reads this map. Branches point it at their copy so a store
+        // in a loop body is visible to the next expression in that body.
+        Env* ep = &env;
+        std::vector<std::uint32_t> arg_ids;
+        auto bind_arg = [&](const std::string& name) {
+            ir::Value v = b.i64();
+            arg_ids.push_back(v.id);
+            env[name] = v;
+        };
+        for (const std::string& p : cur()->params) bind_arg(p);
+        for (const std::string& fv : free_names) bind_arg(fv);
+
+        const std::int64_t kMin = std::int64_t{-9223372036854775807LL - 1};
+        auto reject = [&]() { b.failed = true; };
+
+        std::function<std::optional<ir::Value>(const expr&)> eval;
+        std::function<std::optional<ir::Value>(const expr&)> eval_cond;
+        enum class Flow { Falls, Always, Bad };
+        std::function<Flow(const stmt&)> one;
+        std::function<Flow(const std::vector<stmt>&)> seq;
+
+        auto br_to = [&](std::uint32_t t) {
+            ir::Instr in;
+            in.op = ir::Op::Br;
+            in.target = t;
+            b.emit(std::move(in));
+        };
+        auto emit_ovf = [&](ir::Op op, ir::Value x, ir::Value y) -> ir::Value {
+            ir::Value r = b.i64();
+            std::uint32_t c = b.nb("iov");
+            ir::Instr in;
+            in.op = op;
+            in.args = {x, y};
+            in.result = r;
+            in.target = c;
+            in.target_else = b.bail;
+            b.emit(std::move(in));
+            b.cur = c;
+            return r;
+        };
+        auto emit_bit = [&](ir::Op op, ir::Value x, ir::Value y) -> ir::Value {
+            ir::Value r = b.i64();
+            ir::Instr in;
+            in.op = op;
+            if (y.valid()) in.args = {x, y};
+            else in.args = {x};
+            in.result = r;
+            b.emit(std::move(in));
+            return r;
+        };
+        auto emit_c = [&](std::int64_t v) -> std::optional<ir::Value> {
+            if (v == kMin) { reject(); return std::nullopt; }
+            ir::Value r = b.i64();
+            ir::Instr in;
+            in.op = ir::Op::I64Const;
+            in.result = r;
+            in.text = std::to_string(v);
+            b.emit(std::move(in));
+            return r;
+        };
+        auto cmp_imm = [&](const cmpop& op) -> int {
+            int imm = -1;
+            std::visit(ov{
+                [&](const Eq&) { imm = 2; },
+                [&](const NotEq&) { imm = 3; },
+                [&](const Lt&) { imm = 0; },
+                [&](const LtE&) { imm = 1; },
+                [&](const Gt&) { imm = 4; },
+                [&](const GtE&) { imm = 5; },
+                [&](const In&) { imm = -1; },
+                [&](const NotIn&) { imm = -1; },
+                [&](const Is&) { imm = -1; },
+                [&](const IsNot&) { imm = -1; },
+            }, op.v);
+            return imm;
+        };
+        auto is_self = [&](const std::string& id) {
+            if (id != n.name) return false;
+            if (is_param(id)) return false;
+            if (locals_.count(id) && !cells_.count(id)) return false;
+            return true;
+        };
+        auto can_store = [&](const std::string& id) {
+            if (id == n.name) return false;
+            if (cells_.count(id)) return false;
+            auto it = locals_.find(id);
+            return it != locals_.end();
+        };
+
+        eval = [&](const expr& e) -> std::optional<ir::Value> {
+            if (b.failed) return std::nullopt;
+            std::optional<ir::Value> out;
+            std::visit(ov{
+                [&](const Constant& c) {
+                    const ConstBigInt* i = std::get_if<ConstBigInt>(&c.value.v);
+                    std::int64_t v = 0;
+                    if (!i || !parse_i64(i->digits, &v)) { reject(); return; }
+                    out = emit_c(v);
+                },
+                [&](const Name& nm) {
+                    auto it = ep->find(nm.id);
+                    if (it == ep->end()) { reject(); return; }
+                    out = it->second;
+                },
+                [&](const UnaryOp& u) {
+                    if (!u.operand) { reject(); return; }
+                    auto inner = eval(*u.operand);
+                    if (!inner) { reject(); return; }
+                    if (std::holds_alternative<UAdd>(u.op.v)) { out = *inner; return; }
+                    if (std::holds_alternative<USub>(u.op.v)) {
+                        ir::Value r = b.i64();
+                        std::uint32_t c = b.nb("ineg");
+                        ir::Instr in;
+                        in.op = ir::Op::IntNegOvf;
+                        in.args = {*inner};
+                        in.result = r;
+                        in.target = c;
+                        in.target_else = b.bail;
+                        b.emit(std::move(in));
+                        b.cur = c;
+                        out = r;
+                        return;
+                    }
+                    if (std::holds_alternative<Invert>(u.op.v)) {
+                        out = emit_bit(ir::Op::IntBitNot, *inner, {});
+                        return;
+                    }
+                    reject();
+                },
+                [&](const BinOp& bp) {
+                    if (!bp.left || !bp.right) { reject(); return; }
+                    auto L = eval(*bp.left);
+                    auto R = eval(*bp.right);
+                    if (!L || !R) { reject(); return; }
+                    ir::Op op = ir::Op::IntAddOvf;
+                    bool shift = false;
+                    bool bit = false;
+                    if (std::holds_alternative<Add>(bp.op.v)) op = ir::Op::IntAddOvf;
+                    else if (std::holds_alternative<Sub>(bp.op.v)) op = ir::Op::IntSubOvf;
+                    else if (std::holds_alternative<Mult>(bp.op.v)) op = ir::Op::IntMulOvf;
+                    else if (std::holds_alternative<BitAnd>(bp.op.v)) {
+                        op = ir::Op::IntAnd; bit = true;
+                    } else if (std::holds_alternative<BitOr>(bp.op.v)) {
+                        op = ir::Op::IntOr; bit = true;
+                    } else if (std::holds_alternative<BitXor>(bp.op.v)) {
+                        op = ir::Op::IntXor; bit = true;
+                    } else if (std::holds_alternative<LShift>(bp.op.v)) {
+                        op = ir::Op::IntLShift; shift = true;
+                    } else if (std::holds_alternative<RShift>(bp.op.v)) {
+                        op = ir::Op::IntRShift; shift = true;
+                    } else { reject(); return; }
+                    if (bit) out = emit_bit(op, *L, *R);
+                    else if (shift) out = emit_ovf(op, *L, *R);
+                    else out = emit_ovf(op, *L, *R);
+                },
+                [&](const Call& c) {
+                    if (!c.func || !c.keywords.empty()) { reject(); return; }
+                    for (const expr& arg : c.args)
+                        if (std::holds_alternative<Starred>(arg.v)) { reject(); return; }
+                    const Name* nm = std::get_if<Name>(&c.func->v);
+                    if (!nm || !is_self(nm->id)) { reject(); return; }
+                    if ((int)c.args.size() != (int)cur()->params.size()) {
+                        reject(); return;
+                    }
+                    std::vector<ir::Value> argv;
+                    for (const expr& arg : c.args) {
+                        auto v = eval(arg);
+                        if (!v) { reject(); return; }
+                        argv.push_back(*v);
+                    }
+                    for (const std::string& fv : free_names) {
+                        auto it = ep->find(fv);
+                        if (it == ep->end()) { reject(); return; }
+                        argv.push_back(it->second);
+                    }
+                    ir::Value r = b.i64();
+                    std::uint32_t cblk = b.nb("irc");
+                    ir::Instr in;
+                    in.op = ir::Op::IntRecur;
+                    in.args = std::move(argv);
+                    in.result = r;
+                    in.target = cblk;
+                    b.emit(std::move(in));
+                    b.cur = cblk;
+                    out = r;
+                },
+                [&](const Attribute&) { reject(); },
+                [&](const Await&) { reject(); },
+                [&](const BoolOp&) { reject(); },
+                [&](const Compare&) { reject(); },
+                [&](const Dict&) { reject(); },
+                [&](const DictComp&) { reject(); },
+                [&](const FormattedValue&) { reject(); },
+                [&](const GeneratorExp&) { reject(); },
+                [&](const IfExp&) { reject(); },
+                [&](const Interpolation&) { reject(); },
+                [&](const JoinedStr&) { reject(); },
+                [&](const Lambda&) { reject(); },
+                [&](const List&) { reject(); },
+                [&](const ListComp&) { reject(); },
+                [&](const NamedExpr&) { reject(); },
+                [&](const Set&) { reject(); },
+                [&](const SetComp&) { reject(); },
+                [&](const Slice&) { reject(); },
+                [&](const Starred&) { reject(); },
+                [&](const Subscript&) { reject(); },
+                [&](const TemplateStr&) { reject(); },
+                [&](const Tuple&) { reject(); },
+                [&](const Yield&) { reject(); },
+                [&](const YieldFrom&) { reject(); },
+            }, e.v);
+            if (b.failed || !out || !out->valid()) return std::nullopt;
+            return out;
+        };
+
+        eval_cond = [&](const expr& e) -> std::optional<ir::Value> {
+            if (b.failed) return std::nullopt;
+            if (const Compare* c = std::get_if<Compare>(&e.v)) {
+                if (!c->left || c->ops.size() != 1 || c->comparators.size() != 1)
+                    { reject(); return std::nullopt; }
+                int imm = cmp_imm(c->ops[0]);
+                if (imm < 0) { reject(); return std::nullopt; }
+                auto L = eval(*c->left);
+                auto R = eval(c->comparators[0]);
+                if (!L || !R) return std::nullopt;
+                ir::Value r = b.i32();
+                ir::Instr in;
+                in.op = ir::Op::IntCmp;
+                in.args = {*L, *R};
+                in.result = r;
+                in.imm = imm;
+                in.has_imm = true;
+                b.emit(std::move(in));
+                return r;
+            }
+            auto v = eval(e);
+            if (!v) return std::nullopt;
+            auto z = emit_c(0);
+            if (!z) return std::nullopt;
+            ir::Value r = b.i32();
+            ir::Instr in;
+            in.op = ir::Op::IntCmp;
+            in.args = {*v, *z};
+            in.result = r;
+            in.imm = 3;
+            in.has_imm = true;
+            b.emit(std::move(in));
+            return r;
+        };
+
+        auto merge_env = [&](const Env& lt, const Env& rt,
+                             std::uint32_t from_l, std::uint32_t from_r,
+                             std::uint32_t join) {
+            Env m;
+            for (const auto& kv : lt) {
+                auto it = rt.find(kv.first);
+                if (it == rt.end()) continue;
+                if (kv.second.id == it->second.id) {
+                    m[kv.first] = kv.second;
+                    continue;
+                }
+                ir::Value pv = b.i64();
+                ir::Instr phi;
+                phi.op = ir::Op::Phi;
+                phi.args = {kv.second, it->second};
+                phi.phi_blocks = {from_l, from_r};
+                phi.result = pv;
+                b.blocks[join].instrs.push_back(std::move(phi));
+                m[kv.first] = pv;
+            }
+            return m;
+        };
+
+        seq = [&](const std::vector<stmt>& body) -> Flow {
+            for (const stmt& s : body) {
+                if (b.failed) return Flow::Bad;
+                Flow f = one(s);
+                if (f == Flow::Bad) return Flow::Bad;
+                if (f == Flow::Always) return Flow::Always;
+            }
+            return b.failed ? Flow::Bad : Flow::Falls;
+        };
+
+        one = [&](const stmt& s) -> Flow {
+            if (b.failed) return Flow::Bad;
+            Flow flow = Flow::Falls;
+            std::visit(ov{
+                [&](const Pass&) {},
+                [&](const Expr& ex) {
+                    if (!ex.value || !eval(*ex.value)) reject();
+                },
+                [&](const Return& r) {
+                    if (!r.value) { reject(); flow = Flow::Bad; return; }
+                    auto v = eval(**r.value);
+                    if (!v) { flow = Flow::Bad; return; }
+                    ir::Instr in;
+                    in.op = ir::Op::ReturnInt;
+                    in.args = {*v};
+                    b.emit(std::move(in));
+                    flow = Flow::Always;
+                },
+                [&](const Assign& as) {
+                    if (as.targets.size() != 1 || !as.value) { reject(); return; }
+                    const Name* nm = std::get_if<Name>(&as.targets[0].v);
+                    if (!nm || !can_store(nm->id)) { reject(); return; }
+                    auto v = eval(*as.value);
+                    if (!v) return;
+                    (*ep)[nm->id] = *v;
+                },
+                [&](const AugAssign& ag) {
+                    if (!ag.target || !ag.value) { reject(); return; }
+                    const Name* nm = std::get_if<Name>(&ag.target->v);
+                    if (!nm || !can_store(nm->id)) { reject(); return; }
+                    auto it = ep->find(nm->id);
+                    if (it == ep->end()) { reject(); return; }
+                    ir::Value lhs = it->second;
+                    auto rhs = eval(*ag.value);
+                    if (!rhs) return;
+                    ir::Op op = ir::Op::IntAddOvf;
+                    bool bit = false;
+                    bool shift = false;
+                    if (std::holds_alternative<Add>(ag.op.v)) op = ir::Op::IntAddOvf;
+                    else if (std::holds_alternative<Sub>(ag.op.v)) op = ir::Op::IntSubOvf;
+                    else if (std::holds_alternative<Mult>(ag.op.v)) op = ir::Op::IntMulOvf;
+                    else if (std::holds_alternative<BitAnd>(ag.op.v)) {
+                        op = ir::Op::IntAnd; bit = true;
+                    } else if (std::holds_alternative<BitOr>(ag.op.v)) {
+                        op = ir::Op::IntOr; bit = true;
+                    } else if (std::holds_alternative<BitXor>(ag.op.v)) {
+                        op = ir::Op::IntXor; bit = true;
+                    } else if (std::holds_alternative<LShift>(ag.op.v)) {
+                        op = ir::Op::IntLShift; shift = true;
+                    } else if (std::holds_alternative<RShift>(ag.op.v)) {
+                        op = ir::Op::IntRShift; shift = true;
+                    } else { reject(); return; }
+                    ir::Value r = (bit ? emit_bit(op, lhs, *rhs)
+                                       : emit_ovf(op, lhs, *rhs));
+                    (void)shift;
+                    if (b.failed) return;
+                    (*ep)[nm->id] = r;
+                },
+                [&](const If& iff) {
+                    if (!iff.test) { reject(); flow = Flow::Bad; return; }
+                    std::uint32_t th = b.nb("ith");
+                    std::uint32_t el = b.nb("iel");
+                    std::uint32_t jn = b.nb("ij");
+                    auto cond = eval_cond(*iff.test);
+                    if (!cond) { flow = Flow::Bad; return; }
+                    ir::Instr br;
+                    br.op = ir::Op::CondBr;
+                    br.args = {*cond};
+                    br.target = th;
+                    br.target_else = el;
+                    b.emit(std::move(br));
+                    Env* parent = ep;
+                    Env et = *parent;
+                    ep = &et;
+                    b.cur = th;
+                    Flow ft = seq(iff.body);
+                    std::uint32_t from_t = b.cur;
+                    if (ft == Flow::Falls) br_to(jn);
+                    Env ee = *parent;
+                    ep = &ee;
+                    b.cur = el;
+                    Flow fe = seq(iff.orelse);
+                    std::uint32_t from_e = b.cur;
+                    if (fe == Flow::Falls) br_to(jn);
+                    ep = parent;
+                    if (ft == Flow::Bad || fe == Flow::Bad) {
+                        flow = Flow::Bad; return;
+                    }
+                    if (ft == Flow::Always && fe == Flow::Always) {
+                        if (b.blocks[jn].instrs.empty()) {
+                            ir::Instr dead;
+                            dead.op = ir::Op::IntBail;
+                            b.blocks[jn].instrs.push_back(dead);
+                        }
+                        flow = Flow::Always;
+                        return;
+                    }
+                    b.cur = jn;
+                    if (ft == Flow::Falls && fe == Flow::Falls)
+                        *parent = merge_env(et, ee, from_t, from_e, jn);
+                    else if (ft == Flow::Falls) *parent = std::move(et);
+                    else *parent = std::move(ee);
+                    flow = Flow::Falls;
+                },
+                [&](const While& wh) {
+                    if (!wh.test) { reject(); flow = Flow::Bad; return; }
+                    std::set<std::string> wr = all_writes(wh.body);
+                    std::vector<std::string> carried;
+                    for (const auto& kv : *ep)
+                        if (wr.count(kv.first)) carried.push_back(kv.first);
+                    std::uint32_t pre = b.cur;
+                    std::uint32_t head = b.nb("iwh");
+                    std::uint32_t bodyb = b.nb("iwb");
+                    std::uint32_t exitb = b.nb("iwx");
+                    std::uint32_t orelb = wh.orelse.empty() ? exitb : b.nb("iwo");
+                    br_to(head);
+                    b.cur = head;
+                    struct Slot { std::string name; std::size_t at; };
+                    std::vector<Slot> slots;
+                    for (const std::string& name : carried) {
+                        ir::Value pv = b.i64();
+                        ir::Instr phi;
+                        phi.op = ir::Op::Phi;
+                        phi.args = {(*ep)[name]};
+                        phi.phi_blocks = {pre};
+                        phi.result = pv;
+                        slots.push_back({name, b.blocks[head].instrs.size()});
+                        b.blocks[head].instrs.push_back(std::move(phi));
+                        (*ep)[name] = pv;
+                    }
+                    auto cond = eval_cond(*wh.test);
+                    if (!cond) { flow = Flow::Bad; return; }
+                    ir::Instr cbr;
+                    cbr.op = ir::Op::CondBr;
+                    cbr.args = {*cond};
+                    cbr.target = bodyb;
+                    cbr.target_else = orelb;
+                    b.emit(std::move(cbr));
+                    Env* parent = ep;
+                    Env body_env = *parent;
+                    ep = &body_env;
+                    b.cur = bodyb;
+                    Flow fb = seq(wh.body);
+                    ep = parent;
+                    if (fb == Flow::Bad) { flow = Flow::Bad; return; }
+                    if (fb == Flow::Falls) {
+                        std::uint32_t latch = b.cur;
+                        br_to(head);
+                        for (const Slot& sl : slots) {
+                            auto it = body_env.find(sl.name);
+                            if (it == body_env.end()) { reject(); flow = Flow::Bad; return; }
+                            ir::Instr& phi = b.blocks[head].instrs[sl.at];
+                            phi.args.push_back(it->second);
+                            phi.phi_blocks.push_back(latch);
+                        }
+                    }
+                    if (wh.orelse.empty()) {
+                        b.cur = exitb;
+                        flow = Flow::Falls;
+                        return;
+                    }
+                    Env eo = *parent;
+                    ep = &eo;
+                    b.cur = orelb;
+                    Flow fo = seq(wh.orelse);
+                    ep = parent;
+                    if (fo == Flow::Bad) { flow = Flow::Bad; return; }
+                    if (fo == Flow::Falls) {
+                        br_to(exitb);
+                        b.cur = exitb;
+                        *parent = std::move(eo);
+                        flow = Flow::Falls;
+                        return;
+                    }
+                    if (b.blocks[exitb].instrs.empty()) {
+                        ir::Instr dead;
+                        dead.op = ir::Op::IntBail;
+                        b.blocks[exitb].instrs.push_back(dead);
+                    }
+                    flow = Flow::Always;
+                },
+                [&](const AnnAssign&) { reject(); },
+                [&](const Assert&) { reject(); },
+                [&](const AsyncFor&) { reject(); },
+                [&](const AsyncFunctionDef&) { reject(); },
+                [&](const AsyncWith&) { reject(); },
+                [&](const Break&) { reject(); },
+                [&](const ClassDef&) { reject(); },
+                [&](const Continue&) { reject(); },
+                [&](const Delete&) { reject(); },
+                [&](const For&) { reject(); },
+                [&](const FunctionDef&) { reject(); },
+                [&](const Global&) { reject(); },
+                [&](const Import&) { reject(); },
+                [&](const ImportFrom&) { reject(); },
+                [&](const Match&) { reject(); },
+                [&](const Nonlocal&) { reject(); },
+                [&](const Raise&) { reject(); },
+                [&](const Try&) { reject(); },
+                [&](const TryStar&) { reject(); },
+                [&](const TypeAlias&) { reject(); },
+                [&](const With&) { reject(); },
+            }, s.v);
+            if (b.failed) return Flow::Bad;
+            return flow;
+        };
+
+        Flow top = seq(n.body);
+        if (b.failed || top != Flow::Always) return;
+        bool saw_ret = false;
+        for (const ir::Block& blk : b.blocks) {
+            if (blk.instrs.empty() || !ir::is_terminator(blk.instrs.back().op))
+                return;
+            for (std::size_t i = 0; i + 1 < blk.instrs.size(); ++i)
+                if (ir::is_terminator(blk.instrs[i].op)) return;
+            for (const ir::Instr& in : blk.instrs)
+                if (in.op == ir::Op::ReturnInt) saw_ret = true;
+        }
+        if (!saw_ret) return;
+        for (const ir::Instr& in : b.blocks[0].instrs)
+            if (in.op == ir::Op::Phi) return;
+
+        const std::uint32_t nb = (std::uint32_t)b.blocks.size();
+        std::vector<std::vector<std::uint32_t>> preds(nb);
+        for (std::uint32_t i = 0; i < nb; ++i) {
+            const ir::Instr& t = b.blocks[i].instrs.back();
+            auto add = [&](std::uint32_t d) {
+                if (d < nb) preds[d].push_back(i);
+            };
+            switch (t.op) {
+                case ir::Op::Br: add(t.target); break;
+                case ir::Op::CondBr:
+                    add(t.target); add(t.target_else); break;
+                case ir::Op::IntAddOvf:
+                case ir::Op::IntSubOvf:
+                case ir::Op::IntMulOvf:
+                case ir::Op::IntNegOvf:
+                case ir::Op::IntLShift:
+                case ir::Op::IntRShift:
+                case ir::Op::IntRecur:
+                    add(t.target);
+                    break;
+                default: break;
+            }
+        }
+        for (std::uint32_t i = 0; i < nb; ++i) {
+            for (const ir::Instr& in : b.blocks[i].instrs) {
+                if (in.op != ir::Op::Phi) continue;
+                if (in.phi_blocks.size() != in.args.size()) return;
+                std::vector<std::uint32_t> left = preds[i];
+                for (std::uint32_t p : in.phi_blocks) {
+                    auto it = std::find(left.begin(), left.end(), p);
+                    if (it == left.end()) return;
+                    left.erase(it);
+                }
+                if (!left.empty()) return;
+            }
+        }
+
+        cur()->int_direct = true;
+        cur()->int_free_idx = std::move(free_idx);
+        cur()->int_free = std::move(free_names);
+        cur()->int_arg_ids = std::move(arg_ids);
+        cur()->idirect = std::move(b.blocks);
+        int_fn_[n.name] = fn_idx_;
+    }
+
     bool want_float_ret(const FunctionDef& n, bool module_level,
                         int vararg_slot, int kwarg_slot) {
         if (!module_level || !n.decorator_list.empty() || !n.type_params.empty())
@@ -3419,24 +4101,98 @@ private:
         return (int)c.args.size() == (int)callee.params.size();
     }
 
+    // An i64 the caller already holds, or a float constant. Anything that
+    // would need a deopt (a slot load, a float local) is not an argument
+    // of the direct entry: the whole call stays boxed, and the argument
+    // expressions still run once on that path.
+    bool direct_arg(const expr& e, char kind, bool* is_const, std::int64_t* iconst,
+                    double* fconst, ir::Value* live) const {
+        *is_const = false;
+        if (kind == 'i') {
+            if (const Constant* c = std::get_if<Constant>(&e.v)) {
+                const ConstBigInt* i = std::get_if<ConstBigInt>(&c->value.v);
+                if (!i || !parse_i64(i->digits, iconst)) return false;
+                *is_const = true;
+                return true;
+            }
+            if (const Name* nm = std::get_if<Name>(&e.v)) {
+                auto lv = live_i64_.find(nm->id);
+                if (lv == live_i64_.end()) return false;
+                *live = lv->second;
+                return true;
+            }
+            return false;
+        }
+        if (kind == 'd') {
+            if (const Constant* c = std::get_if<Constant>(&e.v)) {
+                const ConstFloat* f = std::get_if<ConstFloat>(&c->value.v);
+                if (!f) return false;
+                *is_const = true;
+                *fconst = f->value;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
     bool emit_float_call(const Call& c, FVal* out, const SourceLoc& loc) {
         const Name* n = std::get_if<Name>(&c.func->v);
         if (!n) return false;
         auto it = float_fn_.find(n->id);
         if (it == float_fn_.end()) return false;
+        const std::int64_t callee_idx = static_cast<std::int64_t>(it->second);
+        bool callee_direct = false;
+        std::string spec;
+        if (it->second < mod_.functions.size()) {
+            const ir::Function& cf = mod_.functions[it->second];
+            callee_direct = cf.float_direct;
+            spec = cf.direct_params;
+        }
+        struct Pending {
+            bool is_const = false;
+            bool is_f64 = false;
+            std::int64_t iconst = 0;
+            double fconst = 0;
+            ir::Value live;
+        };
+        std::vector<Pending> pending;
+        bool use_direct = callee_direct && spec.size() == c.args.size();
+        if (use_direct) {
+            pending.resize(c.args.size());
+            for (std::size_t i = 0; i < c.args.size(); ++i) {
+                Pending& p = pending[i];
+                if (!direct_arg(c.args[i], spec[i], &p.is_const, &p.iconst,
+                                &p.fconst, &p.live)) {
+                    use_direct = false;
+                    break;
+                }
+                p.is_f64 = spec[i] == 'd';
+            }
+        }
         bool ok = true;
         ir::Value callee = lower_expr(*c.func, &ok);
         if (!ok || !callee.valid()) return false;
         std::vector<ir::Value> args;
         args.reserve(c.args.size());
-        for (const expr& a : c.args) {
-            ir::Value v = lower_expr(a, &ok);
-            if (!ok || !v.valid()) return false;
-            args.push_back(v);
+        if (use_direct) {
+            for (const Pending& p : pending) {
+                if (p.is_f64) args.push_back(emit_f64(p.fconst, loc));
+                else if (p.is_const) args.push_back(emit_i64(p.iconst, loc));
+                else args.push_back(p.live);
+            }
+        } else {
+            for (const expr& a : c.args) {
+                ir::Value v = lower_expr(a, &ok);
+                if (!ok || !v.valid()) return false;
+                args.push_back(v);
+            }
         }
         if (!owns(callee)) mark_owned(callee);
-        for (const ir::Value& a : args)
-            if (!owns(a)) mark_owned(a);
+        if (!use_direct) {
+            for (const ir::Value& a : args)
+                if (!owns(a)) mark_owned(a);
+        }
         if (cur()->float_locals.empty())
             cur()->float_locals.insert(".pyc.float.scratch");
 
@@ -3448,17 +4204,20 @@ private:
         std::uint32_t pad = make_landing_pad(loc);
         ir::Value dbl = cur()->fresh(ir::Type{ir::Type::Kind::Float64, {}});
         ir::Instr cf{ir::Op::CallFloat, {}, dbl, Ownership::NotAnObject,
-                     "", 0, 0, loc, pad};
+                     use_direct ? "direct" : "", 0, 0, loc, pad};
         cf.args.push_back(callee);
         for (const ir::Value& a : args) cf.args.push_back(a);
         cf.target = okb;
         cf.target_else = elseb;
-        cf.imm = static_cast<std::int64_t>(it->second);
+        cf.imm = callee_idx;
         cf.has_imm = true;
         emit(std::move(cf));
 
         auto drop_args = [&]() {
-            for (const ir::Value& a : args) emit_decref(a, loc);
+            // Direct arguments are i64 or double. The framed edge boxes
+            // them in codegen and drops those boxes itself.
+            if (!use_direct)
+                for (const ir::Value& a : args) emit_decref(a, loc);
             emit_decref(callee, loc);
         };
         set_block(okb);
@@ -3472,7 +4231,8 @@ private:
         // The call pad and both decref pads already copied the arg set.
         // Later pads must not free them again.
         forget(callee);
-        for (const ir::Value& a : args) forget(a);
+        if (!use_direct)
+            for (const ir::Value& a : args) forget(a);
         ir::Value held = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
         emit(ir::Instr{ir::Op::FloatHeld, {}, held, Ownership::Owned,
                        "", 0, 0, loc, std::nullopt});
@@ -3709,6 +4469,11 @@ private:
         emit(std::move(in));
     }
 
+    // Fixed unpack (`a, b = v`, and nested forms). A starred target stays on
+    // pyc_rt_unpack_ex. Otherwise the runtime loads an exact list or tuple
+    // by slot; every other iterable still goes through PySequence_Tuple.
+    // Arity text lives in the runtime. The references are loaded, and the
+    // source dropped, before any target is stored.
     bool unpack_into(const std::vector<expr>& targets, const ir::Value& v,
                      const SourceLoc& loc) {
         bool ok = true;
@@ -3719,7 +4484,6 @@ private:
                                           "assignment-target", loc);
                 star = (int)i;
             }
-        ir::Value tup;
         if (star >= 0) {
             // `a, *rest, b = v`: the star absorbs whatever the fixed positions
             // leave, so the split is a run-time decision.
@@ -3729,33 +4493,51 @@ private:
             ir::Value na = cur()->fresh(ir::Type{ir::Type::Kind::Bool, {}});
             emit_int_const(nb, before, loc);
             emit_int_const(na, after, loc);
-            tup = call_capi("pyc_rt_unpack_ex", {v, nb, na}, loc, &ok);
+            ir::Value tup = call_capi("pyc_rt_unpack_ex", {v, nb, na}, loc, &ok);
             if (!ok) return false;
-        } else {
-            tup = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
-            ir::Instr in{ir::Op::Unpack, {v}, tup, Ownership::Owned, "",
-                         0, 0, loc, make_landing_pad(loc)};
-            in.imm = (std::int64_t)targets.size();
-            in.has_imm = true;
-            emit(std::move(in));
+            mark_owned(tup);
+            if (owns(v)) release(v, loc);
+            for (std::size_t i = 0; i < targets.size(); ++i) {
+                ir::Value idx = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+                ir::Instr gi{ir::Op::ConstInt, {}, idx, Ownership::Owned,
+                             std::to_string(i), 0, 0, loc, std::nullopt};
+                emit(std::move(gi));
+                mark_owned(idx);
+                ir::Value item = call_capi("PyObject_GetItem", {tup, idx}, loc, &ok, {idx});
+                if (!ok) return false;
+                mark_owned(item);
+                // Recurses, so `(a, (b, c)) = ...` works by construction.
+                const expr* tgt = &targets[i];
+                if (const Starred* st = std::get_if<Starred>(&tgt->v)) tgt = &*st->value;
+                if (!store_target(*tgt, item, loc)) return false;
+            }
+            if (owns(tup)) release(tup, loc);
+            return true;
         }
-        mark_owned(tup);
-        if (owns(v)) release(v, loc);
+        ir::Value buf = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+        ir::Instr in{ir::Op::Unpack, {v}, buf, Ownership::NotAnObject, "",
+                     0, 0, loc, make_landing_pad(loc)};
+        in.imm = (std::int64_t)targets.size();
+        in.has_imm = true;
+        emit(std::move(in));
+        // Every slot is an owned SSA value before any store, so a later
+        // store's pad releases the ones not yet bound. Line 0: the unpack
+        // instruction already carries the statement location.
+        std::vector<ir::Value> items;
+        items.reserve(targets.size());
         for (std::size_t i = 0; i < targets.size(); ++i) {
-            ir::Value idx = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
-            ir::Instr gi{ir::Op::ConstInt, {}, idx, Ownership::Owned,
-                         std::to_string(i), 0, 0, loc, std::nullopt};
-            emit(std::move(gi));
-            mark_owned(idx);
-            ir::Value item = call_capi("PyObject_GetItem", {tup, idx}, loc, &ok, {idx});
-            if (!ok) return false;
+            ir::Value item = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+            ir::Instr ld{ir::Op::UnpackLoad, {buf}, item, Ownership::Owned,
+                         "", 0, 0, SourceLoc{}, std::nullopt};
+            ld.imm = (std::int64_t)i;
+            ld.has_imm = true;
+            emit(std::move(ld));
             mark_owned(item);
-            // Recurses, so `(a, (b, c)) = ...` works by construction.
-            const expr* tgt = &targets[i];
-            if (const Starred* st = std::get_if<Starred>(&tgt->v)) tgt = &*st->value;
-            if (!store_target(*tgt, item, loc)) return false;
+            items.push_back(item);
         }
-        if (owns(tup)) release(tup, loc);
+        if (owns(v)) release(v, loc);
+        for (std::size_t i = 0; i < targets.size(); ++i)
+            if (!store_target(targets[i], items[i], loc)) return false;
         return true;
     }
 
@@ -8362,6 +9144,192 @@ private:
         return false;
     }
 
+    // Names an int expression will load. A bare name is not one: call
+    // arguments and subscript bases stay objects, and a header IntLoad of
+    // a list parameter would abandon the i64 loop before the body runs.
+    void collect_i64_expr_names(const expr& e, std::set<std::string>* out) {
+        if (const Name* n = std::get_if<Name>(&e.v)) {
+            if (int_locals_.count(n->id) || live_i64_.count(n->id))
+                out->insert(n->id);
+            return;
+        }
+        if (const UnaryOp* u = std::get_if<UnaryOp>(&e.v)) {
+            if (u->operand) collect_i64_expr_names(*u->operand, out);
+            return;
+        }
+        if (const BinOp* b = std::get_if<BinOp>(&e.v)) {
+            if (b->left) collect_i64_expr_names(*b->left, out);
+            if (b->right) collect_i64_expr_names(*b->right, out);
+        }
+    }
+
+    void note_i64_expr(const expr& e, std::set<std::string>* out) {
+        if (std::holds_alternative<Lambda>(e.v)
+            || std::holds_alternative<ListComp>(e.v)
+            || std::holds_alternative<SetComp>(e.v)
+            || std::holds_alternative<DictComp>(e.v)
+            || std::holds_alternative<GeneratorExp>(e.v))
+            return;
+        if (is_int_expr(e)) {
+            if (!std::holds_alternative<Name>(e.v))
+                collect_i64_expr_names(e, out);
+            return;
+        }
+        if (const Compare* c = std::get_if<Compare>(&e.v)) {
+            if (can_int_compare(*c)) {
+                if (c->left) collect_i64_expr_names(*c->left, out);
+                for (const expr& v : c->comparators)
+                    collect_i64_expr_names(v, out);
+                return;
+            }
+        }
+        each_subexpr(e, [&](const expr& c) { note_i64_expr(c, out); });
+    }
+
+    void note_i64_stmts(const std::vector<stmt>& body, std::set<std::string>* out) {
+        for (const stmt& s : body) note_i64_stmt(s, out);
+    }
+
+    void note_i64_stmt(const stmt& s, std::set<std::string>* out) {
+        std::visit(ov{
+            [&](const Assign& n) {
+                if (n.value && n.targets.size() == 1) {
+                    const Name* nm = std::get_if<Name>(&n.targets[0].v);
+                    if (nm && int_locals_.count(nm->id) && is_int_expr(*n.value)) {
+                        collect_i64_expr_names(*n.value, out);
+                        return;
+                    }
+                }
+                for (const expr& t : n.targets) note_i64_expr(t, out);
+                if (n.value) note_i64_expr(*n.value, out);
+            },
+            [&](const AnnAssign& n) {
+                if (n.target) note_i64_expr(*n.target, out);
+                if (n.value && n.target) {
+                    const Name* nm = std::get_if<Name>(&n.target->v);
+                    if (nm && int_locals_.count(nm->id) && is_int_expr(**n.value)) {
+                        collect_i64_expr_names(**n.value, out);
+                        return;
+                    }
+                }
+                if (n.value) note_i64_expr(**n.value, out);
+            },
+            [&](const AugAssign& n) {
+                if (!n.target || !n.value) return;
+                const Name* nm = std::get_if<Name>(&n.target->v);
+                bool int_aug = nm && int_locals_.count(nm->id)
+                    && (std::holds_alternative<Add>(n.op.v)
+                        || std::holds_alternative<Sub>(n.op.v)
+                        || std::holds_alternative<Mult>(n.op.v))
+                    && is_int_expr(*n.value);
+                if (int_aug) {
+                    out->insert(nm->id);
+                    collect_i64_expr_names(*n.value, out);
+                    return;
+                }
+                note_i64_expr(*n.target, out);
+                note_i64_expr(*n.value, out);
+            },
+            [&](const For& n) {
+                if (n.target) note_i64_expr(*n.target, out);
+                if (n.iter) note_i64_expr(*n.iter, out);
+                note_i64_stmts(n.body, out);
+                note_i64_stmts(n.orelse, out);
+            },
+            [&](const AsyncFor& n) {
+                if (n.target) note_i64_expr(*n.target, out);
+                if (n.iter) note_i64_expr(*n.iter, out);
+                note_i64_stmts(n.body, out);
+                note_i64_stmts(n.orelse, out);
+            },
+            [&](const While& n) {
+                if (n.test) note_i64_expr(*n.test, out);
+                note_i64_stmts(n.body, out);
+                note_i64_stmts(n.orelse, out);
+            },
+            [&](const If& n) {
+                if (n.test) note_i64_expr(*n.test, out);
+                note_i64_stmts(n.body, out);
+                note_i64_stmts(n.orelse, out);
+            },
+            [&](const With& n) {
+                for (const withitem& w : n.items) {
+                    if (w.context_expr) note_i64_expr(*w.context_expr, out);
+                    if (w.optional_vars) note_i64_expr(**w.optional_vars, out);
+                }
+                note_i64_stmts(n.body, out);
+            },
+            [&](const AsyncWith& n) {
+                for (const withitem& w : n.items) {
+                    if (w.context_expr) note_i64_expr(*w.context_expr, out);
+                    if (w.optional_vars) note_i64_expr(**w.optional_vars, out);
+                }
+                note_i64_stmts(n.body, out);
+            },
+            [&](const Try& n) {
+                note_i64_stmts(n.body, out);
+                note_i64_stmts(n.orelse, out);
+                note_i64_stmts(n.finalbody, out);
+                for (const excepthandler& h : n.handlers) {
+                    const ExceptHandler* eh = std::get_if<ExceptHandler>(&h.v);
+                    if (!eh) continue;
+                    if (eh->type) note_i64_expr(**eh->type, out);
+                    note_i64_stmts(eh->body, out);
+                }
+            },
+            [&](const TryStar& n) {
+                note_i64_stmts(n.body, out);
+                note_i64_stmts(n.orelse, out);
+                note_i64_stmts(n.finalbody, out);
+                for (const excepthandler& h : n.handlers) {
+                    const ExceptHandler* eh = std::get_if<ExceptHandler>(&h.v);
+                    if (!eh) continue;
+                    if (eh->type) note_i64_expr(**eh->type, out);
+                    note_i64_stmts(eh->body, out);
+                }
+            },
+            [&](const Match& n) {
+                if (n.subject) note_i64_expr(*n.subject, out);
+                for (const match_case& c : n.cases) {
+                    if (c.guard) note_i64_expr(**c.guard, out);
+                    note_i64_stmts(c.body, out);
+                }
+            },
+            [&](const Expr& n) { if (n.value) note_i64_expr(*n.value, out); },
+            [&](const Return& n) { if (n.value) note_i64_expr(**n.value, out); },
+            [&](const Assert& n) {
+                if (n.test) note_i64_expr(*n.test, out);
+                if (n.msg) note_i64_expr(**n.msg, out);
+            },
+            [&](const Raise& n) {
+                if (n.exc) note_i64_expr(**n.exc, out);
+                if (n.cause) note_i64_expr(**n.cause, out);
+            },
+            [&](const Delete& n) {
+                for (const expr& t : n.targets) note_i64_expr(t, out);
+            },
+            [&](const FunctionDef&) {},
+            [&](const AsyncFunctionDef&) {},
+            [&](const ClassDef&) {},
+            [&](const Import&) {},
+            [&](const ImportFrom&) {},
+            [&](const Global&) {},
+            [&](const Nonlocal&) {},
+            [&](const Pass&) {},
+            [&](const Break&) {},
+            [&](const Continue&) {},
+            [&](const TypeAlias& n) {
+                if (n.value) note_i64_expr(*n.value, out);
+            },
+        }, s.v);
+    }
+
+    std::set<std::string> i64_operand_names(const std::vector<stmt>& body) {
+        std::set<std::string> out;
+        note_i64_stmts(body, &out);
+        return out;
+    }
+
     std::uint32_t prepare_i64_loop(const std::vector<stmt>& body,
                                    const SourceLoc& loc,
                                    const std::string& skip = {},
@@ -8375,10 +9343,12 @@ private:
         std::set<std::string> names = all_reads(body);
         std::set<std::string> writes = all_writes(body);
         writes.insert(extra_writes.begin(), extra_writes.end());
+        std::set<std::string> i64_ops = i64_operand_names(body);
         for (const std::string& name : names) {
             if (!int_locals_.count(name) || live_i64_.count(name)) continue;
             if (!skip.empty() && name == skip) continue;
             if (writes.count(name)) continue;
+            if (!i64_ops.count(name)) continue;
             auto it = locals_.find(name);
             if (it == locals_.end() || cells_.count(name)) continue;
             ir::Value iv = cur()->fresh(ir::Type{ir::Type::Kind::Int64, {}});
@@ -10350,6 +11320,36 @@ private:
             args.push_back(v);
         }
         if (!c.keywords.empty()) return lower_call_kw(c, fn, args, ok);
+        if (const Name* nm = std::get_if<Name>(&c.func->v)) {
+            auto iit = int_fn_.find(nm->id);
+            if (iit != int_fn_.end() && iit->second < mod_.functions.size()) {
+                const ir::Function& cf = mod_.functions[iit->second];
+                if (cf.int_direct
+                    && (int)c.args.size() == (int)cf.params.size()) {
+                    std::string csv;
+                    for (std::size_t i = 0; i < cf.int_free_idx.size(); ++i) {
+                        if (i) csv.push_back(',');
+                        csv += std::to_string(cf.int_free_idx[i]);
+                    }
+                    ir::Value out = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+                    std::vector<ir::Value> saved = args;
+                    ir::Instr call;
+                    call.op = ir::Op::CallInt;
+                    call.args = std::move(args);
+                    call.result = out;
+                    call.result_ownership = Ownership::Owned;
+                    call.text = std::move(csv);
+                    call.loc = c.loc;
+                    call.on_error = make_landing_pad(c.loc);
+                    call.imm = (std::int64_t)iit->second;
+                    call.has_imm = true;
+                    emit(std::move(call));
+                    for (const ir::Value& a : saved) if (owns(a)) release(a, c.loc);
+                    mark_owned(out);
+                    return out;
+                }
+            }
+        }
         ir::Value out = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
         std::vector<ir::Value> saved = args;
         emit(ir::Instr{ir::Op::CallObject, std::move(args), out,

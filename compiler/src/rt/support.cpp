@@ -3,6 +3,7 @@
 #define Py_BUILD_CORE 1
 #include "pyc/rt/support.hpp"
 #include "internal/pycore_interp.h"
+#include "internal/pycore_instruments.h"
 
 #include <marshal.h>      // PyMarshal_ReadObjectFromString
 #include <frameobject.h>   // PyFrame_New, for synthesised tracebacks
@@ -1485,6 +1486,115 @@ static int float_fail(const FloatFrame& rec) {
     return -1;
 }
 
+// Direct-entry result, read by the caller after @pyfN.direct returns.
+// The success path stores 1. A parked object is status 0. An exception
+// is status -1. The callable stash is borrowed for the raise/deopt edge.
+extern "C" __thread int pyc_float_direct_status = 0;
+extern "C" __thread PyObject* pyc_float_direct_obj = nullptr;
+static __thread PyObject* pyc_float_direct_fn = nullptr;
+
+// Quiet means the framed entry would observe nothing: no trace function,
+// no profile function, no in-progress trace, and no monitoring tool bit.
+// A default interpreter has every tools[] byte clear.
+static int float_trace_armed() {
+    PyThreadState* ts = PyThreadState_Get();
+    if (!ts || ts->tracing || ts->c_tracefunc || ts->c_profilefunc) return 1;
+    if (!ts->interp) return 1;
+    for (int i = 0; i < _PY_MONITORING_UNGROUPED_EVENTS; ++i)
+        if (ts->interp->monitors.tools[i]) return 1;
+    return 0;
+}
+
+// Same shape test as float_enter. Returns the bound record, or null when
+// this call must stay on the framed path. Never sets an exception.
+static Bound* float_direct_bound(PyObject* callable, void* expect_impl,
+                                 Py_ssize_t nargs) {
+    if (!callable || !PyFunction_Check(callable)) return nullptr;
+    Bound* b = bound_from_func(callable);
+    if (!b || !b->fimpl) return nullptr;
+    if (reinterpret_cast<void*>(b->fimpl) != expect_impl) return nullptr;
+    if (b->vararg >= 0 || b->kwarg >= 0 || b->nkwonly != 0 || b->nfree != 0)
+        return nullptr;
+    if (nargs != b->nargs) return nullptr;
+    return b;
+}
+
+// 1: quiet and counted. 0: refused, warmup unchanged, no exception.
+// An accept counts once, matching float_enter: old == kWarmupCalls installs
+// the vectorcall. A refusal does not fetch_add, so the following framed
+// enter or pyc_rt_call is the only counter.
+int pyc_rt_float_quiet(PyObject* callable, void* expect_impl, Py_ssize_t nargs) {
+    Bound* b = float_direct_bound(callable, expect_impl, nargs);
+    if (!b) return 0;
+    if (float_trace_armed()) return 0;
+    if (b->warmup_calls.load(std::memory_order_relaxed) < kWarmupCalls)
+        return 0;
+    uint32_t old = b->warmup_calls.fetch_add(1, std::memory_order_relaxed);
+    if (old == kWarmupCalls)
+        PyFunction_SetVectorcall(reinterpret_cast<PyFunctionObject*>(callable),
+                                 func_vectorcall);
+    pyc_float_direct_fn = callable;
+    return 1;
+}
+
+// Frame for a direct call that must raise or deopt. The arguments are the
+// values the direct entry already evaluated. No warmup check and no second
+// fetch_add: quiet counted this call when it accepted.
+int pyc_rt_float_reenter(PyObject** args, Py_ssize_t nargs, void** frame_out) {
+    if (frame_out) *frame_out = nullptr;
+    PyObject* callable = pyc_float_direct_fn;
+    if (!callable || !PyFunction_Check(callable)) {
+        PyErr_SetString(PyExc_SystemError, "pyc float direct has no callable");
+        return -1;
+    }
+    Bound* b = bound_from_func(callable);
+    if (!b || !b->fimpl) {
+        PyErr_SetString(PyExc_SystemError, "pyc float direct has no entry");
+        return -1;
+    }
+    if (nargs != b->nargs || (nargs > 0 && !args)) {
+        PyErr_SetString(PyExc_SystemError, "pyc float direct arity");
+        return -1;
+    }
+    PyObject* arg0 = (nargs > 0) ? args[0] : nullptr;
+    int armed = pyc_rt_profile_ccall(callable, arg0);
+    if (armed < 0) return -1;
+
+    PyObject* g = PyFunction_GET_GLOBALS(callable);
+    if (!g) g = globals_dict();
+    auto* co = reinterpret_cast<PyCodeObject*>(PyFunction_GET_CODE(callable));
+    if (!g || !co) {
+        PyErr_SetString(PyExc_SystemError, "pyc function has no code or globals");
+        if (armed > 0) pyc_rt_profile_craise(callable, arg0);
+        return -1;
+    }
+    void* fr = pyc_rt_interp_enter(co, g, nullptr, callable);
+    if (!fr) {
+        if (armed > 0) pyc_rt_profile_craise(callable, arg0);
+        return -1;
+    }
+    FloatFrame rec;
+    rec.frame = fr;
+    rec.prev_tls = tls_frame_locals;
+    rec.prev_names = tls_frame_names;
+    rec.prev_n = tls_frame_nnames;
+    rec.recursive = 0;
+    rec.ccall_armed = armed;
+    rec.callable = callable;
+    rec.arg0 = arg0;
+    tls_frame_locals = nullptr;
+    tls_frame_names = b->argnames;
+    tls_frame_nnames = b->nlocals;
+    for (Py_ssize_t i = 0; i < nargs; ++i)
+        pyc_rt_store_local(fr, static_cast<int>(i), args[i]);
+    if (Py_EnterRecursiveCall("")) return float_fail(rec);
+    rec.recursive = 1;
+    if (pyc_rt_profile_enter(fr) < 0) return float_fail(rec);
+    g_float_frames.push_back(rec);
+    if (frame_out) *frame_out = fr;
+    return 1;
+}
+
 // 1: frame is bound, caller invokes `expect_impl` and then float_leave.
 // 0: not taken (warmup, shape, or a different callable). No exception.
 // -1: an exception is set. The caller must not also run the object call.
@@ -1624,6 +1734,291 @@ int pyc_rt_float_leave(void* frame, double value, PyObject** out_obj) {
         pyc_rt_profile_creturn(rec.callable, rec.arg0) < 0)
         return -1;
     return 1;
+}
+
+// C15. Separate from the float TLS: a direct integer call and a direct
+// float call can both be live on one thread, and neither may clobber the
+// other. The callable stash is the function quiet accepted. Nested
+// reentry saves and restores it.
+extern "C" __thread int pyc_int_direct_status = 0;
+extern "C" __thread PyObject* pyc_int_direct_obj = nullptr;
+static __thread PyObject* pyc_int_direct_fn = nullptr;
+
+struct IntFrame {
+    void* frame;
+    PyObject* prev_tls;
+    const char* const* prev_names;
+    int prev_n;
+    int recursive;
+    int ccall_armed;
+    PyObject* callable;
+    PyObject* arg0;
+    PyObject* saved_fn;
+};
+static thread_local std::vector<IntFrame> g_int_frames;
+
+static Bound* int_direct_bound(PyObject* callable, void* expect_impl,
+                               Py_ssize_t nargs) {
+    if (!callable || !PyFunction_Check(callable)) return nullptr;
+    Bound* b = bound_from_func(callable);
+    if (!b || !b->impl) return nullptr;
+    if (reinterpret_cast<void*>(b->impl) != expect_impl) return nullptr;
+    if (b->vararg >= 0 || b->kwarg >= 0 || b->nkwonly != 0) return nullptr;
+    if (nargs != b->nargs) return nullptr;
+    return b;
+}
+
+// 1: quiet and counted. 0: refused, warmup unchanged, no exception.
+// nfree may be non-zero. Identity is the framed entry, not a float body.
+int pyc_rt_int_quiet(PyObject* callable, void* expect_impl, Py_ssize_t nargs) {
+    Bound* b = int_direct_bound(callable, expect_impl, nargs);
+    if (!b) return 0;
+    if (float_trace_armed()) return 0;
+    if (b->warmup_calls.load(std::memory_order_relaxed) < kWarmupCalls)
+        return 0;
+    uint32_t old = b->warmup_calls.fetch_add(1, std::memory_order_relaxed);
+    if (old == kWarmupCalls)
+        PyFunction_SetVectorcall(reinterpret_cast<PyFunctionObject*>(callable),
+                                 func_vectorcall);
+    pyc_int_direct_fn = callable;
+    return 1;
+}
+
+int pyc_rt_closure_i64(PyObject* fn, int index, int64_t* out) {
+    if (!fn || !out || index < 0 || !PyFunction_Check(fn)) return 0;
+    PyObject* clo = PyFunction_GET_CLOSURE(fn);
+    if (!clo || !PyTuple_Check(clo) || index >= (int)PyTuple_GET_SIZE(clo))
+        return 0;
+    PyObject* cell = PyTuple_GET_ITEM(clo, index);
+    if (!cell || !PyCell_Check(cell)) return 0;
+    return pyc_rt_unbox_int(PyCell_GET(cell), out);
+}
+
+// 1 only when the Python depth was positive and the C stack check passed.
+// A C-stack error is cleared so the framed reentry raises it with a frame.
+// The counter is unchanged on 0.
+int pyc_rt_int_depth_enter(void) {
+    PyThreadState* ts = PyThreadState_Get();
+    if (!ts || ts->py_recursion_remaining <= 0) return 0;
+    if (Py_EnterRecursiveCall("")) {
+        PyErr_Clear();
+        return 0;
+    }
+    ts->py_recursion_remaining--;
+    return 1;
+}
+
+void pyc_rt_int_depth_leave(void) {
+    PyThreadState* ts = PyThreadState_Get();
+    if (ts) ts->py_recursion_remaining++;
+    Py_LeaveRecursiveCall();
+}
+
+static void int_restore_tls(const IntFrame& rec) {
+    tls_frame_locals = rec.prev_tls;
+    tls_frame_names = rec.prev_names;
+    tls_frame_nnames = rec.prev_n;
+    pyc_int_direct_fn = rec.saved_fn;
+}
+
+static int int_install_closure(void* fr, Bound* b, PyObject* callable) {
+    if (b->nfree <= 0) return 0;
+    PyObject* closure = PyFunction_GET_CLOSURE(callable);
+    if (!closure || !PyTuple_Check(closure) ||
+        PyTuple_GET_SIZE(closure) < b->nfree) {
+        PyErr_SetString(PyExc_SystemError, "pyc function has no closure");
+        return -1;
+    }
+    for (int i = 0; i < b->nfree; ++i) {
+        PyObject* cell = PyTuple_GET_ITEM(closure, i);
+        pyc_rt_store_local(fr, b->nlocals - b->nfree + i, cell);
+    }
+    return 0;
+}
+
+// Pop a frame that was entered but not yet pushed, or that leave is
+// tearing down. `pushed` is false when the record is still local.
+static int int_fail(const IntFrame& rec, bool pushed) {
+    if (pushed && !g_int_frames.empty()) g_int_frames.pop_back();
+    if (rec.recursive) Py_LeaveRecursiveCall();
+    int_restore_tls(rec);
+    pyc_rt_interp_leave(rec.frame);
+    if (rec.ccall_armed > 0)
+        pyc_rt_profile_craise(rec.callable, rec.arg0);
+    return -1;
+}
+
+// Python recursion is already exhausted. Push a frame only long enough to
+// name this function on the traceback, then pop it. The body does not run:
+// `if n == 0: return 0` at the limit would otherwise return 0.
+static int int_hit_recursion(PyObject* callable, Bound* b, PyObject** args,
+                             Py_ssize_t nargs, int armed, PyObject* arg0) {
+    PyThreadState* ts = PyThreadState_Get();
+    if (!ts) {
+        PyErr_SetString(PyExc_SystemError, "pyc int direct has no thread");
+        if (armed > 0) pyc_rt_profile_craise(callable, arg0);
+        return -1;
+    }
+    int saved = ts->py_recursion_remaining;
+    ts->py_recursion_remaining = 1;
+    PyObject* g = PyFunction_GET_GLOBALS(callable);
+    if (!g) g = globals_dict();
+    auto* co = reinterpret_cast<PyCodeObject*>(PyFunction_GET_CODE(callable));
+    if (!g || !co) {
+        ts->py_recursion_remaining = saved;
+        PyErr_SetString(PyExc_SystemError, "pyc function has no code or globals");
+        if (armed > 0) pyc_rt_profile_craise(callable, arg0);
+        return -1;
+    }
+    IntFrame rec;
+    rec.frame = nullptr;
+    rec.prev_tls = tls_frame_locals;
+    rec.prev_names = tls_frame_names;
+    rec.prev_n = tls_frame_nnames;
+    rec.recursive = 0;
+    rec.ccall_armed = armed;
+    rec.callable = callable;
+    rec.arg0 = arg0;
+    rec.saved_fn = pyc_int_direct_fn;
+    void* fr = pyc_rt_interp_enter(co, g, nullptr, callable);
+    if (!fr) {
+        ts->py_recursion_remaining = saved;
+        int_restore_tls(rec);
+        if (armed > 0) pyc_rt_profile_craise(callable, arg0);
+        return -1;
+    }
+    rec.frame = fr;
+    tls_frame_locals = nullptr;
+    tls_frame_names = b->argnames;
+    tls_frame_nnames = b->nlocals;
+    for (Py_ssize_t i = 0; i < nargs; ++i)
+        pyc_rt_store_local(fr, static_cast<int>(i), args[i]);
+    if (int_install_closure(fr, b, callable) < 0) {
+        pyc_rt_traceback_here();
+        int_restore_tls(rec);
+        pyc_rt_interp_leave(fr);
+        ts->py_recursion_remaining = saved;
+        if (armed > 0) pyc_rt_profile_craise(callable, arg0);
+        return -1;
+    }
+    PyErr_SetString(PyExc_RecursionError, "maximum recursion depth exceeded");
+    pyc_rt_traceback_here();
+    int_restore_tls(rec);
+    pyc_rt_interp_leave(fr);
+    ts->py_recursion_remaining = saved;
+    if (armed > 0) pyc_rt_profile_craise(callable, arg0);
+    return -1;
+}
+
+int pyc_rt_int_reenter(PyObject** args, Py_ssize_t nargs, void** frame_out) {
+    if (frame_out) *frame_out = nullptr;
+    PyObject* callable = pyc_int_direct_fn;
+    if (!callable || !PyFunction_Check(callable)) {
+        PyErr_SetString(PyExc_SystemError, "pyc int direct has no callable");
+        return -1;
+    }
+    Bound* b = bound_from_func(callable);
+    if (!b || !b->impl) {
+        PyErr_SetString(PyExc_SystemError, "pyc int direct has no entry");
+        return -1;
+    }
+    if (nargs != b->nargs || (nargs > 0 && !args)) {
+        PyErr_SetString(PyExc_SystemError, "pyc int direct arity");
+        return -1;
+    }
+    PyObject* arg0 = (nargs > 0) ? args[0] : nullptr;
+    int armed = pyc_rt_profile_ccall(callable, arg0);
+    if (armed < 0) return -1;
+
+    PyThreadState* ts = PyThreadState_Get();
+    if (ts && ts->py_recursion_remaining <= 0)
+        return int_hit_recursion(callable, b, args, nargs, armed, arg0);
+
+    PyObject* g = PyFunction_GET_GLOBALS(callable);
+    if (!g) g = globals_dict();
+    auto* co = reinterpret_cast<PyCodeObject*>(PyFunction_GET_CODE(callable));
+    if (!g || !co) {
+        PyErr_SetString(PyExc_SystemError, "pyc function has no code or globals");
+        if (armed > 0) pyc_rt_profile_craise(callable, arg0);
+        return -1;
+    }
+    void* fr = pyc_rt_interp_enter(co, g, nullptr, callable);
+    if (!fr) {
+        if (armed > 0) pyc_rt_profile_craise(callable, arg0);
+        return -1;
+    }
+    IntFrame rec;
+    rec.frame = fr;
+    rec.prev_tls = tls_frame_locals;
+    rec.prev_names = tls_frame_names;
+    rec.prev_n = tls_frame_nnames;
+    rec.recursive = 0;
+    rec.ccall_armed = armed;
+    rec.callable = callable;
+    rec.arg0 = arg0;
+    rec.saved_fn = pyc_int_direct_fn;
+    tls_frame_locals = nullptr;
+    tls_frame_names = b->argnames;
+    tls_frame_nnames = b->nlocals;
+    for (Py_ssize_t i = 0; i < nargs; ++i)
+        pyc_rt_store_local(fr, static_cast<int>(i), args[i]);
+    if (int_install_closure(fr, b, callable) < 0) return int_fail(rec, false);
+    if (Py_EnterRecursiveCall("")) {
+        pyc_rt_traceback_here();
+        return int_fail(rec, false);
+    }
+    rec.recursive = 1;
+    if (pyc_rt_profile_enter(fr) < 0) return int_fail(rec, false);
+    g_int_frames.push_back(rec);
+    if (frame_out) *frame_out = fr;
+    return 1;
+}
+
+PyObject* pyc_rt_int_leave(void* frame, PyObject* result) {
+    (void)frame;
+    if (g_int_frames.empty()) {
+        Py_XDECREF(result);
+        if (!PyErr_Occurred())
+            PyErr_SetString(PyExc_SystemError, "pyc int leave without a frame");
+        return nullptr;
+    }
+    IntFrame rec = g_int_frames.back();
+    g_int_frames.pop_back();
+    if (PyErr_Occurred() || !result) {
+        Py_XDECREF(result);
+        if (pyc_rt_profile_return(rec.frame, nullptr) < 0) {
+            if (rec.recursive) Py_LeaveRecursiveCall();
+            int_restore_tls(rec);
+            pyc_rt_interp_leave(rec.frame);
+            if (rec.ccall_armed > 0)
+                pyc_rt_profile_craise(rec.callable, rec.arg0);
+            return nullptr;
+        }
+        if (rec.recursive) Py_LeaveRecursiveCall();
+        int_restore_tls(rec);
+        pyc_rt_interp_leave(rec.frame);
+        if (rec.ccall_armed > 0)
+            pyc_rt_profile_craise(rec.callable, rec.arg0);
+        return nullptr;
+    }
+    if (pyc_rt_profile_return(rec.frame, result) < 0) {
+        Py_DECREF(result);
+        if (rec.recursive) Py_LeaveRecursiveCall();
+        int_restore_tls(rec);
+        pyc_rt_interp_leave(rec.frame);
+        if (rec.ccall_armed > 0)
+            pyc_rt_profile_craise(rec.callable, rec.arg0);
+        return nullptr;
+    }
+    if (rec.recursive) Py_LeaveRecursiveCall();
+    int_restore_tls(rec);
+    pyc_rt_interp_leave(rec.frame);
+    if (rec.ccall_armed > 0 &&
+        pyc_rt_profile_creturn(rec.callable, rec.arg0) < 0) {
+        Py_DECREF(result);
+        return nullptr;
+    }
+    return result;
 }
 
 PyObject* pyc_rt_invoke_code(PyObject* code, void* frame) {
@@ -2433,9 +2828,20 @@ extern "C" int pyc_rt_raise(PyObject* exc) {
     return -1;
 }
 
-extern "C" PyObject* pyc_rt_unpack(PyObject* value, Py_ssize_t n) {
-    PyObject* t = PySequence_Tuple(value);      // works for any iterable
-    if (!t) {
+// CPython 3.14 includes the actual count; older versions did not. The
+// wording is observable, and the differential harness flagged the omission
+// as a P0 -- nothing else would have caught it.
+static void unpack_arity_error(Py_ssize_t n, Py_ssize_t got) {
+    if (got < n)
+        PyErr_Format(PyExc_ValueError,
+                     "not enough values to unpack (expected %zd, got %zd)", n, got);
+    else
+        PyErr_Format(PyExc_ValueError,
+                     "too many values to unpack (expected %zd, got %zd)", n, got);
+}
+
+extern "C" PyObject* pyc_rt_unpack_seq(PyObject* value, PyObject* seq, Py_ssize_t n) {
+    if (!seq) {
         if (PyErr_ExceptionMatches(PyExc_TypeError)) {
             PyErr_Clear();
             PyErr_Format(PyExc_TypeError, "cannot unpack non-iterable %s object",
@@ -2443,23 +2849,55 @@ extern "C" PyObject* pyc_rt_unpack(PyObject* value, Py_ssize_t n) {
         }
         return nullptr;
     }
-    Py_ssize_t got = PyTuple_GET_SIZE(t);
-    if (got < n) {
-        PyErr_Format(PyExc_ValueError,
-                     "not enough values to unpack (expected %zd, got %zd)", n, got);
-        Py_DECREF(t);
+    // PySequence_Tuple returns an exact tuple, so GET_SIZE is safe.
+    Py_ssize_t got = PyTuple_GET_SIZE(seq);
+    if (got != n) {
+        unpack_arity_error(n, got);
+        Py_DECREF(seq);
         return nullptr;
     }
-    if (got > n) {
-        // CPython 3.14 includes the actual count here; older versions did not.
-        // The wording is observable, and the differential harness flagged the
-        // omission as a P0 -- nothing else would have caught it.
-        PyErr_Format(PyExc_ValueError,
-                     "too many values to unpack (expected %zd, got %zd)", n, got);
-        Py_DECREF(t);
-        return nullptr;
+    return seq;
+}
+
+extern "C" PyObject* pyc_rt_unpack(PyObject* value, Py_ssize_t n) {
+    return pyc_rt_unpack_seq(value, PySequence_Tuple(value), n);
+}
+
+extern "C" int pyc_rt_unpack_exact(PyObject* value, Py_ssize_t n, PyObject** out) {
+    // CheckExact, not Check: a subclass must keep its __iter__. Null is a
+    // miss so the sequence path can raise, and so Py_TYPE is not applied
+    // to a null. Size is checked before any incref, so a mismatch leaves
+    // `out` untouched and allocates nothing.
+    if (!value) return 0;
+    if (PyList_CheckExact(value)) {
+        Py_ssize_t got = PyList_GET_SIZE(value);
+        if (got != n) {
+            unpack_arity_error(n, got);
+            return -1;
+        }
+        if (n > 0 && !out) {
+            PyErr_SetString(PyExc_SystemError, "pyc_rt_unpack_exact: null buffer");
+            return -1;
+        }
+        for (Py_ssize_t i = 0; i < n; ++i)
+            out[i] = Py_NewRef(PyList_GET_ITEM(value, i));
+        return 1;
     }
-    return t;
+    if (PyTuple_CheckExact(value)) {
+        Py_ssize_t got = PyTuple_GET_SIZE(value);
+        if (got != n) {
+            unpack_arity_error(n, got);
+            return -1;
+        }
+        if (n > 0 && !out) {
+            PyErr_SetString(PyExc_SystemError, "pyc_rt_unpack_exact: null buffer");
+            return -1;
+        }
+        for (Py_ssize_t i = 0; i < n; ++i)
+            out[i] = Py_NewRef(PyTuple_GET_ITEM(value, i));
+        return 1;
+    }
+    return 0;
 }
 
 extern "C" PyObject* pyc_rt_bind_method(PyObject* v) {
