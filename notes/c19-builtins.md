@@ -82,9 +82,11 @@ the load-bearing eval path), `frame_builtins`, and the new
 ### Builtins-cleanliness probe (`/tmp/opencode/c19/probe_builtins.py`)
 
 Under pyc: `hasattr(builtins, "__pyc_eval__")` is **False**; `sorted(dir(builtins))`
-and its count are **byte-identical to the oracle**; a module-level
-`from builtins import *` pulls in **no** pyc-specific names (`star_extra: []`).
-All three compared pyc-vs-oracle and match.
+and its count (159) are **byte-identical to the oracle**; a module-level
+`from builtins import *` pulls in **no** pyc-specific names. The only
+`star_extra` entry is `__builtins__`, an `exec`-injected module attribute
+that the oracle shows identically — `__pyc_eval__` is absent on both sides.
+Probe stdout is byte-identical pyc-vs-oracle.
 
 ## The fix
 
