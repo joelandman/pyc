@@ -1307,7 +1307,11 @@ private:
                     emit_float_load_boxed(in);
                     break;
                 }
-                observe();
+                // A boxed local carries no unboxed state, so its own frame
+                // slot is never stale, and pyc_rt_load_local reads only this
+                // slot. Dirty int/float locals are NOT published here: they
+                // publish at the real observation points (return, loc slow
+                // path / tracing, calls). See notes/p2-design.md.
                 need("declare ptr @pyc_rt_load_local(ptr, i32, ptr)");
                 o_ << "  " << v(*in.result) << " = call ptr @pyc_rt_load_local(ptr %frame, i32 "
                    << in.target << ", ptr " << cstr(in.text) << ")\n";
@@ -1333,7 +1337,10 @@ private:
                     emit_float_store_boxed(in);
                     break;
                 }
-                observe();
+                // See LoadLocal: a boxed local's own frame slot is never
+                // stale and pyc_rt_store_local writes only this slot (plus
+                // this slot's tls_frame_locals entry). Dirty int/float
+                // locals publish at the real observation points, not here.
                 need("declare void @pyc_rt_store_local(ptr, i32, ptr)");
                 o_ << "  call void @pyc_rt_store_local(ptr %frame, i32 " << in.target
                    << ", ptr " << v(in.args[0]) << ")\n";
