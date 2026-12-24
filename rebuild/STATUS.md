@@ -30,6 +30,37 @@ measurement + re-baseline): [NATIVE_PATH_FINDING.md](NATIVE_PATH_FINDING.md),
 [PERF_PLAN.md](PERF_PLAN.md). The re-baseline is P3 there; the table
 above stays the committed baseline until it lands.
 
+## 2026-12-24 — P2b+P2d integrated; bar re-measured 1.482×; I6 375/389, attributable delta 0
+
+Integrated on `devel` (`9ee43a4`): P2b (float params may be unboxed
+candidates; `scope.cpp`/`lower.cpp`, entry init mirrors C11) and P2d
+(`sys.monitoring` LINE events now fire from native code;
+`rt/frame.cpp` only; firing rule in `notes/p2d-firing-rule.md`).
+
+- **Bar (s_float native probe), re-measured on a quiet machine at the
+  integrated tree: 1.482×** — pyc 0.3281s vs oracle 0.4862s, median
+  of 7, scrubbed env, output byte-identical. The native loop is at
+  ~912 instructions/iteration vs the oracle's specialized eval loop
+  at 847 (P2b, call-scaling method). The P1 dispatch-flip gate is
+  met.
+- **I6 on the integrated tree: 375/389 (96.40%)** vs the recorded
+  376/389. Both "now fails" are explained and the attributable delta
+  of P2b+P2d is **0**: `test_argparse` = compile timeout under 32-job
+  load (re-run single-case 2026-12-24: ok, byte-identical);
+  `test_xpickle` = pre-existing at branch start (P2d proved it on
+  `d2538f0`: `__pyc_eval__` builtins AttributeError; the baseline
+  predates the P2-era mainline changes). `test_fork1` flipped
+  ORACLE_UNSTABLE→pass (noise). The committed baseline is stale; a
+  refresh needs `accept` + a user decision. The `test_xpickle`
+  breakage is proposed as a follow-up correctness slice.
+- P2b surfaced a **float object-identity divergence** (`readfirst(a)
+  is a`: oracle True, pyc False) — a pre-existing class since C8's
+  float unboxing; values are always correct; corpus and all
+  observation routes green. Decision pending: document /
+  box-once-cache fix / static `is`-exclusion guard.
+- P2c (loc machinery — the dominant residual per-iteration cost) is
+  in progress on `p2c-loc`.
+
 ## 2026-11-18 — re-enabled the `sum` genexpr fusion; corrected, ~1.0x (1.18x needs unboxing)
 
 The single-clause, non-async `sum(<genexpr>)` dispatch (`try_lower_fused_genexp`
