@@ -143,8 +143,16 @@ per-iteration explosion. The renderer now collapses identical
 (file, line, col, message) warnings to one (`pyc_lower_main.cpp`), so a line
 warns once however many times its body is lowered.
 
-Corpus warning noise: **0 warnings across 1044 programs**
-(`verify/corpus/{language,boundary,concurrency,programs}`, counted by
-compiling each with `--emit-llvm`). Float `is`/`id()` is essentially absent
-from the corpus (`is None` is excluded by design), so the warning is silent on
-the suite and the dedup changes no corpus output.
+Corpus warning noise: **0 warnings across all 1160 corpus programs**
+(`verify/corpus/{language,boundary,concurrency,programs}` = 1044, plus
+`{realapp,stress,known-gaps}` = 116; counted by compiling each with
+`--emit-llvm`). Float `is`/`id()` is essentially absent from the corpus
+(`is None` is excluded by design), so the warning is silent on the suite and
+the dedup changes no corpus output.
+
+Warning/error interaction: the render loop in `lower_envelope` runs before
+the `if (!ok)` early return, so warnings reach stderr on the failure path
+too (parse failures return before lowering, where no C18 warning exists).
+The two `STDERR_DIFFERS` in `make -C verify fast` are the pre-existing
+volatile-text collapses (harness_tmpdir 12, heap_address 1), flagged
+no-impactful by the harness -- not C18 warning output (corpus is 0-warning).
