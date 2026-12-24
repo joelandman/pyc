@@ -42,7 +42,10 @@ candidates; `scope.cpp`/`lower.cpp`, entry init mirrors C11) and P2d
   of 7, scrubbed env, output byte-identical. The native loop is at
   ~912 instructions/iteration vs the oracle's specialized eval loop
   at 847 (P2b, call-scaling method). The P1 dispatch-flip gate is
-  met.
+  met. After the P2c integration (`42eea1e`) the same protocol
+  re-measures **1.675×** (pyc 0.2929s vs oracle 0.4906s, shared
+  host, load ~4.7); the native loop is at 818.7 instructions per
+  iteration — below the oracle's 847.
 - **I6 on the integrated tree: 375/389 (96.40%)** vs the recorded
   376/389. Both "now fails" are explained and the attributable delta
   of P2b+P2d is **0**: `test_argparse` = compile timeout under 32-job
@@ -58,8 +61,18 @@ candidates; `scope.cpp`/`lower.cpp`, entry init mirrors C11) and P2d
   float unboxing; values are always correct; corpus and all
   observation routes green. Decision pending: document /
   box-once-cache fix / static `is`-exclusion guard.
-- P2c (loc machinery — the dominant residual per-iteration cost) is
-  in progress on `p2c-loc`.
+- **P2c (loc machinery) integrated** (`42eea1e`): the per-site loc
+  fast path hoisted its two loop-invariant values — the frame-
+  selection phi and the code base — into bb0 for function bodies;
+  the three observation checks (unit cache, `tstate`, `c_tracefunc`)
+  stay per-instruction for mid-loop tracer/monitoring soundness
+  (`notes/p2c-loc-hoist.md`). s_float 911.7 → 818.7 instr/iter;
+  ratio 1.46 → 1.68× paired same-load. Secondary shapes all
+  improved, none regressed: s_i64 4.88 → 5.18×, s_obj 0.624 →
+  0.842×, s_unpack 0.431 → 0.546×, s_call 0.396 → 0.490×. Gates
+  green: obs_* 5/5, P2d parity (mon_line 12018/12018 et al.),
+  mid-loop registration probes at exact oracle parity, TRACING
+  corpus, `verify fast` 914/914, nbody -O2 compile 49.5s.
 
 ## 2026-11-18 — re-enabled the `sum` genexpr fusion; corrected, ~1.0x (1.18x needs unboxing)
 
