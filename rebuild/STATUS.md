@@ -59,8 +59,10 @@ candidates; `scope.cpp`/`lower.cpp`, entry init mirrors C11) and P2d
 - P2b surfaced a **float object-identity divergence** (`readfirst(a)
   is a`: oracle True, pyc False) — a pre-existing class since C8's
   float unboxing; values are always correct; corpus and all
-  observation routes green. Decision pending: document /
-  box-once-cache fix / static `is`-exclusion guard.
+  observation routes green. Decision (2026-12-24): option 2 —
+  box-once-and-cache — plus a compile warning on the identity-
+  observable shape (`is`/`is not`/`id()` on a float candidate,
+  excluding `is None`). Ticketed as C18; agent on `c18-ident-cache`.
 - **P2c (loc machinery) integrated** (`42eea1e`): the per-site loc
   fast path hoisted its two loop-invariant values — the frame-
   selection phi and the code base — into bb0 for function bodies;

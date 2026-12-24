@@ -993,3 +993,70 @@ of the call that resolved the slot. Probes matched the sysroot:
 872/872, 870 byte-identical. `STDERR_DIFFERS` remains `case_208.py`
 and `case_209.py`. No new profile. The 2026-10-02 `test_unicodedata.py`
 figure in STATUS is the old per-line call.
+
+## C18 — float object identity across the box boundary
+
+**Status: open.** Decision 2026-12-24 (user): box-once-and-cache, plus a
+compile warning on the identity-observable shape. Files:
+`compiler/src/scope.cpp`, `compiler/src/lower.cpp`,
+`compiler/src/codegen.cpp`, `compiler/src/rt/frame.cpp`, and
+`compiler/src/pyc_lower_main.cpp` (warning rendering).
+
+### The divergence (measured; native path = third call, `kWarmupCalls = 2`)
+
+A float that lives unboxed (a float candidate: a named parameter or local
+rebound by a float expression — C6/C8/C11, and float params from P2b) is
+re-boxed with a fresh `PyFloat` when read in object position. `is` compares
+heap identity, so it can disagree with CPython. Values never disagree.
+Oracle = sysroot 3.14.7; pyc = integrated tree, no cache. Measured:
+
+| shape | oracle | pyc | class |
+|---|---|---|---|
+| `y=x; z=x; y is z` (double read, candidate) | True | False | intra-invocation |
+| `y=x; y is x` before rebind (candidate) | True | False | intra-invocation |
+| `f(a) is a` (cross-boundary, candidate) | True | False | residual |
+| `x is 0.0` (const literal, across code objects) | True | False | residual |
+| `f() is f()` returning a shared const | True | True | matches |
+| non-candidate double read | True | True | matches |
+| `x is None` on a candidate | matches | matches | matches |
+
+The "intra-invocation" two are the box-once-and-cache target: each
+object-position read boxes afresh today, so two reads of the same
+un-rebound value give different objects. The "residual" two are not
+fixable by a per-slot cache: cross-boundary returns a fresh box that is
+not the caller's original object, and pyc does not share float constants
+across code objects the way CPython shares `0.0`. (The fix column is
+design intent; the slice's probes must confirm it — measure, do not
+assume.)
+
+### The fix
+
+**Box-once-and-cache.** A float-candidate slot carries a cached `PyObject*`
+box beside the double. An object-position read returns the cached box
+(incref'd), creating it on first use. A rebind updates the double and drops
+or replaces the cache. Intra-invocation aliasing becomes stable: two
+object-position reads of the same un-rebound value return the same object,
+matching CPython. Cross-boundary and constant-literal identity stay
+residual; the warning flags them.
+
+Constraints:
+- The hot float arithmetic path (`fadd`/`fsub`/`fmul` on doubles) is
+  untouched. The s_float ratio must not regress (>= 1.675x).
+- The cached box is refcounted and GC-traced: the frame owns a reference;
+  rebind and frame teardown decref it; the frame tracer visits it.
+- Unbound-local semantics (obs_unbound) and P2d LINE/monitoring parity
+  (mon_line 12018/12018) are preserved — `rt/frame.cpp` is touched.
+- The TRACING contract is preserved.
+
+**Compile warning.** When lowering sees `is` / `is not` / `id()` with an
+operand that is a float candidate, emit a `Diagnostic::Severity::Warning`
+naming construct, line, and reason, stating both implications: identity of
+unboxed floats may diverge from CPython (correctness), and the shape forces
+the boxing path (performance). `is None` / `is not None` against a candidate
+is measured correct and does not warn. Detection is name-level static: it
+catches `is`/`id()` on a candidate name, not floats flowing through
+containers, calls, or aliases — that limitation is documented. Warnings must
+be rendered to stderr (today `lower_envelope` renders only Errors and only
+on failure), must not fail compilation (`had_error` stays false), and must
+not regress the corpus rate (STDERR_DIFFERS does not count against the
+rate, C3).
