@@ -527,8 +527,19 @@ static PyObject* pyc_eval_fn(void) {
     return fn;
 }
 
+// C19: builtins must stay exactly CPython's. This hook used to register the
+// eval helper as builtins.__pyc_eval__ — needed when the stubs were
+// LOAD_GLOBAL-based (18b1e41). They are LOAD_CONST-based now (kEvalCodeSlots:
+// RESUME; LOAD_CONST 0; PUSH_NULL; CALL), and the function stub loads the
+// helper by identity from co_consts[0], which no globals dict can shadow.
+// The builtins entry therefore has no consumer left, and it was observable
+// divergence: builtins enumeration and builtin pickling see a name CPython
+// does not have (Lib/test/test_xpickle.py test_builtin_functions pickles
+// every builtin in a plain-CPython worker; 12 errors, exit 1). Measured:
+// with the registration removed, verify fast 914/914, obs_* 5/5, the eval
+// and TRACING probes, and test_xpickle all match the oracle. The hook stays
+// (declared in support.hpp, called from pyc_rt_main) as a no-op.
 extern "C" int pyc_rt_install_helpers(void) {
-    // C19 EXPERIMENT: builtins left untouched.
     return 0;
 }
 
