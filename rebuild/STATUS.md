@@ -62,7 +62,12 @@ candidates; `scope.cpp`/`lower.cpp`, entry init mirrors C11) and P2d
   observation routes green. Decision (2026-12-24): option 2 —
   box-once-and-cache — plus a compile warning on the identity-
   observable shape (`is`/`is not`/`id()` on a float candidate,
-  excluding `is None`). Ticketed as C18; agent on `c18-ident-cache`.
+  excluding `is None`). Ticketed as C18; **integrated** (`e4e9e60`) —
+  frame-slot box-once cache (stable object read + object-copy assignment)
+  and a name-level `is`/`id()` warning. Intra-invocation and
+  cross-boundary identity fixed; the ConstFloat-RHS residual is
+  documented; `verify fast` 914/914, s_float 1.689x (no regression).
+  Details: CORRECTNESS.md C18, notes/c18-ident-cache.md.
 - **P2c (loc machinery) integrated** (`42eea1e`): the per-site loc
   fast path hoisted its two loop-invariant values — the frame-
   selection phi and the code base — into bb0 for function bodies;

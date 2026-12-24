@@ -996,7 +996,7 @@ figure in STATUS is the old per-line call.
 
 ## C18 — float object identity across the box boundary
 
-**Status: open.** Decision 2026-12-24 (user): box-once-and-cache, plus a
+**Status: closed.** Decision 2026-12-24 (user): box-once-and-cache, plus a
 compile warning on the identity-observable shape. Files:
 `compiler/src/scope.cpp`, `compiler/src/lower.cpp`,
 `compiler/src/codegen.cpp`, `compiler/src/rt/frame.cpp`, and
@@ -1060,3 +1060,50 @@ be rendered to stderr (today `lower_envelope` renders only Errors and only
 on failure), must not fail compilation (`had_error` stays false), and must
 not regress the corpus rate (STDERR_DIFFERS does not count against the
 rate, C3).
+
+**Done.** Part A (`codegen.cpp` `emit_float_load_boxed`): a state-1 object
+read publishes the slot's `.v` into the frame slot when `.d`=1
+(`emit_frame_store_boxed`, XCLOSE of the old slot, `.d`=0) and reads the slot
+back through `pyc_rt_load_local`, so an object read returns a STABLE object
+instead of a fresh `PyFloat_FromDouble` per read. The frame slot is the cache:
+refcounted, GC-traversed, released by CPython's frame teardown — no leak-prone
+new field (`.b` is not released on frame exit, so caching there would leak one
+ref per read; floats are not GC-tracked, so refcounting is load-bearing and the
+frame slot supplies it). Invariant: state 1 + `.d`=0 ⇒ non-null frame slot
+(param init, `emit_float_store_boxed`, and publish all write the slot and clear
+`.d`; a double store sets `.d`=1). Part B (`lower.cpp` `can_store_float`): a
+bare float-local Name RHS returns false, so `y = x` copies x's OBJECT through
+the generic path — CPython copies the reference, not the value. A ConstFloat
+RHS keeps the double store. Warning (`lower.cpp` + `pyc_lower_main.cpp`):
+`is`/`is not`/`id()` over a float candidate (name-level static; `is None` /
+`is not None` excluded; chained comparisons covered; `id` verified to resolve
+to the builtin) emits a Warning-severity diagnostic naming the correctness and
+performance implications, rendered to stderr (deduped per
+file:line:col:message; before the failure early-return so it reaches stderr on
+failure paths too), never an Error (exit 0).
+
+Measured, 3-call native path (third call; `kWarmupCalls=2`), oracle = sysroot
+3.14.7. FIXED (were oracle True / pyc False, now match): intra-invocation
+double-read `y=x; z=x; y is z`, pre-rebind alias `y=x; y is x`, and
+cross-boundary `f(a) is a` (Part B propagates the param's argument object).
+Controls match: non-candidate reads, `x is None`, `x is x`, arith-then-is, and
+`0.0 is 0.0` within one code object. RESIDUAL (documented, unchanged): a
+ConstFloat RHS store keeps a double, so its object read is a fresh box —
+`x=0.0; x is 0.0` and two `=0.0` stores compared are oracle True / pyc False.
+The ticket's two "residual" rows are superseded: cross-boundary is fixed by
+Part B, and the "const literal across code objects" row was a 1-call probe
+artifact — under 3-call probing the non-candidate shape matches. The warning
+fires on every residual shape (and on `x is x`, which cannot diverge — the
+detection is conservative by design). Details + soundness: the agent's
+notes/c18-ident-cache.md.
+
+Gates: obs_* 5/5 byte-identical. `make -C verify fast` 914/914, 100%, 912
+byte-identical (the 2 STDERR_DIFFERS are the pre-existing harness_tmpdir /
+heap_address volatile collapses, not C18 — corpus warning count 0/1160). P2d
+mon_line 12018/12018 exact. TRACING mon_events byte-identical to base. s_float
+bar on the integrated tree 1.689x (pyc 0.3003s vs oracle 0.5071s,
+byte-identical; measured under load ~14 with `verify fast` concurrent, the
+ratio held) and the paired same-load c18/base = 0.9946 / 0.9981 / 1.0026 /
+0.9974 — Part A is off the hot path (`fadd`/`fsub`/`fmul` read `.v` via
+`emit_float_load`, never `emit_float_load_boxed`). nbody -O2 compile 48.84s
+(gate ≤ 180s).
