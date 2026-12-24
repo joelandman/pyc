@@ -1107,3 +1107,72 @@ ratio held) and the paired same-load c18/base = 0.9946 / 0.9981 / 1.0026 /
 0.9974 — Part A is off the hot path (`fadd`/`fsub`/`fmul` read `.v` via
 `emit_float_load`, never `emit_float_load_boxed`). nbody -O2 compile 48.84s
 (gate ≤ 180s).
+
+## C19 — `__pyc_eval__` pollutes `builtins` (test_xpickle)
+
+**Status: open.** Decision 2026-12-24 (user): fix test_xpickle, then P1
+(serial — both touch the `rt/support.cpp` lock file). Files:
+`compiler/src/rt/support.cpp`, `compiler/src/rt/entry.cpp`, and
+`compiler/src/rt/frame.cpp` only if the module-frame path needs it.
+
+### The divergence (measured 2026-12-24, integrated tree, -O0)
+
+pyc registers an internal CFunction `__pyc_eval__` (wrapping
+`pyc_rt_run_from_frame`, METH_NOARGS) into `builtins` via
+`pyc_rt_install_helpers` (support.cpp:530-537), called once from
+entry.cpp:295. CPython's `builtins` has no such name. CPython's
+`test/test_xpickle.py::test_builtin_functions` (pickletester.py:3156)
+enumerates every builtin, pickles each, and unpickles it in a worker
+subprocess that is plain CPython. The worker cannot resolve
+`builtins.__pyc_eval__` -> `AttributeError: Can't get attribute
+'__pyc_eval__' on <module 'builtins'>` -> 12 errors -> exit 1 (oracle
+exit 0). This is observable divergence, not a test artifact: builtins
+enumeration and builtin pickling see `__pyc_eval__` under pyc and not
+under CPython.
+
+### The load-bearing question (do not remove on assumption)
+
+Two paths reference `__pyc_eval__`:
+* Function stubs (support.cpp:983-997): stored in `co_consts[0]`, loaded
+  by **LOAD_CONST (identity)** -- deliberate, "no globals dict can shadow"
+  it. This path needs NO builtins entry.
+* Module frame (`pyc_rt_push_module_frame`, support.cpp:539-569): puts
+  `__pyc_eval__` in **co_names** (`pyc_eval_names()`), with co_consts =
+  `(Py_None,)`. co_names implies **LOAD_GLOBAL**, which resolves through
+  globals then builtins. This path likely DOES need the builtins entry.
+
+Verify empirically which path(s) need builtins. The fix must remove the
+builtins pollution WITHOUT breaking either path -- do not just delete the
+registration if the module frame depends on it.
+
+### The fix (choose by measurement)
+
+Get `__pyc_eval__` out of `builtins` so pyc's builtins matches CPython's,
+keeping the eval/tracing mechanism working. Candidate directions:
+* Switch the module-frame path to identity (co_consts / LOAD_CONST),
+  matching the function stub -- then builtins is unneeded.
+* Or inject `__pyc_eval__` into the specific frame's globals dict -- NOT
+  builtins.
+* Or, if the registration is genuinely vestigial, remove it.
+Do not keep it in builtins and accept the failure; do not special-case the
+test.
+
+### Gates
+
+* `test_xpickle`: exit 0, the 12 `__pyc_eval__` errors gone, stdout
+  byte-identical to the oracle.
+* `make -C verify fast`: 914/914, no new failures.
+* obs_* 5/5; TRACING corpus; P2d mon probes.
+* eval()/exec() and module-entry probes still work (the mechanism must
+  survive).
+* A probe showing `hasattr(builtins, "__pyc_eval__")` is False under pyc
+  and `dir(builtins)` matches the oracle (no pyc-specific names left).
+* nbody -O2 compile <= 180s.
+
+### Constraints
+
+- Touches the runtime eval mechanism -- real regression risk; `verify
+  fast` (914) is the safety net. Correctness first: a passing test_xpickle
+  that breaks eval is a wrong fix.
+- MAY edit: support.cpp, entry.cpp, frame.cpp (sole writer this ticket).
+  MAY NOT edit: verify/**, rebuild/**. Report any need outside rt/.
