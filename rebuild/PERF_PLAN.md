@@ -215,6 +215,133 @@ with no new failures; (5) the shape-survey table is delivered.
 forcing (report it). `verify/**` (P3 owns; ask the coordinator for a
 probe slot if you need one committed).
 
+**P2 result (2026-12-23, commits `3ca4949` `32a41b6` `ec61b48`,
+merged to `devel`):** bar NOT met — `s_float` 0.887× (baseline
+0.8935×). Quantification: the native loop executes ~1716
+instructions/iteration vs 847 oracle ceval (2.03×); the publish-tax
+fix (dropping eager `observe()` from boxed LoadLocal/StoreLocal) was
+sound — 5/5 observation-route probes byte-identical, `verify fast`
+914/914 — but the per-iteration hot source is elsewhere: boxed param
+round-trips (P2b below) and the loc machinery (P2c, not attempted in
+budget). Notes: `notes/quantification.md`, `notes/p2-design.md`,
+`notes/shape_survey.md`. Side findings: `scope.cpp:1184` erases params
+from float candidates; `sys.monitoring` LINE events do not fire in
+pyc (P2d below).
+
+## P2b — Param unboxing (float candidates)
+
+**Layer:** A3/A4 with A2 entry coordination. **Ticket owner:**
+SWE-compiler. **Base:** `devel` at/after `ec61b48` (includes P2).
+**May edit:** `compiler/src/scope.cpp`, `compiler/src/lower.cpp`,
+`compiler/src/codegen.cpp`, `compiler/src/rt/entry.cpp`.
+**May not edit:** `support.cpp`, `frame.cpp`, `verify/**`,
+`rebuild/**` (report needs instead).
+
+**CONTRACT.** A function parameter may live in an unboxed float slot
+when the slot machinery can represent it soundly, so a float parameter
+read and rebound in a loop stops round-tripping through
+`PyFloat_FromDouble` + `pyc_rt_load/store_local` every iteration.
+
+**The problem.** `scope.cpp:1184` erases every param from the float
+candidate set unconditionally ("Params stay leaves even though they
+are erased from cand below"). The bar probe's `x` — a float parameter
+rebound each iteration — therefore boxes on store and unboxes on load,
+per iteration. P2 rates this the highest-leverage `s_float` follow-up.
+
+**First work item: understand the exclusion before touching it.**
+`git log -S` / blame the line, read the commit message and the tests
+around it. The exclusion may be concealing a correctness constraint
+(param slot state at entry, the direct/quiet-call ABI from C12/C16
+that passes raw doubles, captured/cell params, defaults, `*args`).
+If a constraint exists, design around it; if not, write down why
+removing it is safe. A refusal-or-removal without this investigation
+is banned (CHARTER I1a).
+
+**Design surface (each needs a soundness note):** param slot
+initialization at entry from the boxed argument (`.s` state via
+`pyc_rt_unbox_float`); the trampoline/direct-call ABI in `entry.cpp`
+(raw-double params vs boxed); params that are cells/captured (stay
+cells); unbound state; defaults; interaction with the int-candidate
+path (C11 keeps int params as candidates — do not disturb).
+
+**INVARIANTS.** I2 (param slots must be visible correctly to
+`locals()`/`f_locals`/tracebacks — the `obs_*` probe suite in
+`/tmp/opencode/p2/probes/` must stay byte-identical), I1 (no wrong
+value; the `.s` state byte is the guard — a param that is not a float
+at some point takes the boxed path, transparently), I5, TRACING.md
+contract, I9.
+
+**BANNED.** Removing the exclusion without the investigation above.
+Assuming a param's type without the slot machinery's runtime guard.
+Dispatch chains on type names. Fast-math.
+
+**DONE WHEN.** (1) `s_float` improves — number + method (1 warmup +
+7 runs, median, scrubbed env, oracle `$PYC_SYSROOT/bin/python3`);
+(2) output byte-identical; (3) `obs_*` suite byte-identical;
+(4) TRACING.md probes pass; (5) `make -C verify fast` no new
+failures; (6) written rationale for the exclusion change. The bar
+re-check (≥ 1.0×) is the coordinator's job after integration.
+
+**NOT YOURS.** The loc machinery (P2c). Dispatch policy (P1).
+`frame.cpp`/`support.cpp` (report).
+
+## P2d — `sys.monitoring` LINE events do not fire
+
+**Layer:** A2 (runtime). **Ticket owner:** SWE-runtime.
+**Base:** `devel`. **May edit:** `compiler/src/rt/frame.cpp`.
+**May not edit:** `support.cpp` (report needs), `lower.cpp`,
+`codegen.cpp`, `entry.cpp`, `verify/**`, `rebuild/**`.
+
+**CONTRACT.** A compiled binary fires `sys.monitoring` LINE events
+exactly when the pinned CPython would: same events, same counts, same
+gating rules, for tools registered through `sys.monitoring` — not
+only for `sys.settrace`.
+
+**The problem (pre-existing; found by P2, not caused by it).** P2's
+`mon_line` probe (`/tmp/opencode/p2/probes/mon_line.py`, binaries and
+oracle output in `/tmp/opencode/p2/`): pyc B_monitoring=**0** vs
+oracle **12018** for the same program. The LINE-fire decision in
+`set_lasti_impl` / `maybe_line_trace` gates on `ts->c_tracefunc`
+(settrace) plus the `PY_MONITORING_SYS_TRACE_ID` special case
+(frame.cpp:420–457, 883, 1045); a generic `sys.monitoring` tool with
+LINE registered appears never to fire from native code.
+
+**Also resolve:** the tension with TRACING.md §2.2 ("2003 vs 2007
+LINE events, 99.8%") — which mechanism did that measurement use,
+settrace or monitoring? If settrace, monitoring LINE has never been
+verified, and TRACING.md should say which is which (report it; do not
+edit the doc yourself).
+
+**Work.** (1) Reproduce the divergence at the current base.
+(2) Determine CPython 3.14's exact firing rule from the target's
+eval loop (the `INSTRUMENTED_LINE` mechanism: which tools/events gate
+it, the no-LINE-while-exception-set invariant — frame.cpp:422 already
+cites it — and the interaction with settrace). (3) Implement the gate
+in frame.cpp's location-update path, preserving caret/redirect
+semantics, the 42-event monitoring-stream parity (TRACING.md §2.1),
+and unchanged `c_tracefunc` behavior. (4) Measure: `mon_line` must
+match the oracle — exact count preferred; any delta root-caused and
+recorded, not waved at. (5) Run the `Lib/test` monitoring-related
+tests (find them; e.g. anything under `Lib/test` exercising
+`sys.monitoring`) and report; check whether any of the 13 currently
+failing baseline cases flip.
+
+**INVARIANTS.** I2 (monitoring is observable behavior; over-firing is
+as wrong as under-firing), TRACING.md contract, I5, I9.
+
+**BANNED.** Firing LINE when CPython would not. Touching
+`support.cpp`. Changing settrace semantics. Editing `verify/**` or
+docs.
+
+**DONE WHEN.** `mon_line` matches the oracle (exact, or a
+root-caused bounded delta with the mechanism written down); TRACING
+probes pass; the monitoring Lib/test subset shows no new failures;
+the firing rule is documented (what CPython gates on, what pyc now
+does).
+
+**NOT YOURS.** `support.cpp` changes (report). Compiler-side changes.
+Dispatch policy (P1). Param unboxing (P2b).
+
 ## P3 — Measurement infrastructure and re-baseline
 
 **Layer:** A5 (verify). **Ticket owner:** verification agent per
