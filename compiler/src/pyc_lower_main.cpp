@@ -15,6 +15,7 @@
 
 #include <cstdio>
 #include <iostream>
+#include <set>
 #include <sstream>
 #include <string>
 
@@ -132,9 +133,17 @@ int lower_envelope(const std::string& json_text, const std::string& default_file
     // C18: warnings render to stderr whether or not compilation succeeds. A
     // warning never fails the build (CollectingSink sets error_ only for
     // Error), so this is the channel that makes a float-identity is/id()
-    // visible to the user on a successful compile.
+    // visible to the user on a successful compile. The compiler lowers a
+    // for-loop body more than once (loop specialization), so one source line
+    // can report the same warning once per lowering; render each unique
+    // (file, line, col, message) once -- three identical lines for one `is`
+    // is noise, not information.
+    std::set<std::string> seen_warn;
     for (const auto& d : sink.items) {
         if (d.severity != Diagnostic::Severity::Warning) continue;
+        std::string key = d.loc.file + ":" + std::to_string(d.loc.line) + ":"
+                        + std::to_string(d.loc.col) + ":" + d.message;
+        if (!seen_warn.insert(key).second) continue;
         std::fprintf(stderr, "%s:%d:%d: warning: %s [%s]\n",
                      d.loc.file.c_str(), d.loc.line, d.loc.col,
                      d.message.c_str(), d.construct.c_str());
