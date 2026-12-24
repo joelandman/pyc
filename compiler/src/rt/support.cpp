@@ -528,12 +528,8 @@ static PyObject* pyc_eval_fn(void) {
 }
 
 extern "C" int pyc_rt_install_helpers(void) {
-    PyObject* builtins = PyEval_GetBuiltins();
-    if (!builtins) return -1;
-    PyObject* fn = pyc_eval_fn();
-    if (!fn) return -1;
-    int rc = PyDict_SetItemString(builtins, "__pyc_eval__", fn);
-    return rc;
+    // C19 EXPERIMENT: builtins left untouched.
+    return 0;
 }
 
 int pyc_rt_push_module_frame(const int* locs, int nlocs, const int* jtl,
