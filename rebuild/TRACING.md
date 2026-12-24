@@ -61,8 +61,18 @@ entry.cpp), and both ride the monitoring/frame plumbing above.
 2. **LINE events fire.** A 1000-iteration loop produced **2003** LINE events
    under pyc vs the oracle's **2007** (99.8%); program output identical.
    The 4-event delta sits in the window around monitoring setup — a bounded,
-   recorded delta, not a value (I1 not engaged). Root-causing it remains an
-   open, low-priority item.
+   recorded delta, not a value (I1 not engaged).
+   **Superseded (2026-12-24, P2d):** root-caused — the codegen inline fast
+   path never called the runtime for slots cached during warmup, so a LINE
+   tool registered after a slot's first visit saw nothing. Fixed in
+   `rt/frame.cpp` (monitoring LINE now delivered from native code; the
+   fast path is held off via the documented null-tstate trigger while a
+   LINE tool can fire). Both reconstructed 1000-iteration shapes now match
+   the oracle exactly (2003/2003, 1499/1499); the original probe is lost,
+   so whether the exact 2007 shape still diverges is unknown. Firing rule
+   and measurements: `notes/p2d-firing-rule.md`. The corpus probe
+   `loop_line_events.py` exercises settrace, not monitoring — the two
+   mechanisms are distinct (settrace keeps its own path and runs first).
 3. **Perfetto's UI imports Chrome JSON natively**, so the binary carries no
    protobuf dependency.
 4. **Frames are real CPython frames** (§1.2): the walker in §5 needs only
