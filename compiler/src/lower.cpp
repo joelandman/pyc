@@ -5889,6 +5889,16 @@ private:
         if (!class_ns_.empty() || !float_locals_.count(name) || cells_.count(name))
             return false;
         if (!locals_.count(name)) return false;
+        // C18: `y = x` with x a float local must bind y to x's OBJECT, the way
+        // CPython copies the reference. A double store would hand y a copy of
+        // the value and a fresh box, so `y is x` / `y is z` would be False.
+        // Force the generic object path for a bare float-local Name: it loads
+        // x's stable object (Part A read) and stores it through
+        // emit_float_store_boxed. A ConstFloat RHS keeps the double store --
+        // const-literal identity is a documented residual, not this fix.
+        if (const Name* rhs = std::get_if<Name>(&value.v))
+            if (float_locals_.count(rhs->id) && !cells_.count(rhs->id))
+                return false;
         return is_float_expr(value);
     }
 
