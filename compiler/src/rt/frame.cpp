@@ -32,13 +32,48 @@ static_assert(FRAME_SPECIALS_SIZE == 10,
               "cp314 _PyInterpreterFrame specials changed; update C1b");
 #endif
 
+// P2d: keeping the codegen location fast path OFF while a LINE tool can
+// fire.
+//
+// A location update is emitted as: if (unit_table[slot] != 0 && tstate !=
+// NULL && tstate->c_tracefunc == NULL) inline the instr_ptr/f_lineno store;
+// else call the runtime (pyc_rt_set_lasti). The inline store was written
+// before monitoring LINE existed and never calls the runtime, so a LINE tool
+// registered after a slot's first visit would never see that slot again --
+// measured on the mon_line probe: B=0 against the oracle's 12018, because
+// events fired from ceval's INSTRUMENTED_LINE only while functions were in
+// their warmup window.
+//
+// The fix stays inside the runtime: a NULL pyc_rt_tstate is the gate's
+// documented "call the runtime" trigger (codegen.cpp, emit_loc_update: "A
+// null thread-state pointer also calls"), so while a monitoring LINE tool
+// can fire we hold pyc_rt_tstate NULL and every location update takes the
+// slow path, where set_lasti_impl delivers the event. Tool 7
+// (PY_MONITORING_SYS_TRACE_ID) is excluded: settrace's LINE is served by
+// maybe_line_trace through the gate's own live c_tracefunc check, and bit 7
+// without a tracer fires nothing. Local-only registrations
+// (monitoring.set_local_events) are per-code and invisible here;
+// set_lasti_impl's mon_line check catches them on the first slow visit and
+// holds the thread on the slow path from then on.
+static bool line_tool_active(PyThreadState* ts) {
+    if (!ts) return false;
+    uint8_t tools = ts->interp->monitors.tools[PY_MONITORING_EVENT_LINE];
+    return (tools & (uint8_t)~(1u << PY_MONITORING_SYS_TRACE_ID)) != 0;
+}
+
 // CPython's eval loop calls this when eval_breaker has events. It runs
 // signal handlers AND detaches the GIL only if another thread asked
 // (_PY_GIL_DROP_REQUEST_BIT). Unconditional SaveThread/RestoreThread
 // deadlocked test_logging; this is the request-only path.
 extern "C" int pyc_rt_handle_pending(void) {
     pyc_rt_gil_ensure();
-    return _Py_HandlePending(PyThreadState_Get());
+    PyThreadState* ts = PyThreadState_Get();
+    // P2d: codegen calls this at every loop head (amortised to one call per
+    // 2048 iterations by pyc_rt_periodic_due), the one in-body trigger
+    // point: a tool registered inside a running body must take the fast
+    // path off before the next cached slot is revisited.
+    if (line_tool_active(ts)) pyc_rt_tstate = nullptr;
+    return _Py_HandlePending(ts);
 }
 
 // GIL-free phi-while (unboxing step 11): the body is provably heap-free, so
@@ -102,7 +137,11 @@ extern "C" void* pyc_rt_interp_enter(PyCodeObject* code, PyObject* globals,
                                      PyObject* locals, PyObject* func) {
     if (!code || !globals) return nullptr;
     PyThreadState* ts = PyThreadState_Get();
-    pyc_rt_tstate = ts;
+    // P2d: hold the fast-path trigger NULL while a LINE tool can fire (see
+    // line_tool_active). Nested enters on the same thread store the same
+    // (null) value, so the whole thread stays on the slow path; when the
+    // tool set goes quiet the next enter restores the pointer.
+    pyc_rt_tstate = line_tool_active(ts) ? nullptr : ts;
     int size = code->co_framesize;
     if (size < FRAME_SPECIALS_SIZE) size = FRAME_SPECIALS_SIZE;
     _PyInterpreterFrame* f = _PyThreadState_PushFrame(ts, (size_t)size);
@@ -512,6 +551,15 @@ static std::unordered_map<PyCodeObject*, LocIndex*> g_loc_index;
 static std::unordered_map<PyCodeObject*, std::unordered_set<int>> g_jump_lines;
 static std::unordered_set<int64_t> g_loc_watched;
 static thread_local int g_loc_building = 0;
+// DISABLEd LINE tools per code unit. CPython clears the tool's bit for the
+// unit (remove_line_tools, instrumentation.c:864) so that unit stops firing
+// LINE for that tool; pyc's native code does not run the per-unit tool bits
+// ceval consults, so the disabled set lives here, keyed by code unit. It
+// persists until the code object is destroyed; see notes/p2d-firing-rule.md
+// §4 for the residual divergence (CPython also re-enables on a tool's LINE
+// off->on transition or on restart_events()).
+static std::unordered_map<PyCodeObject*,
+                          std::unordered_map<int, uint8_t>> g_line_disabled;
 // Bumped before an index is freed, so a thread-local pointer cannot be used
 // after the code object that owned it is destroyed.
 static uint64_t g_loc_epoch = 1;
@@ -542,6 +590,7 @@ static int loc_watch(PyCodeEvent event, PyCodeObject* co) {
         g_loc_index.erase(it);
     }
     g_jump_lines.erase(co);
+    g_line_disabled.erase(co);
     return 0;
 }
 
@@ -703,6 +752,73 @@ static void cache_unit(int* cache, int slot, int unit) {
     cache[slot] = unit + 1;
 }
 
+// --- sys.monitoring LINE firing (P2d) ------------------------------------
+//
+// The rule, from the target's eval loop (notes/p2d-firing-rule.md):
+// CPython fires LINE at INSTRUMENTED_LINE units -- line starts, jump targets
+// and exception handlers -- unless the previous unit is on the same line
+// (the RESUME case excepted), for the union of the global tool set and the
+// code's local (set_local_events) registrations, minus PY_MONITORING_SYS_TRACE_ID,
+// which CPython serves through the c_tracefunc special case instead
+// (_Py_call_instrumentation_line, instrumentation.c:1298). settrace ALSO
+// fires same-line backward jumps through tool 7's JUMP adapter
+// (sys_trace_jump_func, legacy_tracing.c) -- that is the force slot's case,
+// and a monitoring-only tool never sees it (measured: a one-line loop gives
+// settrace 1003 vs monitoring 3 on 3.14.7). So the tool loop below fires on
+// every do_fire EXCEPT the force slot, and settrace keeps its own path.
+
+// The tool set a LINE event fires for on `code`, with bit 7 cleared: pyc
+// delivers the settrace LINE through maybe_line_trace's c_tracefunc special
+// case, the mirror of CPython's own, which clears the bit before the tool
+// loop (instrumentation.c:1331-1357); serving it through tool 7's registered
+// callback as well would fire the tracer twice. Local registrations are
+// version-checked the way update_instrumentation_data does
+// (instrumentation.c:1681-1687): a freed-and-reused tool id invalidates the
+// code's local bits, and a stale bit must not fire.
+static uint8_t line_fire_tools(PyThreadState* ts, PyCodeObject* code) {
+    PyInterpreterState* interp = ts->interp;
+    uint8_t tools = interp->monitors.tools[PY_MONITORING_EVENT_LINE];
+    _PyCoMonitoringData* mon = code->_co_monitoring;
+    if (mon) {
+        uint8_t local = mon->local_monitors.tools[PY_MONITORING_EVENT_LINE];
+        for (int t = 0; t < PY_MONITORING_TOOL_IDS; ++t) {
+            if (!((local >> t) & 1u)) continue;
+            if (mon->tool_versions[t] != interp->monitoring_tool_versions[t])
+                continue;  // tool id freed/reused: registration is stale
+            tools |= (uint8_t)(1u << t);
+        }
+    }
+    tools &= (uint8_t)~(1u << PY_MONITORING_SYS_TRACE_ID);
+    return tools;
+}
+
+// True when a LINE event could fire for the current frame right now: a
+// settrace tracer is installed, or a tool has LINE registered for the
+// frame's code. Bit 7 alone (settrace) without c_tracefunc fires nothing
+// (instrumentation.c:1332 checks c_tracefunc != NULL).
+static bool line_will_fire_frame(PyThreadState* ts) {
+    if (!ts) return false;
+    if (ts->c_tracefunc) return true;
+    _PyInterpreterFrame* f = ts->current_frame;
+    if (!f) return false;
+    PyCodeObject* co = reinterpret_cast<PyCodeObject*>(
+        PyStackRef_AsPyObjectBorrow(f->f_executable));
+    return co && line_fire_tools(ts, co) != 0;
+}
+
+// A LINE callback returned DISABLE: clear the tool's bit for this code unit
+// (CPython: remove_line_tools, instrumentation.c:864).
+static void line_disable(PyCodeObject* code, int unit, int tool) {
+    if (unit < 0 || tool < 0 || tool >= PY_MONITORING_TOOL_IDS) return;
+    g_line_disabled[code][unit] |= (uint8_t)(1u << tool);
+}
+
+// Defined below with the other monitoring delivery; declared here because
+// set_lasti_impl fires LINE through it.
+static int fire_monitor(_PyInterpreterFrame* f, int event,
+                        PyObject* const* extras, int nextra,
+                        int line_arg = -1);
+
 static int set_lasti_impl(int slot, int line, int end_line, int col,
                           int end_col, bool fire, bool force, bool always = false,
                           int* cache = nullptr) {
@@ -722,11 +838,32 @@ static int set_lasti_impl(int slot, int line, int end_line, int col,
     // Py_SIZE is the code-unit count. PyCode_GetCode copies the bytecode
     // into a cached bytes object on first use and takes a reference after
     // that; neither is needed to clamp the unit.
-    // No tracer, and this slot's unit is already known. f_lineno and a
-    // traceback both read instr_ptr, so the steady state still stores it.
-    // The coordinate lookup and the line-table walk run on the first visit
-    // of the slot, and maybe_line_trace runs only while c_tracefunc is set.
-    if (!ts->c_tracefunc) {
+    // A LINE tool registered for this code (globally or locally) makes the
+    // slow path mandatory: the cached fast path below would skip both the
+    // fire decision and the monitoring delivery. Zero cost while no tool
+    // has LINE: one read of the interpreter's tool byte.
+    uint8_t mon_line = line_fire_tools(ts, co);
+    // P2d: the fire decision lives here, so the codegen fast path must not
+    // run while a LINE tool can fire for this code: hold pyc_rt_tstate NULL
+    // (the gate's "call the runtime" trigger, see line_tool_active). This
+    // also catches local-only registrations (set_local_events), which
+    // line_tool_active cannot see, on their first slow visit. When the tool
+    // set goes quiet again, restore the pointer so the gate resumes the
+    // inline store on the next update. Restoring is safe here by
+    // definition: a frame is current (the !f early return above), so this
+    // thread has pushed a frame and pyc_rt_tstate's "null means no frame"
+    // contract does not apply.
+    if (mon_line) {
+        pyc_rt_tstate = nullptr;
+    } else if (pyc_rt_tstate == nullptr) {
+        pyc_rt_tstate = ts;
+    }
+    // No tracer, no LINE tool, and this slot's unit is already known.
+    // f_lineno and a traceback both read instr_ptr, so the steady state
+    // still stores it. The coordinate lookup and the line-table walk run on
+    // the first visit of the slot, maybe_line_trace runs only while
+    // c_tracefunc is set, and the monitoring LINE only while mon_line is set.
+    if (!ts->c_tracefunc && !mon_line) {
         LocIndex* hot = loc_hot_get(co);
         int hit = hot ? slot_cached(hot, slot) : -1;
         if (hit >= 0) {
@@ -847,7 +984,7 @@ static int set_lasti_impl(int slot, int line, int end_line, int col,
         f->instr_ptr == _PyCode_CODE(co) + co->_co_firsttraceable;
     bool do_fire = fire;
     bool keep_instr = false;
-    if (do_fire && ts->c_tracefunc && f->instr_ptr && !fresh) {
+    if (do_fire && (ts->c_tracefunc || mon_line) && f->instr_ptr && !fresh) {
         int prev = (int)(f->instr_ptr - _PyCode_CODE(co));
         if (prev < 0) prev = 0;
         if (prev >= nunits) prev = (int)nunits - 1;
@@ -863,25 +1000,45 @@ static int set_lasti_impl(int slot, int line, int end_line, int col,
             do_fire = !same;
         }
     }
+    _Py_CODEUNIT* placed = nullptr;
     if (!keep_instr) {
         f->instr_ptr = _PyCode_CODE(co) + off;
+        placed = f->instr_ptr;
         if (f->frame_obj && line > 0) f->frame_obj->f_lineno = line;
     }
-    if (!do_fire || !ts->c_tracefunc) return -1;
-    // The line trace callback may redirect execution: a debugger assigns
+    if (!do_fire) return -1;
+    // CPython's order (instrumentation.c:1298): the settrace special case
+    // runs first and its error returns before the tool loop, so a tracer
+    // that raised suppresses the monitoring delivery for this event. The
+    // force slot is the settrace JUMP-adapter case (a same-line backward
+    // jump, sys_trace_jump_func): a monitoring-only tool never sees it
+    // (notes/p2d-firing-rule.md §2), so `!force` gates the tool loop.
+    if (ts->c_tracefunc) {
+        if (maybe_line_trace(f, ts, line) != 0) return -2;
+    }
+    if (mon_line && !force) {
+        // fire_monitor guards PyErr_Occurred/ts->tracing/CO_NO_MONITORING_EVENTS;
+        // -2 means a callback RAISED (its exception is left set): the call
+        // site routes it to its error edge exactly as CPython routes an
+        // instrumentation callback error from INSTRUMENTED_LINE.
+        if (fire_monitor(f, PY_MONITORING_EVENT_LINE, nullptr, 0, line) < 0)
+            return -2;
+    }
+    // The line-event callbacks may redirect execution: a debugger assigns
     // frame.f_lineno and the CPython setter (frameobject.c) rewrites
     // instr_ptr. CPython's eval loop (INSTRUMENTED_LINE) picks up the
     // rewritten pointer and dispatches straight to it, so this call reports
-    // the landing line and codegen branches the compiled flow to it. -2
-    // reports a callback that RAISED (the trampoline returning non-zero: the
-    // setter rejecting an illegal jump, or a failing user trace function):
-    // the exception is left set and the call site routes it to its error
-    // edge, exactly as CPython routes a trace-function error to the error:
-    // label. An exception already in flight is NOT reported this way (see
+    // the landing line and codegen branches the compiled flow to it. Both
+    // delivery paths are checked with one comparison: a settrace tracer
+    // redirects through the setter, a monitoring callback could reach the
+    // frame through sys._getframe. -2 above already reported a callback
+    // that RAISED (the trampoline returning non-zero: the setter rejecting
+    // an illegal jump, or a failing user trace function): the exception is
+    // left set and the call site routes it to its error edge, exactly as
+    // CPython routes a trace-function error to the error: label. An
+    // exception already in flight is NOT reported this way (see
     // maybe_line_trace).
-    _Py_CODEUNIT* before = f->instr_ptr;
-    if (maybe_line_trace(f, ts, line) != 0) return -2;
-    if (f->instr_ptr == before) return -1;
+    if (!placed || f->instr_ptr == placed) return -1;
     int newoff = (int)(f->instr_ptr - _PyCode_CODE(co));
     if (newoff < 0) newoff = 0;
     if (newoff >= nunits) newoff = (int)nunits - 1;
@@ -935,7 +1092,11 @@ extern "C" int pyc_rt_set_lasti_be(int slot, int line, int end_line, int col,
 extern "C" int pyc_rt_fire_line(int line) {
     pyc_rt_gil_ensure();
     PyThreadState* ts = PyThreadState_Get();
-    if (!ts || !ts->c_tracefunc) return -1;
+    // Not just settrace: CPython marks the exception-table handler a line
+    // start, so the with-dispatch LINE fires for registered tools too. The
+    // caller (pyc_rt_exit_exc) has taken the in-flight exception OUT of the
+    // raised state, so fire_monitor's no-exception guard holds.
+    if (!line_will_fire_frame(ts)) return -1;
     return set_lasti_impl(-1, line, line, -1, -1, true, false);
 }
 
@@ -951,7 +1112,10 @@ extern "C" int pyc_rt_unwind_line(int line) {
     if (line < 1) return 0;
     pyc_rt_gil_ensure();
     PyThreadState* ts = PyThreadState_Get();
-    if (!ts || !ts->c_tracefunc || ts->tracing) return 0;
+    // Not just settrace: the handler's LINE fires for registered tools too
+    // (the handler is a line start; the exception is taken out below, so
+    // fire_monitor's no-exception guard holds).
+    if (!ts || ts->tracing || !line_will_fire_frame(ts)) return 0;
     PyObject* exc = PyErr_GetRaisedException();
     if (!exc) return 0;
     _PyInterpreterFrame* f = ts->current_frame;
@@ -1137,11 +1301,24 @@ static int monitor_tool_event(int event) {
 // (itself a compiled function) re-enters this helper forever.
 // `extras` is borrowed. nextra 0 is PY_START; 1 is a return value or
 // exception; 2 is (callable, arg0) for CALL / C_RETURN / C_RAISE.
+// `line_arg >= 0` selects the LINE convention: the callback takes
+// (code, line_no) instead of (code, offset), the tool set is the
+// global-OR-local LINE set with bit 7 cleared (line_fire_tools), and a
+// DISABLE response drops the tool for this code unit (line_disable) the way
+// CPython's remove_line_tools does. LINE is the only event with that
+// convention; every other event passes the default -1.
 static int fire_monitor(_PyInterpreterFrame* f, int event,
-                        PyObject* const* extras, int nextra) {
+                        PyObject* const* extras, int nextra,
+                        int line_arg) {
     if (!f) return 0;
     PyThreadState* ts = PyThreadState_Get();
     if (!ts || ts->tracing) return 0;
+    // CPython never reaches INSTRUMENTED_LINE with an exception set (the
+    // unwind path takes it out before the handler runs), so a LINE delivery
+    // that still sees one stays silent -- the same guard maybe_line_trace
+    // uses. The other events fire at points where no exception is in flight
+    // (their callers take it out themselves), so the guard is LINE-only.
+    if (event == PY_MONITORING_EVENT_LINE && PyErr_Occurred()) return 0;
     PyCodeObject* code = reinterpret_cast<PyCodeObject*>(
         PyStackRef_AsPyObjectBorrow(f->f_executable));
     if (!code || (code->co_flags & CO_NO_MONITORING_EVENTS)) return 0;
@@ -1149,18 +1326,36 @@ static int fire_monitor(_PyInterpreterFrame* f, int event,
     if (tool_event < 0 || tool_event >= _PY_MONITORING_UNGROUPED_EVENTS) return 0;
     if (event < 0 || event >= _PY_MONITORING_EVENTS) return 0;
     PyInterpreterState* interp = ts->interp;
-    uint8_t tools = interp->monitors.tools[tool_event];
+    uint8_t tools;
+    if (event == PY_MONITORING_EVENT_LINE) {
+        tools = line_fire_tools(ts, code);
+    } else {
+        tools = interp->monitors.tools[tool_event];
+    }
     if (!tools) return 0;
 
     _Py_CODEUNIT* base = _PyCode_CODE(code);
     long units = 0;
     if (f->instr_ptr && base && f->instr_ptr >= base)
         units = (long)(f->instr_ptr - base);
-    PyObject* off = PyLong_FromLong(units * (long)sizeof(_Py_CODEUNIT));
-    if (!off) return -1;
+    if (event == PY_MONITORING_EVENT_LINE) {
+        // A tool that DISABLEd this unit is out of the set for it (CPython:
+        // remove_line_tools clears the per-unit bit, instrumentation.c:864).
+        auto dis = g_line_disabled.find(code);
+        if (dis != g_line_disabled.end()) {
+            auto bit = dis->second.find((int)units);
+            if (bit != dis->second.end())
+                tools = (uint8_t)(tools & ~bit->second);
+        }
+        if (!tools) return 0;
+    }
+    PyObject* arg1 = line_arg >= 0
+        ? PyLong_FromLong(line_arg)
+        : PyLong_FromLong(units * (long)sizeof(_Py_CODEUNIT));
+    if (!arg1) return -1;
 
     int nargs = 2 + nextra;
-    PyObject* slot[5] = {nullptr, reinterpret_cast<PyObject*>(code), off, nullptr, nullptr};
+    PyObject* slot[5] = {nullptr, reinterpret_cast<PyObject*>(code), arg1, nullptr, nullptr};
     for (int i = 0; i < nextra && i < 2; ++i) slot[3 + i] = extras[i];
     size_t nargsf = (size_t)nargs | PY_VECTORCALL_ARGUMENTS_OFFSET;
     PyObject** callargs = &slot[1];
@@ -1183,7 +1378,14 @@ static int fire_monitor(_PyInterpreterFrame* f, int event,
         if (!disabled) continue;
         // Local events: removing a tool rewrites bytecode we do not run.
         // PEP 669 allows a spurious event after DISABLE.
-        if (PY_MONITORING_IS_INSTRUMENTED_EVENT(event)) continue;
+        if (PY_MONITORING_IS_INSTRUMENTED_EVENT(event)) {
+            // LINE is per code unit: CPython drops the tool from this unit
+            // and keeps serving the other tools; pyc records the drop in
+            // g_line_disabled (its native code never runs the ceval bits).
+            if (event == PY_MONITORING_EVENT_LINE)
+                line_disable(code, (int)units, tool);
+            continue;
+        }
         PyErr_Format(PyExc_ValueError,
                      "Cannot disable %s events. Callback removed.",
                      monitor_event_name(event));
@@ -1191,7 +1393,7 @@ static int fire_monitor(_PyInterpreterFrame* f, int event,
         err = -1;
         break;
     }
-    Py_DECREF(off);
+    Py_DECREF(arg1);
     return err;
 }
 
