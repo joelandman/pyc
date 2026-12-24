@@ -117,3 +117,55 @@ destroyed. Reachable only by programs that DISABLE inside a LINE callback
 and then re-enable; no Lib/test 3.14 test does this for LINE (the LINE tests
 use a Recorder whose `disable` flag stays False; the DISABLE tests use
 PY_START).
+## 5. Delivery side: the codegen fast path (measured 2026-12-24)
+
+The gate above lives in `set_lasti_impl`, but a location update does not
+always reach it. Codegen emits each update as an inline fast path:
+
+    if (unit_table[slot] != 0 && tstate != NULL && tstate->c_tracefunc == NULL)
+        inline the instr_ptr/f_lineno store;   // never calls the runtime
+    else
+        call pyc_rt_set_lasti;
+
+The `unit_table[slot]` entries are filled on a slot's first visit and
+shared by every later call of that native function. Measured on a probe
+that warms a function (so its slots are cached) and then registers a LINE
+tool: the native calls after registration fired PY_START (10/10) but zero
+LINE, and `set_lasti` was never entered for the cached code (27 pre-
+registration calls, 0 post) -- the inline store bypassed the runtime
+entirely. Events had only ever fired while functions were inside their
+ceval warmup window (calls run through CPython's own dispatcher first;
+`kWarmupCalls` in support.cpp).
+
+Fix (frame.cpp only): a NULL `pyc_rt_tstate` is the gate's documented
+"call the runtime" trigger (codegen.cpp `emit_loc_update`: "A null
+thread-state pointer also calls"), so while a LINE tool can fire we hold
+`pyc_rt_tstate` NULL and every update takes the slow path:
+
+- `pyc_rt_interp_enter`: store NULL when `line_tool_active(ts)` (global
+  tools byte, bit 7 excluded), else `ts`;
+- `set_lasti_impl`: `mon_line != 0` -> NULL (also catches per-code
+  `set_local_events` registrations, which the global byte cannot show);
+  tool set quiet and the pointer NULL -> restore `ts` (self-heal);
+- `pyc_rt_handle_pending`: NULL at loop heads (the one in-body trigger;
+  codegen calls it per iteration, amortised 1/2048 by
+  `pyc_rt_periodic_due`).
+
+Residual hole (recorded): a tool registered inside a running body, where
+the registration lines themselves sit on already-cached slots, the body
+makes no Python calls, and fewer than 2048 iterations remain -- no trigger
+runs before the cached slots are revisited. The first execution of any
+registration line is a first visit (uncached slot), so it always takes the
+slow path and triggers; the hole needs the registration body to have run
+before, which means the tool was already registered and the trigger already
+fired. Reachable only through shapes where that reasoning breaks (e.g.
+registration performed by ceval-only calls, then a short cached inline
+loop with no calls). No probe or Lib/test test hits it.
+
+Measured after the fix: mon_line probe B 0 -> 12018 (oracle 12018);
+minimal probes 13/13 and 78/78; `loop_line_events.py` byte-identical;
+TRACING.md §2.2 reconstructions (1000-iteration loop, registration before
+and mid-loop) match the oracle exactly (2003/2003, 1499/1499) -- the
+recorded 2003-vs-2007 delta does not reproduce; the original probe is
+lost, so its exact shape is unknown. `make -C verify verify`: 936/936,
+nothing regressed.
