@@ -128,7 +128,18 @@ int lower_envelope(const std::string& json_text, const std::string& default_file
         }
     }
 
-    if (!lower_to_ir(tree, file, m, sink, genexps, func_codes, annotations)) {
+    bool ok = lower_to_ir(tree, file, m, sink, genexps, func_codes, annotations);
+    // C18: warnings render to stderr whether or not compilation succeeds. A
+    // warning never fails the build (CollectingSink sets error_ only for
+    // Error), so this is the channel that makes a float-identity is/id()
+    // visible to the user on a successful compile.
+    for (const auto& d : sink.items) {
+        if (d.severity != Diagnostic::Severity::Warning) continue;
+        std::fprintf(stderr, "%s:%d:%d: warning: %s [%s]\n",
+                     d.loc.file.c_str(), d.loc.line, d.loc.col,
+                     d.message.c_str(), d.construct.c_str());
+    }
+    if (!ok) {
         for (const auto& d : sink.items) {
             if (d.severity != Diagnostic::Severity::Error) continue;
             std::fprintf(stderr, "%s:%d:%d: error: %s [%s]\n",

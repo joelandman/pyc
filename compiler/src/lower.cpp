@@ -424,6 +424,42 @@ private:
     bool unsupported(const char* what, const SourceLoc& loc) {
         return err(std::string("cannot compile ") + what + " yet", what, loc);
     }
+    // C18: a float candidate this function reads as a machine double. Only a
+    // bare Name in the float-candidate set counts -- name-level static
+    // detection, so a call result, attribute, or constant operand is unseen.
+    const Name* float_cand(const expr& e) const {
+        const Name* n = std::get_if<Name>(&e.v);
+        if (!n) return nullptr;
+        if (!float_locals_.count(n->id) || cells_.count(n->id)) return nullptr;
+        return n;
+    }
+    // C18: `is` / `is not` / `id()` observing a float candidate. A Warning,
+    // never an Error -- compilation proceeds (CollectingSink sets error_ only
+    // for Error). It names both implications: float identity is not reliably
+    // observable, and the object read forces a box that gives up the unboxed
+    // -float fast path. `is None` / `is not None` is the None-check idiom and
+    // is filtered by the callers, not here.
+    void warn_float_identity_op(const char* op, const std::string& cand,
+                                const SourceLoc& loc) {
+        std::string msg = std::string(op) + " on float candidate '" + cand
+            + "': float identity is not reliably observable across operations "
+              "(correctness), and reading a float as an object forces boxing "
+              "that gives up the unboxed-float fast path (performance); use "
+              "== for value comparison";
+        diags_.report(Diagnostic{Diagnostic::Severity::Warning, std::move(msg),
+                                 loc, "identity", {}});
+    }
+    void warn_float_identity(const expr& a, const expr& b, const SourceLoc& loc) {
+        auto is_none = [](const expr& e) {
+            const Constant* c = std::get_if<Constant>(&e.v);
+            return c && std::holds_alternative<ConstNone>(c->value.v);
+        };
+        if (is_none(a) || is_none(b)) return;   // None-check idiom, not identity
+        const Name* cand = float_cand(a);
+        if (!cand) cand = float_cand(b);
+        if (!cand) return;
+        warn_float_identity_op("is/is not", cand->id, loc);
+    }
 
     ir::Value call_capi_imm(const char* symbol, std::vector<ir::Value> args,
                             std::int64_t imm, int imm_pos, const SourceLoc& loc,
@@ -11355,6 +11391,16 @@ private:
                 return out;
             }
         }
+        // C18: id() on a float candidate. `id` must resolve to the builtin,
+        // not a local/parameter/cell of that name -- the same name-level
+        // static detection limit is/is not has. One positional arg, no kwargs.
+        if (std::holds_alternative<Name>(c.func->v)
+            && std::get<Name>(c.func->v).id == "id"
+            && !locals_.count("id") && !cells_.count("id")
+            && c.args.size() == 1 && c.keywords.empty()) {
+            const Name* cand = float_cand(c.args[0]);
+            if (cand) warn_float_identity_op("id()", cand->id, c.loc);
+        }
         bool starred = false;
         for (const expr& a : c.args)
             if (std::holds_alternative<Starred>(a.v)) starred = true;
@@ -12254,6 +12300,17 @@ private:
         if (n.ops.size() != n.comparators.size() || n.ops.empty()) {
             *ok = err("malformed comparison", "Compare", n.loc);
             return {};
+        }
+        // C18: warn on is / is not over a float candidate. One pass over the
+        // comparison positions covers a single test and a chained `x is y is
+        // z`; each position i compares (i==0 ? left : comparators[i-1]) with
+        // comparators[i]. warn_float_identity drops the None-check idiom.
+        for (std::size_t i = 0; i < n.ops.size(); ++i) {
+            if (!std::holds_alternative<Is>(n.ops[i].v)
+                && !std::holds_alternative<IsNot>(n.ops[i].v))
+                continue;
+            const expr& lhs = (i == 0) ? *n.left : n.comparators[i - 1];
+            warn_float_identity(lhs, n.comparators[i], n.loc);
         }
         ir::Value boxed;
         if (try_int_compare_box(n, &boxed, ok)) return boxed;
