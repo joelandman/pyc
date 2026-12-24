@@ -115,6 +115,13 @@ private:
     // P2c quantification ablations (see constructor). Both default true.
     bool xloc_ = true;
     bool xpub_ = true;
+    // True while emitting the module body (__main__). The module body is the
+    // one entry called with a null %frame (its frame is ts->current_frame);
+    // every function-body entry (object, .f64) is called with the pushed
+    // interpreter frame in %frame. The loc fast path specializes on this: a
+    // function body selects its frame once (it is %frame) and reuses a
+    // bb0-hoisted code base, instead of rebuilding both at every site.
+    bool cur_main_ = false;
     // Second entry of a float-return function: `define double @pyfN.f64`.
     // Location slots replay the object entry's table; this pass must not
     // append to fn_locs_ or the shared code object and the two entries
@@ -316,6 +323,7 @@ private:
         // emits with all of them known. Counters are restored in between so
         // both passes generate identical names.
         cur_fn_ = idx;
+        cur_main_ = is_main;
         fn_locs_[idx].clear();
         jt_sites_.clear();
         int saved_tmp = tmp_;
@@ -883,7 +891,10 @@ private:
         // only to bb0, and debugger jumps land on bb labels reached through
         // it. Fixed names, so the discovery pass does not consume tmp_.
         cur_cold_ = b.label.rfind("unwind.", 0) == 0;
-        if (cur_block_ == 0) emit_loc_abi_hoist();
+        if (cur_block_ == 0) {
+            emit_loc_abi_hoist();
+            if (!cur_main_) emit_loc_codebase_hoist();
+        }
         for (std::size_t i = 0; i < b.instrs.size(); ++i) {
             if (b.instrs[i].op == ir::Op::Phi) continue;
             skip_frame_publish_ = direct_float_callee(b, i);
@@ -928,6 +939,30 @@ private:
         }
     }
 
+    // P2c: the code base is loop-invariant for a call. A compiled body's
+    // frame carries its code object in f_executable, set when the frame is
+    // pushed (frame.cpp interp_enter) and never rewritten for a non-generator
+    // frame during the call; every entry that reaches this hoist (object,
+    // .f64) runs its own bb0 first, so the value is recomputed on each entry
+    // and dominates every loc site (cold pads take the call path, not the
+    // fast store). Emit it once in bb0 as %loc.codebase -- the masked code
+    // pointer advanced by offsetof(co_code_adaptive), exactly the `base` the
+    // per-site path used to rebuild -- so each site only adds its unit
+    // offset. Only for function bodies: the module body's %frame is null.
+    void emit_loc_codebase_hoist() {
+        std::string bp = fresh();
+        o_ << "  " << bp << " = getelementptr inbounds i8, ptr %frame, i64 "
+              "%loc.exec\n";
+        std::string bits = fresh();
+        o_ << "  " << bits << " = load i64, ptr " << bp << "\n";
+        std::string masked = fresh();
+        o_ << "  " << masked << " = and i64 " << bits << ", %loc.mask\n";
+        std::string co = fresh();
+        o_ << "  " << co << " = inttoptr i64 " << masked << " to ptr\n";
+        o_ << "  %loc.codebase = getelementptr inbounds i8, ptr " << co
+           << ", i64 %loc.code\n";
+    }
+
     // Untraced hit: store instr_ptr and, if a frame object exists, f_lineno.
     // No call and no GIL. `unit1` is the cached unit+1 from the slot table.
     // Leaves the insertion point in the done block; the caller branches on.
@@ -935,26 +970,41 @@ private:
     // called with null and the frame is ts->current_frame (push_module_frame).
     void emit_loc_fast_store(int line, const std::string& unit1,
                              const std::string& ts) {
-        std::string nn = fresh();
-        o_ << "  " << nn << " = icmp ne ptr %frame, null\n";
-        std::string use_arg = "lfa" + std::to_string(tmp_++);
-        std::string use_cur = "lfc" + std::to_string(tmp_++);
-        std::string have = "lfh" + std::to_string(tmp_++);
-        o_ << "  br i1 " << nn << ", label %" << use_arg
-           << ", label %" << use_cur << "\n";
-        o_ << use_cur << ":\n";
-        std::string cp = fresh();
-        o_ << "  " << cp << " = getelementptr inbounds i8, ptr " << ts
-           << ", i64 %loc.cur\n";
-        std::string cf = fresh();
-        o_ << "  " << cf << " = load ptr, ptr " << cp << "\n";
-        o_ << "  br label %" << have << "\n";
-        o_ << use_arg << ":\n";
-        o_ << "  br label %" << have << "\n";
-        o_ << have << ":\n";
-        std::string fr = fresh();
-        o_ << "  " << fr << " = phi ptr [ %frame, %" << use_arg
-           << " ], [ " << cf << ", %" << use_cur << " ]\n";
+        // Frame source and code base. A function body's %frame is the pushed
+        // interpreter frame -- every entry that carries %frame (object, .f64)
+        // runs it, and the .direct entry has no frame and never reaches this
+        // path -- so the frame is %frame itself and the per-site phi that used
+        // to select it is gone. Its code base is loop-invariant and comes from
+        // the bb0 hoist (%loc.codebase). The module body is called with a null
+        // %frame and has no hoist, so it keeps the phi (selecting
+        // ts->current_frame) and the per-site code-base derivation.
+        std::string fr;
+        std::string base;
+        if (!cur_main_) {
+            fr = "%frame";
+            base = "%loc.codebase";
+        } else {
+            std::string nn = fresh();
+            o_ << "  " << nn << " = icmp ne ptr %frame, null\n";
+            std::string use_arg = "lfa" + std::to_string(tmp_++);
+            std::string use_cur = "lfc" + std::to_string(tmp_++);
+            std::string have = "lfh" + std::to_string(tmp_++);
+            o_ << "  br i1 " << nn << ", label %" << use_arg
+               << ", label %" << use_cur << "\n";
+            o_ << use_cur << ":\n";
+            std::string cp = fresh();
+            o_ << "  " << cp << " = getelementptr inbounds i8, ptr " << ts
+               << ", i64 %loc.cur\n";
+            std::string cf = fresh();
+            o_ << "  " << cf << " = load ptr, ptr " << cp << "\n";
+            o_ << "  br label %" << have << "\n";
+            o_ << use_arg << ":\n";
+            o_ << "  br label %" << have << "\n";
+            o_ << have << ":\n";
+            fr = fresh();
+            o_ << "  " << fr << " = phi ptr [ %frame, %" << use_arg
+               << " ], [ " << cf << ", %" << use_cur << " ]\n";
+        }
         std::string fr_ok = fresh();
         o_ << "  " << fr_ok << " = icmp ne ptr " << fr << ", null\n";
         std::string store = "lfs" + std::to_string(tmp_++);
@@ -962,18 +1012,21 @@ private:
         o_ << "  br i1 " << fr_ok << ", label %" << store
            << ", label %" << done << "\n";
         o_ << store << ":\n";
-        std::string bp = fresh();
-        o_ << "  " << bp << " = getelementptr inbounds i8, ptr " << fr
-           << ", i64 %loc.exec\n";
-        std::string bits = fresh();
-        o_ << "  " << bits << " = load i64, ptr " << bp << "\n";
-        std::string masked = fresh();
-        o_ << "  " << masked << " = and i64 " << bits << ", %loc.mask\n";
-        std::string co = fresh();
-        o_ << "  " << co << " = inttoptr i64 " << masked << " to ptr\n";
-        std::string base = fresh();
-        o_ << "  " << base << " = getelementptr inbounds i8, ptr " << co
-           << ", i64 %loc.code\n";
+        if (cur_main_) {
+            // Module body: no hoisted code base; derive it from the frame.
+            std::string bp = fresh();
+            o_ << "  " << bp << " = getelementptr inbounds i8, ptr " << fr
+               << ", i64 %loc.exec\n";
+            std::string bits = fresh();
+            o_ << "  " << bits << " = load i64, ptr " << bp << "\n";
+            std::string masked = fresh();
+            o_ << "  " << masked << " = and i64 " << bits << ", %loc.mask\n";
+            std::string co = fresh();
+            o_ << "  " << co << " = inttoptr i64 " << masked << " to ptr\n";
+            base = fresh();
+            o_ << "  " << base << " = getelementptr inbounds i8, ptr " << co
+               << ", i64 %loc.code\n";
+        }
         std::string um1 = fresh();
         o_ << "  " << um1 << " = sub i32 " << unit1 << ", 1\n";
         std::string u64 = fresh();
