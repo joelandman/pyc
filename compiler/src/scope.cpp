@@ -1161,17 +1161,25 @@ struct FloatCandidates {
 };
 }  // namespace
 
+// Named parameters MAY stay float candidates (P2b). The argument object
+// stays in the frame slot and the slot's `.s` state byte fails closed: an
+// entry init copies the argument in (pyc_rt_unbox_float, PyFloat_CheckExact),
+// a non-exact argument lands in state 2 and takes the boxed path
+// transparently. This mirrors int_locals (C11, e75fc2d): "*args and **kwargs
+// are not ints. Named parameters do not." *args/**kwargs stay out of the
+// float set too -- they are tuples. The full slot list, stars included, is
+// still what function_locals sees.
 std::set<std::string> float_locals(const std::vector<std::string>& params,
                                   const std::vector<stmt>& body,
                                   const std::set<std::string>& captured,
-                                  const std::set<std::string>& ints) {
+                                  const std::set<std::string>& ints,
+                                  const std::set<std::string>& stars) {
     FloatCandidates c;
     c.ints = &ints;
     std::set<std::string> comp_only = comp_only_locals(params, body);
     for (const std::string& n : function_locals(params, body)) {
         c.cand.insert(n);
         // function_locals includes every slot name. Captured names are cells.
-        // Params stay leaves even though they are erased from cand below.
         if (!captured.count(n) && !ints.count(n) && !comp_only.count(n))
             c.slots.insert(n);
     }
@@ -1181,7 +1189,7 @@ std::set<std::string> float_locals(const std::vector<std::string>& params,
         for (const std::string& n : binds.comp_targets) c.cand.erase(n);
     }
     for (const std::string& n : captured) c.cand.erase(n);
-    for (const std::string& p : params) c.cand.erase(p);
+    for (const std::string& s : stars) c.cand.erase(s);
     for (const std::string& n : ints) c.cand.erase(n);
     {
         std::set<std::string> reads = all_reads(body);

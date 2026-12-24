@@ -41,6 +41,7 @@ std::set<std::string> int_locals(const std::vector<std::string>&,
 std::set<std::string> float_locals(const std::vector<std::string>&,
                                    const std::vector<pyc::ast::stmt>&,
                                    const std::set<std::string>&,
+                                   const std::set<std::string>&,
                                    const std::set<std::string>&);
 std::vector<std::string> function_locals(const std::vector<std::string>&,
                                         const std::vector<pyc::ast::stmt>&);
@@ -2683,7 +2684,7 @@ private:
             for (std::size_t i = 0; i < all_locals.size() && i < alias_raw.size(); ++i)
                 if (raw_ints.count(alias_raw[i])) published.insert(all_locals[i]);
             cur()->int_locals = std::move(published);
-            std::set<std::string> raw_fl = float_locals(slotnames, n.body, inner, raw_ints);
+            std::set<std::string> raw_fl = float_locals(slotnames, n.body, inner, raw_ints, star_names);
             float_locals_ = raw_fl;
             std::set<std::string> published_fl;
             for (std::size_t i = 0; i < all_locals.size() && i < alias_raw.size(); ++i)
@@ -2814,6 +2815,61 @@ private:
                 emit_br(join, n.loc);
                 set_block(join);
                 (void)iv;
+            }
+        }
+        // P2b: FloatLoad of a state-0 slot raises UnboundLocalError instead
+        // of deopting. Copy each float parameter into its slot from the
+        // frame. Exact floats land in state 1 with no extra reference.
+        // Anything else lands in state 2. A parameter the body never stores
+        // would leak that state-2 reference, so drop it: later loads only
+        // incref .b, and the frame slot keeps the object alive for the call.
+        {
+            std::set<std::string> param_writes = all_writes(n.body);
+            bool seed_ok = true;
+            for (const std::string& p : params) {
+                if (!float_locals_.count(p) || cells_.count(p)) continue;
+                auto sit = locals_.find(p);
+                if (sit == locals_.end()) continue;
+                std::uint32_t slot = sit->second;
+                ir::Value tok = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+                emit(ir::Instr{ir::Op::SlotTake, {}, tok, Ownership::Owned, p,
+                               slot, 0, n.loc, make_landing_pad(n.loc)});
+                mark_owned(tok);
+                ir::Value obj = call_capi_imm("PyTuple_GetItem", {tok}, 1, 1,
+                                              n.loc, &seed_ok);
+                if (!seed_ok) return false;
+                auto store_back = [&]() {
+                    emit(ir::Instr{ir::Op::StoreLocal, {obj}, std::nullopt,
+                                   Ownership::NotAnObject, p, slot, 0, n.loc,
+                                   std::nullopt});
+                };
+                if (param_writes.count(p)) {
+                    store_back();
+                    release(tok, n.loc);
+                    continue;
+                }
+                ir::Value dbl = cur()->fresh(ir::Type{ir::Type::Kind::Float64, {}});
+                std::uint32_t okb = new_block("fparam.float");
+                std::uint32_t bad = new_block("fparam.obj");
+                std::uint32_t join = new_block("fparam.join");
+                emit(ir::Instr{ir::Op::FloatUnbox, {obj}, dbl,
+                               Ownership::NotAnObject, p, okb, bad, n.loc,
+                               std::nullopt});
+                set_block(okb);
+                store_back();
+                release(tok, n.loc);
+                emit_br(join, n.loc);
+                set_block(bad);
+                store_back();
+                // .b holds one new reference. This name is not stored again,
+                // so that reference would outlive the frame. Drop it: later
+                // loads only incref .b, and the frame slot keeps the object
+                // alive for the duration of the call.
+                emit_decref(obj, n.loc);
+                release(tok, n.loc);
+                emit_br(join, n.loc);
+                set_block(join);
+                (void)dbl;
             }
         }
         quiet_locs_ = false;
@@ -3390,7 +3446,14 @@ private:
         if (returns != 1) return false;
         for (const std::string& p : cur()->params) {
             if (int_locals_.count(p)) *spec += 'i';
-            else if (float_locals_.count(p)) *spec += 'd';
+            // P2b: a float-candidate parameter would make the framed body
+            // FloatLoad its slot, and FloatLoad is not direct-ok. The direct
+            // body would either bail before its first statement or, worse,
+            // reference a .direct entry codegen declines to emit (a const
+            // argument at the callsite links against a missing symbol). Keep
+            // the 'd' spec unreachable, as it was before P2b, until the
+            // direct body can load param slots (the direct prologue already
+            // initialises them state-1; see notes/p2b-design.md §2.3).
             else return false;
         }
         return true;
