@@ -18,6 +18,18 @@ unboxing of a non-index element, a tile, or an unboxed list layout.
 The numeric-loop handoff is [PERF_HANDOFF.md](PERF_HANDOFF.md).
 CHARTER remains binding. §4 product rules were not changed.
 
+**2026-12-23 (profiling).** The perf bands above were re-measured and
+profiled: on all three workloads **the generated code never executes**
+— the runs are CPython bytecode under a statically-linked libpython,
+and the 1.33× band is a link-model artifact (TLS relaxation, PLT
+elimination). The i64-sum row above is stale in the other direction:
+current HEAD measures 0.071–0.074 s vs CPython 0.373–0.387 s
+(~5.1–5.4×) at the same N. Evidence, reconciliation, and the
+three-workstream plan (dispatch policy / native loop overhead /
+measurement + re-baseline): [NATIVE_PATH_FINDING.md](NATIVE_PATH_FINDING.md),
+[PERF_PLAN.md](PERF_PLAN.md). The re-baseline is P3 there; the table
+above stays the committed baseline until it lands.
+
 ## 2026-11-18 — re-enabled the `sum` genexpr fusion; corrected, ~1.0x (1.18x needs unboxing)
 
 The single-clause, non-async `sum(<genexpr>)` dispatch (`try_lower_fused_genexp`

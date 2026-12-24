@@ -1,0 +1,336 @@
+# PERF_PLAN — make native code execute, and make it worth executing
+
+**Date:** 2026-12-23. **Base:** `3b2f79b` on `devel`. Premise:
+[NATIVE_PATH_FINDING.md](NATIVE_PATH_FINDING.md) (read first — it is
+the evidence for everything below).
+
+Priority when this plan conflicts with anything: **correctness, then
+completeness, then performance** (CHARTER). I2 (no semantic
+divergence), I5 (oracle is the sysroot CPython; never hardcode
+expected output), I6 (`Lib/test` pass rate may not regress), I9 (a
+claim is measured or it is not made) bind every workstream below.
+
+The finding in one paragraph: the three perf workloads execute as
+CPython bytecode — their generated code never runs — because the
+warmup gate installs the native trampoline only on the third
+*native-dispatched* call, and every workload is rooted at a function
+called once from the native module body, whose callees therefore only
+ever receive ceval calls (which do not count). When native code does
+run (probes), a float loop is 0.89× — slower than CPython — because
+every store to an unboxed local mirrors into the frame slot through a
+runtime call plus a re-box ("the publish tax"), and the per-instruction
+position machinery prevents a tight loop. The fused i64 `sum`, which
+has neither tax, runs 5.1–5.4×. So the two questions are: **why
+doesn't native engage (P1)**, and **why does it lose when it does
+(P2)**, with **measurement infrastructure (P3)** underneath both.
+
+## Sequencing (read before picking a ticket)
+
+- P1, P2, P3 develop **in parallel** in separate worktrees, on
+  non-overlapping files (boundaries below are enforced; the coordinator
+  resolves anything outside them).
+- **Integration order: P2 first, then P1's policy flip, then a full
+  workload re-measure by P3.** P1 alone engages native code that is
+  currently slower than the ceval path it would replace (probe: 0.89×
+  vs the ceval band), so flipping dispatch policy before P2's probe
+  bar is met would *lower* the published ratios. P1's research,
+  tooling, and policy implementation proceed in parallel; only the
+  flip is gated.
+- `support.cpp` is a lock file with one writer at a time: P1 owns it
+  during P1. P2's runtime-side needs (forcing a publish inside
+  `pyc_rt_load_local`) are **reported, not implemented**, and become a
+  follow-up slice on `support.cpp` after P1 lands.
+- Every ticket below is a layer contract in the
+  [AGENT_DIRECTIVES.md](AGENT_DIRECTIVES.md) shape. Implement the
+  contract, not a wishlist. Guessing is banned; hypothesise-and-test
+  applies (two hypotheses that predict different observations, the
+  smallest discriminating experiment, a control that must keep
+  passing).
+
+## P1 — Native dispatch policy
+
+**Layer:** A2 (runtime). **Ticket owner:** SWE-runtime.
+**May edit:** `compiler/src/rt/support.cpp` (lock), `compiler/src/rt/entry.cpp`.
+**May not edit:** `lower.cpp`, `codegen.cpp`, `verify/**`, `frame.cpp`
+(report needs instead).
+
+**CONTRACT.** A dispatch policy under which hot functions actually
+execute natively, with a written equivalence argument for every
+observable state the old policy protected. The policy must answer:
+when does a pyc-managed function's code object reach the adaptive
+state CPython would put it in, and what does a caller's CALL cache do
+when the vectorcall changes under it?
+
+**The problem.** `kWarmupCalls = 2` + "count only native-dispatched
+calls" (support.cpp:1375, 1396) means a function rooted at a
+once-called entry never goes native, and neither do its callees
+(NATIVE_PATH_FINDING §2). nqueens' `rec` is called 4.7 M times — all
+from ceval frames — and stays bytecode forever.
+
+**Hypotheses (must be tested, not adopted).** They predict different
+observations:
+
+- **H1 — count ceval-arrived calls.** If the window counted calls
+  arriving from any dispatcher, nqueens `rec` / spectralnorm `mul`
+  would go native within a few calls; nbody `advance` (called once)
+  would still not. Test: a counting interposition (see experiments).
+  Known cost to measure: any vectorcall that is not
+  `_PyFunction_Vectorcall` keeps callers' CALL caches generic
+  (`SPEC_FAIL_CALL_VECTORCALL`, Python/specialize.c — cited at
+  support.cpp:1357–1366); measure what a generic CALL costs a ceval
+  caller that calls a pyc function in a loop.
+- **H2 — `direct_native` for every function** (trampoline at creation,
+  as the i64-sum shape already does). Engages native everywhere
+  including once-called entries. Predicted cost: code objects never
+  run through ceval, so adaptive state stays generic — observable via
+  `dis(adaptive=True)` and whatever `Lib/test` checks. Test: flip the
+  policy in `pyc_func_watch`, measure the I6 pass-rate delta and the
+  specialization-state diff (P3's tool).
+- **H3 — pre-specialize without executing.** `libpython.a` exports
+  `_Py_Specialize_BinaryOp`, `_Py_Specialize_Call`,
+  `_Py_Specialize_ForIter`, … (verified present in the sysroot). If a
+  code object can be driven to the post-warmup adaptive state without
+  running its body, `direct_native` becomes state-equivalent. These
+  are ceval-internal; equivalence must be **proven by diff** (P3's
+  tool against the oracle), never assumed. Research spike first; if
+  they cannot be driven to equivalence, close H3 with the measurement
+  that shows why.
+
+**Experiments (each with a control).**
+
+1. Root-cause confirmation: show nbody `main` / nqueens `solve` run in
+   ceval (warmup counter stays < 2; or trace the dispatch path).
+   Control: the i64-sum path engages on call 1.
+2. Build (with P3) the specialization-state diff tool; use it to
+   compare pyc vs oracle adaptive state under each policy.
+3. Implement H1 and H2 behind the existing `direct_native` seam where
+   possible; measure each on: the three workloads, the probe suite
+   (§Probe sources), the I6 pass rate, and the state diff.
+4. H3 spike: can `_Py_Specialize_*` be driven safely? Write down the
+   call context each one requires before answering.
+
+**INVARIANTS.** I2 (observable state parity is part of the old
+policy's job — do not trade it away silently), I5, I6 (pass rate may
+not regress; a policy that regresses it is reported, not shipped),
+I9. The GIL exclusion from PERF_HANDOFF.md stands (do not widen
+GIL-free regions as a side effect).
+
+**BANNED.** Flipping the policy without the measurements above. A
+policy chosen by taste. Editing `lower.cpp`/`codegen.cpp`. Changing
+`kWarmupCalls` semantics without the discriminating experiment.
+
+**DONE WHEN.** A policy is chosen with measured numbers (I6 pass
+rate, workload ratios, probe ratios, state diff), **or** a written
+"no policy passes" report with the falsifying measurement per
+hypothesis. The flip itself is gated on P2's bar (below) and on the
+coordinator's integration order.
+
+**NOT YOURS.** Changing what the warmup window is *for* (adaptive
+state parity) — that is a CHARTER-level question; escalate. The
+publish tax (P2). List unboxing (closed).
+
+**The bar for the flip:** P2's probe suite shows the native path at
+≥ 1.0× oracle ceval on the float-loop probe (or the coordinator
+accepts a documented exception), so engaging native does not lower
+the published band.
+
+## P2 — Native loop overhead (the publish tax and the loc machinery)
+
+**Layer:** A3/A4. **Ticket owner:** SWE-compiler.
+**May edit:** `compiler/src/lower.cpp` (lock), `compiler/src/codegen.cpp`
+(lock). This ticket owns both lock files for its duration.
+**May not edit:** `support.cpp`, `verify/**`, `frame.cpp` (report
+needs instead).
+
+**CONTRACT.** A generated function body whose steady-state loop costs
+no more per iteration than CPython's specialized eval loop, while
+preserving the TRACING.md contract exactly (LINE events, caret
+`instr_ptr`/`f_lineno`, tracer redirect, monitoring parity — the §2
+probes of TRACING.md must still pass: byte-identical 42-event
+monitoring stream, 2003-vs-2007 LINE events) and I2 (frame
+introspection sees correct values at every observation point).
+
+**The problem.** Measured: the native float loop is 0.89× (probe).
+Per-iteration costs beyond CPython's (NATIVE_PATH_FINDING §4): the
+frame-slot mirror (`emit_frame_store_boxed` → `pyc_rt_store_local`
+unconditional at codegen.cpp:2138/2436, plus re-box on publish), the
+per-instruction loc machinery ("dozens of blocks per instruction",
+codegen.cpp:1069–1074; 111 KB function, no tight loop survives
+optimization), and dead loop-counter boxing for the mirror.
+
+**Work items (each measured on the probe suite before/after).**
+
+1. **Quantify.** Per-iteration instruction count of the native loop
+   body (static disassembly + dynamic `perf annotate` on the probe);
+   classify every runtime call in the steady state: which serve an
+   observation path, which are bookkeeping. Publish the table.
+2. **Publish tax.** Move frame-slot mirroring off the store path.
+   Candidate designs — choose by measurement, and each needs a
+   soundness argument naming every frame-observation path:
+   (a) route stores to unboxed locals through the existing lazy `.d`
+   mechanism and force a publish at every observation point;
+   (b) inline the frame-slot store (emit the `PyStackRef` sequence
+   directly; the offsets are already known via the `%loc.*`
+   machinery) — removes the call, keeps eager mirroring;
+   (c) hybrid. **Soundness risk to probe explicitly:** a `sys.settrace`
+   tracer or `sys.monitoring` LINE callback installed *mid-loop* that
+   reads `frame.f_locals` must see current values — check what the
+   loc fast path (`c_tracefunc` check, codegen.cpp:1104–1112) and the
+   monitoring path actually gate, and write a probe for each
+   observation route (`locals()` in-loop, `f_locals` from a tracer,
+   `sys._getframe()` in a callee, traceback mid-loop). Forcing a
+   publish inside `pyc_rt_load_local` is `support.cpp` work: report
+   it, do not implement it.
+3. **Loc machinery.** Reduce the per-instruction block count without
+   breaking TRACING.md. Constraints: nbody `-O2` compile time stays
+   inside the 180 s clang budget (codegen.cpp:1071 note); the caret
+   and redirect semantics are contractual, not optional.
+4. **Shape survey (feeds P3 and the unboxing follow-up).** For each
+   shape below, write a probe, measure pyc vs oracle at current
+   codegen, and record which taxes apply: float accumulator loop
+   (the native_probe shape), int accumulator loop (overflow deopt
+   path), loop var unused, loop var read as object, tuple unpack in
+   loop, nested function call in loop (quiet-call path), fused i64
+   sum (the winner, as control). Deliverable: a table of
+   shape × ratio × applicable taxes.
+
+**INVARIANTS.** I2 (a publish that is too late is a correctness bug;
+the observation-route probes above are the gate), TRACING.md contract,
+I5, I1 (an unfixable construct gets a named diagnostic, never a wrong
+value), I9. The PERF_HANDOFF.md exclusions stand: no fast-math, no
+`nsw` without a fit proof, no list unboxing / tiles / packed buffers
+(FUSION_RUNTIME_FINDING.md is closed).
+
+**BANNED.** Dispatch chains on method/type names (I3). Special-casing
+a builtin. Touching `support.cpp`. "Optimizing" by changing what a
+program observes.
+
+**DONE WHEN.** (1) The quantification table exists; (2) the probe
+suite improves — bar: native float-loop probe ≥ 1.0× oracle (the P1
+flip gate), with every probe output byte-identical to the oracle;
+(3) TRACING.md probes still pass; (4) `make -C verify fast` passes
+with no new failures; (5) the shape-survey table is delivered.
+
+**NOT YOURS.** Dispatch policy (P1). The runtime side of publish
+forcing (report it). `verify/**` (P3 owns; ask the coordinator for a
+probe slot if you need one committed).
+
+## P3 — Measurement infrastructure and re-baseline
+
+**Layer:** A5 (verify). **Ticket owner:** verification agent per
+AGENT_DIRECTIVES.md A5 — reports to the user, does not fix the
+compiler, does not negotiate the bar down.
+**May edit:** `verify/**` only. **May not edit:** any `compiler/**`
+file.
+
+**CONTRACT.** The instruments P1 and P2 need, plus an honest
+re-baseline of the published numbers at current HEAD.
+
+**Deliverables.**
+
+1. **Specialization-state diff tool** (serves P1): run the same
+   program under pyc and under the oracle; dump `dis(adaptive=True)`
+   for every code object plus any monitoring-visible state; diff;
+   report divergences per program. Handle code objects that exist on
+   only one side (fused `<sumcomp>`) and warmup-count differences.
+   This is the instrument that decides H2/H3 in P1.
+2. **Native-engagement detector**: for a compiled binary + workload,
+   report whether and which `pyf*` functions executed (perf-sample
+   based, or an instrumented build with call counters). Serves P1
+   ("did the policy engage?") and must become a regression guard: a
+   workload silently falling back to ceval has to be visible.
+3. **Re-baseline** the three workloads + the i64-sum probes at
+   `3b2f79b`, documented protocol (clean env, `-O2`, 1 warmup + 7
+   runs, median, scrubbed `LD_LIBRARY_PATH`/`PYTHONPATH`), published
+   as a table. **Include the wall-vs-task-clock reconciliation**
+   (NATIVE_PATH_FINDING §8.1: harness oracle 1.750 s vs
+   `/usr/bin/time` oracle 1.50–1.57 s vs task clock ~1.54 s — the
+   harness adds ~0.2 s of non-CPU wall to the oracle only; determine
+   which number is right and why, with per-run data). Also explain or
+   record-as-unknown the oracle-side half of the i64-sum baseline
+   delta (§5) and the C14–C17 movements (§6).
+4. **Canary probes committed** under `verify/perf/` (oracle-
+   compared, no hardcoded expected values — I5): the native_probe
+   shape (float loop, native engages at ≥ 3 calls), the i64 sum, and
+   P2's shape-survey probes as they land. These are the native-path
+   canaries: if native regresses, a canary shows it even while the
+   workloads stay ceval.
+5. **I6 harness check**: confirm the `Lib/test` pass-rate measurement
+   (baseline 376/389) runs cleanly and repeatedly for P1's policy
+   experiments.
+
+**INVARIANTS.** I5/I5a (shapes-only collapsing, symmetric, recorded
+per case), I6, I9. The instrument measures; it does not infer. No
+severity ranking. Nothing dropped from the denominator.
+
+**BANNED.** Fixing the compiler. Storing an expected string. Editing
+`compiler/**`.
+
+**DONE WHEN.** Tools exist in `verify/` and are used by P1/P2 (ask
+the coordinator for the handoff); the re-baseline table is published
+with the anomaly reconciliation; canaries are committed; the I6 check
+is repeatable.
+
+**NOT YOURS.** Compiler fixes. The bar.
+
+## Probe sources
+
+Recreate under `/tmp/opencode/pyc-prof/` (or a worktree-local
+`probes/`); expected outputs come from the oracle at runtime, never
+from a string (I5).
+
+`native_probe.py` — the float-loop probe. Module body is native;
+`hot()` is called 6×, so calls 3–6 dispatch natively and the trampoline
+engages. At current codegen this measures ~0.89× (the publish tax).
+This is P2's primary bar-measuring probe:
+
+```python
+def hot(x):
+    s = 0.0
+    for i in range(2000000):
+        s += x * 1.0000001
+        x = x * 0.9999999
+    return s
+
+r = 0.0
+for _ in range(6):
+    r += hot(2.0)
+print("%.6f" % r)
+```
+
+`i64sum_probe.py` — the fused-shape control (5.1–5.4× today):
+
+```python
+def f(n):
+    return sum(i for i in range(n))
+
+print(f(20000000))
+```
+
+`i64_module.py` — the module-level fused shape (the documented
+FUSION_RUNTIME_FINDING shape):
+
+```python
+print(sum(i for i in range(20000000)))
+```
+
+## Measurement protocol (all tickets)
+
+```bash
+export PYC_SYSROOT=$HOME/opt/py-sysroots/cp314-3.14.7-tier1
+# ALWAYS scrub: a stale LD_LIBRARY_PATH on this host shadows the
+# sysroot with CPython 3.14.5 (NATIVE_PATH_FINDING §7).
+env -u LD_LIBRARY_PATH -u PYTHONPATH ...
+make -C compiler                          # builds compiler/tools/pyc
+./compiler/tools/pyc prog.py -o out -O2   # ~60 s per binary
+```
+
+- Oracle: `$PYC_SYSROOT/bin/python3`. Never a bare `python3`.
+- Timings: 1 warmup + 7 runs, median (`verify/perf_run.py` protocol).
+- `perf`: `kernel.perf_event_paranoid` is currently **1** for this
+  work (lowered from 4; the coordinator restores it at integration).
+  Do not restore it mid-flight. Record flat: `perf record -F 3997`.
+- Compiled binaries take their own argv (nbody takes `500000`, not
+  the source path).
+- Quote ratios with the method that produced them (harness wall vs
+  `/usr/bin/time` vs task clock — they disagree; §8.1).

@@ -17,6 +17,17 @@ Ticket text and probes live in [CORRECTNESS.md](CORRECTNESS.md). The
 closed list-layout decision is [FUSION_RUNTIME_FINDING.md](FUSION_RUNTIME_FINDING.md).
 The earlier int-unboxing argument is [UNBOXING.md](UNBOXING.md).
 
+**2026-12-23 addendum (profiling).** These bands were re-measured and
+profiled the same day: **the generated code does not execute on any of
+the three workloads.** The hot loop is CPython's own eval loop; the
+1.33× / 1.35× / 1.17× ratios are the static-link model (TLS
+relaxation, PLT elimination), not codegen. The "what is still open,
+and the ceiling" section below assumed native execution and its
+estimates do not stand as ceilings. The "a different warmup" exclusion
+was measured under that same assumption and is re-examined as P1.
+Full evidence and the work plan: [NATIVE_PATH_FINDING.md](NATIVE_PATH_FINDING.md)
+and [PERF_PLAN.md](PERF_PLAN.md).
+
 ## Where we are
 
 The language baseline at `e4bdb8c` is 936/936 impactful, 934
