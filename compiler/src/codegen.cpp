@@ -2459,11 +2459,37 @@ private:
         std::string is1 = fresh();
         o_ << "  " << is1 << " = icmp eq i8 " << s << ", 1\n";
         o_ << "  br i1 " << is1 << ", label %" << fast << ", label %" << box << "\n";
+        // C18: a state-1 object read must return a STABLE object, not a fresh
+        // box per read, or `y is z` / `x is x` disagree with CPython. The
+        // frame slot is the object position: publish THIS slot when .d=1 (box
+        // .v into localsplus, clear .d), then read the slot back. .d=0 means
+        // the slot already holds the current value (param init, a boxed store,
+        // or an earlier publish all write it and clear .d). The result is owned
+        // (load_local increfs) exactly like the old PyFloat_FromDouble, so
+        // every caller's release is unchanged. Hot fadd/fsub/fmul read .v via
+        // emit_float_load and never reach here.
         o_ << fast << ":\n";
+        std::string d = fresh(), dirty = fresh();
+        std::string pub = "fbp" + std::to_string(tmp_++);
+        std::string robj = "fbo" + std::to_string(tmp_++);
+        o_ << "  " << d << " = load i8, ptr " << p << ".d\n";
+        o_ << "  " << dirty << " = icmp eq i8 " << d << ", 1\n";
+        o_ << "  br i1 " << dirty << ", label %" << pub << ", label %" << robj << "\n";
+        o_ << pub << ":\n";
         need("declare ptr @PyFloat_FromDouble(double)");
+        need("declare void @pyc_rt_decref(ptr)");
         std::string fv = fresh(), bp = fresh();
         o_ << "  " << fv << " = load double, ptr " << p << ".v\n";
         o_ << "  " << bp << " = call ptr @PyFloat_FromDouble(double " << fv << ")\n";
+        emit_frame_store_boxed(in.target, bp);
+        o_ << "  call void @pyc_rt_decref(ptr " << bp << ")\n";
+        o_ << "  store i8 0, ptr " << p << ".d\n";
+        o_ << "  br label %" << robj << "\n";
+        o_ << robj << ":\n";
+        need("declare ptr @pyc_rt_load_local(ptr, i32, ptr)");
+        std::string obj = fresh();
+        o_ << "  " << obj << " = call ptr @pyc_rt_load_local(ptr %frame, i32 "
+           << in.target << ", ptr " << cstr(in.text) << ")\n";
         o_ << "  br label %" << join << "\n";
         o_ << box << ":\n";
         need("declare void @pyc_rt_incref(ptr)");
@@ -2472,7 +2498,7 @@ private:
         o_ << "  call void @pyc_rt_incref(ptr " << bo << ")\n";
         o_ << "  br label %" << join << "\n";
         o_ << join << ":\n";
-        o_ << "  " << v(*in.result) << " = phi ptr [ " << bp << ", %" << fast
+        o_ << "  " << v(*in.result) << " = phi ptr [ " << obj << ", %" << robj
            << " ], [ " << bo << ", %" << box << " ]\n";
         tail_label_[cur_block_] = join;
         check(in, v(*in.result), true);
