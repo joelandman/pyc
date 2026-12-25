@@ -187,10 +187,15 @@ verify/perf/baseline.json). Outputs byte-identical to oracle everywhere
 
 ## I6 / gates
 
+- Controls under H1: native_probe engaged (pyf1_hot 65.7% samples),
+  i64sum engaged (pyf3__sumcomp_) — the direct_native / 6-call shapes
+  behave identically under H1.
 - fast (current baseline, pre-edit): 914/914, 100% (fast_baseline.log).
 - fast under H1: 914/914, 100%, RC=0 (fast_h1.log) — no new failures.
 - fast under H2 (prior session): 913/914 — except_exc_collect I1 failure.
-- fast default-off on edited source: see fast_default_edited.log.
+- fast default-off on edited source: **914/914, 100%, RC=0**
+  (fast_default_edited.log) — the default path of the edited support.cpp
+  is confirmed clean; the H1/H2 seams change nothing when off.
 - s_float bar: current 1.67×, H1 1.67×, H2 1.79× oracle — all ≥1.0×.
 - Full `verify metric` (Lib/test) NOT run: the chosen policy is default-off
   (behaviorally identical to f5ce3b2, whose metric is devel's published
@@ -229,7 +234,7 @@ verify/perf/baseline.json). Outputs byte-identical to oracle everywhere
   div=0 on s_float/s_cevalcall/nqueens (measured).
 - nbody: UNCHANGED (1.32 s same-session; H1 also neutral — the regression
   is H2-only).
-- I6: fast 914/914 baseline; default-off-on-edited pending confirmation.
+- I6: fast 914/914 baseline; default-off-on-edited 914/914 (confirmed).
 
 ## Coordination needs
 
