@@ -1216,3 +1216,99 @@ test.
   that breaks eval is a wrong fix.
 - MAY edit: support.cpp, entry.cpp, frame.cpp (sole writer this ticket).
   MAY NOT edit: verify/**, rebuild/**. Report any need outside rt/.
+
+## C20 — native-frame reference liveness (weakref target kept alive)
+
+**Status: OPEN — filed for Architect** (2026-12-25). **Latent** under the
+shipped default-off dispatch policy (the PR gate never triggers it); it
+blocks any future create-time-arming policy. Provenance: P1 (native
+dispatch policy) reported this as the disqualifier for its H2
+(`direct_native`) hypothesis; formalized here as a correctness slice.
+Detail: `notes/p1-findings.md` §"H2 corpus I1 failure"; the escalation
+is also recorded in `rebuild/PERF_PLAN.md` §P1 and `rebuild/STATUS.md`.
+
+**The divergence (measured 2026-12-25; reproduced independently by the
+coordinator on the integrated tree).** Case:
+`verify/corpus/language/except_exc_collect.py` — raises an exception
+carrying a reference to `obj`, catches it, drops the local, `gc.collect()`s,
+and asserts the weakref target is collectable (`wr() is None` → `True`).
+Same binary/toolchain, four configurations:
+
+- oracle (CPython 3.14.7): `as True / bare True` — the reference.
+- pyc, current policy (default-off, lazy warmup gate): `True / True` — correct.
+- pyc, H1 (`PYC_P1_COUNT_CEVAL=1`, count ceval-arrived calls): `True / True` — correct.
+- pyc, H2 (`PYC_P1_FORCE_DIRECT=1`, create-time-armed / 0-ceval-run):
+  **`as False / bare False`** — a **silent wrong answer (I1)**.
+
+Under H2 the weakref target is kept alive: `wr()` returns the object
+instead of `None`. A silent wrong answer is the worst outcome available
+under the CHARTER (I1) — worse than a crash, far worse than a refusal.
+
+**Localization (measured by P1).** P1's localization probe (exc3.py:
+`inner` called 3× so it goes native under H1) shows H1 still CORRECT and
+H2 wrong. So the bug is **not "ran native" per se**: a function that ran
+a ceval frame first and then went native (H1's warmup path) is correct.
+It requires H2's **create-time-armed / 0-ceval-run profile** — a function
+whose trampoline is armed at creation and that never runs a ceval frame.
+Under the shipped lazy-warmup-gate policy the trampoline is armed only
+after `kWarmupCalls` (=2) *native-dispatched* calls, which requires a
+ceval frame to have run and dispatched first; a once-called entry
+(nqueens `solve`, warmup=1) and a ceval-`MAKE_FUNCTION`-created closure
+(nqueens `rec`, UNBOUND) are never counted. So the shipped policy never
+arms a 0-ceval-run function and never triggers this. **The bug is latent,
+not live** — which is why `verify fast` is 914/914 on the shipped tree.
+
+**Mechanism (hypothesis — the Architect should confirm by measurement,
+not assume).** Native execution holds a reference to the weakref target
+that ceval would release. In the ceval path the `except` handler's
+reference to `obj` is dropped when the handler exits, so after
+`obj = None; gc.collect()` the target is collectable and `wr()` is
+`None`. Under H2's create-time-armed native frame some reference — the
+frame slot holding the exception object, or the trampoline's
+argument/return liveness — keeps the target reachable across the
+`gc.collect()`. The exact slot is unconfirmed; this is A2-runtime /
+frame / trampoline territory, outside P1's `support.cpp` lock.
+
+**Why it matters (the parking condition).** This is the disqualifier for
+H2 (uniform `direct_native`) and it blocks **any** future create-time
+arming policy. The nqueens 12.7× opportunity (P1) needs create-time
+arming to reach nqueens' unbound `rec`; it is parked until (this bug is
+fixed) AND (P2 makes native bodies win at call-heavy shapes).
+Shape-conditional arming would be I3 callsite dispatch — escalated to
+the Architect, not implemented.
+
+**Fix direction (for the Architect — choose by measurement).** The fix
+is native-frame / trampoline reference liveness: a native frame must
+release references to objects that the corresponding ceval scope would
+release when it exits (exception-handler scope, argument scope). Do NOT
+fix by special-casing the test, by disabling native, or by making the
+shipped lazy gate a permanent workaround — the bug must be fixed so
+create-time arming becomes safe. Note I1a: a refusal to arm is a
+hypothesis, not a resting place; but here the shipped policy is not
+refusing — it is correct — and the defect is in the native frame's
+reference management, reachable only when arming is moved to creation.
+
+**Gates (for the eventual fix).**
+
+- `except_exc_collect.py` prints `as True / bare True` (byte-identical
+  to the oracle) under BOTH the default-off policy AND the
+  create-time-arming profile (however that is eventually exposed; the P1
+  seam `PYC_P1_FORCE_DIRECT` is the current reference).
+- `make -C verify fast`: 914/914, no new failures.
+- A corpus case that exercises the create-time-arming path, so the
+  regression is caught by the PR gate rather than by an env-gated
+  experiment. The existing `except_exc_collect` does NOT trigger under
+  the shipped policy, so it is not by itself a sufficient regression
+  gate for this bug.
+- No regression in the nbody / spectralnorm / nqueens bands.
+
+**Constraints.**
+
+- A2-runtime / frame / trampoline territory (`compiler/src/rt/`,
+  `compiler/include/pyc/rt/`; frame liveness). Outside the P1 ticket's
+  boundaries — that is why it is filed here, not fixed.
+- I1 invariant: a silent wrong answer is the worst outcome. This bug is
+  exactly that class; it must not ship under any arming policy until fixed.
+- Do not unbox a vector/tile/list to fix this (Fusion invariant,
+  `rebuild/FUSION_RUNTIME_FINDING.md`); the fix is reference liveness,
+  not layout.

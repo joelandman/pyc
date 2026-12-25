@@ -104,7 +104,8 @@ detail: `notes/p1-findings.md` + the PERF_PLAN.md §P1 result paragraph.
   uniform flip is not beneficial; the win is shape-specific.
 - **Escalated to the Architect (coordination needs):** (1) the
   native-frame reference-liveness bug (I1; triggers only under
-  0-ceval-run arming) blocks any future create-time arming; (2) the
+  0-ceval-run arming) blocks any future create-time arming —
+  formalized as **C20** in `CORRECTNESS.md`; (2) the
   nqueens 12.7× opportunity is parked until that bug is fixed AND P2
   makes native bodies win at call-heavy shapes — shape-conditional
   arming would be I3 callsite dispatch, so it is escalated, not

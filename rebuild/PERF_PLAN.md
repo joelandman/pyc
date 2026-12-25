@@ -154,7 +154,8 @@ implemented/tested with controls; full detail in `notes/p1-findings.md`:
   weakref liveness; reproduced + localized — it needs the 0-ceval-run
   arming profile) AND full adaptive-state divergence. Not shippable.
   The I1 bug (native-frame reference liveness) is escalated to the
-  Architect; it blocks any future create-time arming.
+  Architect — formalized as **C20** in `CORRECTNESS.md`; it blocks any
+  future create-time arming.
 - **H3** (`_Py_Specialize_*` pre-specialization): closed by
   measurement — adaptive state is run-type-sequence dependent and
   mutable (mono→ADD_INT, poly→ADD_FLOAT); the entry points need
