@@ -57,6 +57,25 @@ divergence must be measured against the runtime actually being targeted, and
 that makes the parse oracle and the differential oracle the same binary
 (`rebuild/VERSION_TARGETING.md`).
 
+## P3 measurement instruments (PERF_PLAN §P3)
+
+Three tools alongside the differential harness (none of them judges
+correctness against a stored value; details in
+`verify/notes/p3-tools.md`):
+
+- `spec_diff.py` — specialization-state diff, pyc vs oracle per program:
+  `co_code` + `dis(adaptive=True)` for every code object reachable from
+  module globals, dumped on both sides with the same trailer, diffed.
+  The instrument behind P1's H2/H3 equivalence question.
+- `native_engage.py` — native-engagement detector: static `pyf*` symbol
+  list + perf-sample attribution (native vs ceval vs other).
+  `--fail-if-no-native` is the regression guard: a workload silently
+  falling back to ceval exits 1.
+- `perf_canary.py` + `perf/canary/` — eight native-path canary probes
+  (the P2 shape survey + the module-level i64 sum): correctness vs the
+  oracle at runtime, 1 warmup + 7 runs median, ratio = oracle/pyc, and
+  engagement in one record. The P1 flip gate is `--only s_float`.
+
 ## Flags — measurements, not a severity scale
 
 Each case runs the oracle, compiles, runs the binary, then runs the oracle
