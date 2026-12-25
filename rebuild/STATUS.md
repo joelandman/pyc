@@ -30,6 +30,49 @@ measurement + re-baseline): [NATIVE_PATH_FINDING.md](NATIVE_PATH_FINDING.md),
 [PERF_PLAN.md](PERF_PLAN.md). The re-baseline is P3 there; the table
 above stays the committed baseline until it lands.
 
+## 2026-12-25 — P1 integrated: dispatch policy investigated — NO policy passes; keep current (default-off)
+
+Integrated on `devel` (`65d5341`): P1 (native dispatch policy,
+PERF_PLAN §P1) tested all three hypotheses with controls and concluded
+**no policy passes — the current (default-off) policy is kept.** Full
+detail: `notes/p1-findings.md` + the PERF_PLAN.md §P1 result paragraph.
+
+- **Root cause confirmed:** the lazy warmup gate (kWarmupCalls=2,
+  counts only native-dispatched calls) means a once-called entry never
+  goes native; nqueens runs 0% native and its `rec` is UNBOUND (created
+  by ceval's MAKE_FUNCTION, so no wrapper ever counts it).
+- **H1** (count ceval-arrived calls, `PYC_P1_COUNT_CEVAL`): engages
+  nothing hot — nqueens structurally unreachable, spectralnorm ~3%
+  slower — and costs caller-CALL specialization (a measured 2.7×
+  generic-CALL tax on s_cevalcall + a `dis(adaptive=True)` divergence).
+  Not adopted.
+- **H2** (uniform `direct_native`, `PYC_P1_FORCE_DIRECT`): the nqueens
+  12.7× / spectralnorm 1.08× wins are real, but nbody regresses 4.0×
+  (tuple-unpack shape) AND the corpus shows an **I1 silent wrong
+  answer** (`except_exc_collect` weakref liveness — reproduced +
+  localized by the coordinator: oracle/current `as True`, H2 `as
+  False`) AND full adaptive-state divergence. Not shippable.
+- **H3** (`_Py_Specialize_*` pre-specialization): closed by
+  measurement — adaptive state is run-type-sequence dependent and
+  mutable; the entry points need runtime context only execution
+  provides. Linkage is not the blocker.
+- **Flip gate refined:** the s_float bar (≥1.0×, currently 1.67×) holds
+  under every policy, but H2 violates the gate's intent on nbody. A
+  uniform flip is not beneficial; the win is shape-specific.
+- **Escalated to the Architect (coordination needs):** (1) the
+  native-frame reference-liveness bug (I1; triggers only under
+  0-ceval-run arming) blocks any future create-time arming; (2) the
+  nqueens 12.7× opportunity is parked until that bug is fixed AND P2
+  makes native bodies win at call-heavy shapes — shape-conditional
+  arming would be I3 callsite dispatch, so it is escalated, not
+  implemented.
+- **Seams kept in-tree** for the Architect: `PYC_P1_COUNT_CEVAL`,
+  `PYC_P1_FORCE_DIRECT`, `PYC_P1_WARMUP_DEBUG` are env-gated,
+  default-off. `verify fast` on the edited source default-off: 914/914
+  (baseline and H1 also 914/914; H2 913/914 — the I1 case).
+- **nbody account:** the regression is H2-only; the chosen policy
+  leaves nbody untouched (1.32 s, 1.33× oracle).
+
 ## 2026-12-25 — P3 integrated; measurement instruments + canaries landed; I6 repeatability confirmed; re-baseline gated on P1
 
 Integrated on `devel` (`1cacbde`): P3 (A5 verification) delivered the

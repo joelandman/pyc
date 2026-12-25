@@ -134,6 +134,46 @@ publish tax (P2). List unboxing (closed).
 accepts a documented exception), so engaging native does not lower
 the published band.
 
+**P1 result (2026-12-25, commits `f5ce3b2` `52ed862` `42f390d`,
+merged to `devel` at `65d5341`): NO policy passes — the current
+(default-off) policy is kept.** All three hypotheses were
+implemented/tested with controls; full detail in `notes/p1-findings.md`:
+
+- **H1** (count ceval-arrived calls, `PYC_P1_COUNT_CEVAL`): engages
+  nothing hot. nqueens is structurally unreachable — `solve` is
+  called once and `rec` is UNBOUND (created by ceval's MAKE_FUNCTION,
+  so no wrapper ever counts it); spectralnorm's callees engage but the
+  workload is ~3% slower (native bodies lose at that shape); a new
+  `s_cevalcall` probe measures the generic-CALL tax at 2.7×; and it
+  costs caller-CALL specialization (SPEC_FAIL_CALL_VECTORCALL, a real
+  `dis(adaptive=True)` divergence). Not adopted.
+- **H2** (`direct_native` everywhere, `PYC_P1_FORCE_DIRECT`): the
+  nqueens 12.7× / spectralnorm 1.08× / s_float 1.07× wins are real,
+  but nbody regresses 4.0× (the tuple-unpack `advance` shape) AND the
+  corpus shows an **I1 silent wrong answer** (`except_exc_collect`
+  weakref liveness; reproduced + localized — it needs the 0-ceval-run
+  arming profile) AND full adaptive-state divergence. Not shippable.
+  The I1 bug (native-frame reference liveness) is escalated to the
+  Architect; it blocks any future create-time arming.
+- **H3** (`_Py_Specialize_*` pre-specialization): closed by
+  measurement — adaptive state is run-type-sequence dependent and
+  mutable (mono→ADD_INT, poly→ADD_FLOAT); the entry points need
+  runtime context only execution provides. Linkage is not the blocker
+  (the symbols are global in the static .a).
+- **The flip gate is refined, not just met:** the s_float bar (≥1.0×)
+  holds under every policy, but the gate's intent ("engaging native
+  does not lower the published band") is violated by H2 on nbody. A
+  uniform flip is not beneficial; the win is shape-specific.
+- The **nqueens 12.7× opportunity is parked** until (1) the I1
+  frame-liveness bug is fixed and (2) P2 makes native bodies win at
+  call-heavy shapes. Shape-conditional arming would be I3 callsite
+  dispatch — escalated to the Architect, not implemented.
+- Gates: `verify fast` 914/914 on baseline / H1 / default-off-on-edited
+  source; H2 913/914 (the I1 case). s_float ≥1.67× under all policies.
+  `spec_diff`: current policy div=0 on every probe. The H1/H2/
+  instrumentation seams are env-gated, default-off, and kept in-tree
+  for the Architect.
+
 ## P2 — Native loop overhead (the publish tax and the loc machinery)
 
 **Layer:** A3/A4. **Ticket owner:** SWE-compiler.
