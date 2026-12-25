@@ -8,7 +8,7 @@ section is that day's measurement.
 |---|---|
 | language + known-gaps + concurrency | `compiler/baseline-language.json`: **936/936** impactful, 934 byte-identical. `STDERR_DIFFERS` only on `case_208.py` and `case_209.py`. Recorded on this host at `-O0`, 32 jobs. |
 | corpus on disk | 914 language + 12 known-gaps + 10 concurrency = **936** files. The baseline matches that set. |
-| `Lib/test` (I6) | `compiler/baseline-libtest.json`: **376/389 (96.66%)**, `-O0`, sysroot 3.14.7, `--stdlib`, measured 2026-11-07. |
+| `Lib/test` (I6) | `compiler/baseline-libtest.json`: **376/389 (96.66%)**, `-O0`, sysroot 3.14.7, `--stdlib`, measured 2026-12-25 (refresh — count unchanged from 2026-11-07). |
 | i64 `sum` | `sum(i for i in range(...))` and an i64 constant element, no filter, `direct_native`. Once-called `-O2`, N=20_000_000: 0.63–0.66s versus CPython 1.19s. |
 | other `sum` shapes | Boxed `<sumcomp>` forced on: 3.86s versus 1.21s. Unboxing only the matmul index was about 10× slower and was reverted. Tiles and an unboxed list layout are rejected. [FUSION_RUNTIME_FINDING.md](FUSION_RUNTIME_FINDING.md). |
 | `@region` | Stripped before lowering. Filter: `compiler/tools/pyc_trace_filter.py`. [TRACING.md](TRACING.md). |
@@ -29,6 +29,39 @@ three-workstream plan (dispatch policy / native loop overhead /
 measurement + re-baseline): [NATIVE_PATH_FINDING.md](NATIVE_PATH_FINDING.md),
 [PERF_PLAN.md](PERF_PLAN.md). The re-baseline is P3 there; the table
 above stays the committed baseline until it lands.
+
+## 2026-12-25 — I6 baseline refreshed: 376/389 confirmed stable across C18/C19/P1/P2/P3; test_frame cleans up
+
+Item 2 of the post-P1 follow-ups. Ran a fresh `make -C verify metric`
+on the current base (post-re-baseline — i.e. after C18/C19/P1/P2/P3
+all landed) and refreshed `compiler/baseline-libtest.json` to that run
+via `measure_compare.py --update`. (That is the libtest baseline's
+refresh mechanism — note `make -C verify accept` updates the
+*language*-corpus baseline, not this one; an earlier framing conflated
+the two.)
+
+- **Result: 376/389 (96.66%), comparator "OK — nothing regressed."**
+  The count is identical to the committed baseline. The "~375/389
+  staleness" that motivated the refresh was **load jitter**: P3's
+  three runs (load 5.1–7.7) hit a `test_argparse` compile-timeout
+  phantom (which passes on single-case re-run); this run
+  `test_argparse` passes cleanly (`flags=[]`).
+- **Case-level delta:** `test_frame.py` `STDERR_DIFFERS` → **clean**
+  (a genuine cleanup; the `clean` count goes 375→376);
+  `test_fork1.py` dropped its stderr diff (still `ORACLE_UNSTABLE`);
+  `test_signal.py` gained `ORACLE_UNSTABLE` (still `STDOUT_DIFFERS`,
+  itimer timing). The latter two are jitter-class, failing before and
+  after — not regressions.
+- **`test_xpickle` passes** (`flags=[]`) — C19 holds at the harness
+  level, consistent with P3's 3-run repeatability check.
+- **I6 stability is now confirmed across the whole recent arc:**
+  376/389 before and after C18/C19/P1/P2/P3/re-baseline. P1 shipped
+  default-off, so I6 is untouched by construction — this run measures
+  that.
+- Baseline updated in place (`passing` 376 unchanged; `clean`
+  375→376; `ORACLE_UNSTABLE` 9→10, `STDERR_DIFFERS` 5→3 from the
+  three cases above). Schema 4, jobs 32, sysroot 3.14.7 — unchanged,
+  so future comparisons stay schema-compatible.
 
 ## 2026-12-25 — P3 re-baseline integrated; full workload re-measure; §8.1 anomaly closed as a measurement defect
 

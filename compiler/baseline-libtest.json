@@ -33,14 +33,14 @@
   },
   "total": 389,
   "passing": 376,
-  "clean": 375,
+  "clean": 376,
   "pass_rate": 96.65809768637533,
   "counts": {
-    "ORACLE_UNSTABLE": 9,
+    "ORACLE_UNSTABLE": 10,
     "TIMEOUT": 1,
     "STDOUT_DIFFERS": 9,
     "EXIT_DIFFERS": 2,
-    "STDERR_DIFFERS": 5
+    "STDERR_DIFFERS": 3
   },
   "results": [
     {
@@ -1949,8 +1949,7 @@
       "case": "Lib/test/test_fork1.py",
       "path": "/home/joe/opt/py-sysroots/cp314-3.14.7-tier1/lib/python3.14/test/test_fork1.py",
       "flags": [
-        "ORACLE_UNSTABLE",
-        "STDERR_DIFFERS"
+        "ORACLE_UNSTABLE"
       ],
       "diagnostic": "",
       "normalizers": [
@@ -1997,9 +1996,7 @@
     {
       "case": "Lib/test/test_frame.py",
       "path": "/home/joe/opt/py-sysroots/cp314-3.14.7-tier1/lib/python3.14/test/test_frame.py",
-      "flags": [
-        "STDERR_DIFFERS"
-      ],
+      "flags": [],
       "diagnostic": "",
       "normalizers": [
         "elapsed"
@@ -4184,13 +4181,14 @@
       "case": "Lib/test/test_signal.py",
       "path": "/home/joe/opt/py-sysroots/cp314-3.14.7-tier1/lib/python3.14/test/test_signal.py",
       "flags": [
+        "ORACLE_UNSTABLE",
         "STDOUT_DIFFERS"
       ],
       "diagnostic": "",
       "normalizers": [
         "elapsed"
       ],
-      "oracle_varied": false,
+      "oracle_varied": true,
       "oracle_timed_out": false,
       "exit": {
         "oracle": 0,
