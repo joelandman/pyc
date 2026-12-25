@@ -9,6 +9,14 @@ All three: `export PYC_SYSROOT=$HOME/opt/py-sysroots/cp314-3.14.7-tier1`
 and run under `env -u LD_LIBRARY_PATH -u PYTHONPATH`. Oracle is always
 `$PYC_SYSROOT/bin/python3`.
 
+Env note (measured on this host): the tools run their children under
+`verify/measure.py:child_env`, which STRIPS `LD_LIBRARY_PATH` (the §7
+shadow trap) and pins PYTHONHASHSEED. `PYTHONPATH` is not stripped by
+`child_env` (it is not, and this host does not set one — checked
+2026-12-25); the invoking shell's `env -u PYTHONPATH` covers it, as the
+ticket protocol prescribes. Do not change `child_env` from P3: the
+existing gates are measured under it.
+
 ## 1. spec_diff.py — specialization-state diff (decides H2/H3)
 
     ./verify/spec_diff.py prog.py [--argv ...] [--pyc-flag=-O0] [--out DIR]
