@@ -1412,11 +1412,58 @@ static int p1_force_direct() {
     return v;
 }
 
+// P1 policy experiment (temporary, env-gated). H1: count calls arriving
+// from ceval toward the warmup window. The window counter is only reached
+// by the pyc dispatch entries (pyc_rt_call*), so a function called
+// exclusively from ceval frames never engages (NATIVE_PATH_FINDING §2).
+// H1 installs a counting wrapper as the function's vectorcall AT CREATION:
+// every call -- ceval or native-dispatched -- arrives there, is counted,
+// and the call that observes done == kWarmupCalls swaps in the native
+// trampoline and executes natively (same off-by-one as pyc_warmup_dispatch).
+// The warmup calls still execute through _PyFunction_Vectorcall, so the
+// code object specializes in ceval exactly as CPython would -- adaptive-
+// state parity is kept, unlike H2. The cost mirrors H2's: the wrapper is
+// a non-standard vectorcall, so callers' CALL opcodes cannot specialize
+// onto this function (SPEC_FAIL_CALL_VECTORCALL) while the window is open
+// -- and not after the swap either, since func_vectorcall is non-standard
+// too. Unbound functions (created by ceval's MAKE_FUNCTION inside a
+// ceval-running body, e.g. nqueens' rec) get no wrapper: they have no
+// Bound and the trampoline would refuse them.
+static int p1_count_ceval() {
+    static int v = -1;
+    if (v < 0) {
+        const char* s = getenv("PYC_P1_COUNT_CEVAL");
+        v = (s && s[0] == '1') ? 1 : 0;
+    }
+    return v;
+}
+
+PyObject* p1_counting_vectorcall(PyObject* callable, PyObject* const* args,
+                                 size_t nargsf, PyObject* kwnames) {
+    Bound* b = bound_from_func(callable);
+    if (b) {
+        uint32_t done = b->warmup_calls.fetch_add(1, std::memory_order_relaxed);
+        if (done >= kWarmupCalls) {
+            // Window closed: this call is the first native one.
+            PyFunction_SetVectorcall(reinterpret_cast<PyFunctionObject*>(callable),
+                                     func_vectorcall);
+            return trampoline(callable, args, PyVectorcall_NARGS(nargsf),
+                              nullptr, kwnames);
+        }
+    }
+    return _PyFunction_Vectorcall(callable, args, nargsf, kwnames);
+}
+
 // Count one native-dispatched call toward the callee's warmup window and
 // install the trampoline when the window closes. It must run BEFORE the
 // dispatch: the call that observes done == kWarmupCalls is the first one
 // that executes natively.
 static void pyc_warmup_dispatch(PyObject* callable) {
+    // H1: the counting wrapper (p1_counting_vectorcall) sits on the
+    // vectorcall and counts EVERY call, native-dispatched included --
+    // PyObject_Vectorcall below routes through it. Counting here too
+    // would double-count.
+    if (p1_count_ceval()) return;
     if (!PyFunction_Check(callable)) return;
     Bound* b = bound_from_func(callable);
     if (!b) return;
@@ -1467,12 +1514,21 @@ int pyc_func_watch(PyFunction_WatchEvent ev, PyFunctionObject* func, PyObject* n
             g_func_bound[fn] = b;
             if (b->direct_native)
                 PyFunction_SetVectorcall(func, func_vectorcall);
+            else if (p1_count_ceval())
+                // H1: counting wrapper from birth; see p1_count_ceval.
+                PyFunction_SetVectorcall(func, p1_counting_vectorcall);
         }
     } else if (ev == PyFunction_EVENT_MODIFY_CODE && new_value) {
         Bound* nb = bound_from_code(new_value);
         if (nb) {
             g_func_bound[fn] = nb;
-            PyFunction_SetVectorcall(func, func_vectorcall);
+            // H1: reopen the window with the counting wrapper instead of
+            // arming the trampoline outright, so the new code object still
+            // gets its ceval warmup calls.
+            if (p1_count_ceval())
+                PyFunction_SetVectorcall(func, p1_counting_vectorcall);
+            else
+                PyFunction_SetVectorcall(func, func_vectorcall);
         } else if (g_func_bound.erase(fn) > 0) {
             PyFunction_SetVectorcall(func, _PyFunction_Vectorcall);
         }
