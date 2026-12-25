@@ -186,16 +186,31 @@ worth knowing.)
 
 ## 8. Open items
 
-1. **Wall vs task-clock anomaly (nbody).** Harness wall ratio is 1.33×
-   (pyc 1.311 s, oracle 1.750 s), but task-clock/cycles ratio is
-   ~1.14× (pyc 6.33–6.50 G cycles / 30.3 G instrs / task ~1.31–1.37 s;
-   oracle 7.30–7.45 G / 33.5 G / ~1.52–1.56 s; both ~4.7–4.8 GHz
-   effective). `/usr/bin/time` on the oracle gives wall 1.50–1.57 s —
-   matching its task clock, **not** the harness's 1.750 s. The
-   harness adds ~0.2 s of non-CPU wall to the oracle only. Unresolved;
-   P3 item 3 reconciles it (candidates: process-load attribution,
-   page-cache interleaving, fork/exec, teardown). Until then, quote
-   both numbers with their method.
+1. **Wall vs task-clock anomaly (nbody) — RESOLVED (2026-12-25), a
+   measurement defect, not a compiler/harness property.** The recorded
+   split (harness wall 1.33× vs task-clock ~1.14×; `/usr/bin/time`
+   oracle wall 1.50–1.57 s ≠ harness's 1.750 s) was a **CPython version
+   mismatch**: the manual oracle measurements that produced the "fast"
+   oracle column were taken under the §7 `LD_LIBRARY_PATH` shadow and so
+   measured CPython **3.14.5** from `/home/joe/local`, while the harness
+   runs (`child_env` strips the shadow) measured the real **3.14.7**.
+   The discriminating experiment (P3 re-baseline, shadow probe):
+   reproducing the manual runs under the shadow gives **33,486,194,636
+   instructions vs the recorded "33.5 G" — 0.03 % agreement**, cycles
+   7.15–7.28 G vs the recorded 7.30–7.45 G, task 1.46–1.51 s vs the
+   recorded 1.52–1.56 s; all three recorded oracle-side figures land in
+   the shadow's range. The pyc side needed no explanation (the tier-1
+   binary is statically linked and cannot be shadowed; its recorded
+   30.3 G instrs match a fresh measurement exactly). Corollaries: the
+   "~0.2 s of non-CPU wall the harness adds to the oracle only" never
+   existed — it was 3.14.7-vs-3.14.5 program cost; every oracle-column
+   number in §8.1 must be re-read as a 3.14.5 measurement; and on a
+   clean 3.14.7 base all three clocks agree per-run on both sides.
+   **Caveat that stays live:** the host shell environment still carries
+   `LD_LIBRARY_PATH=/home/joe/local/lib:...` by default, so any future
+   manual oracle invocation that forgets to scrub it will silently
+   measure 3.14.5 again. Evidence: `verify/notes/p3-rebaseline-result.md`
+   §2 (commit `22a6f3d`).
 2. The C14–C17 movements noted in §6.
 3. The oracle-side half of the i64-sum baseline delta (§5).
 

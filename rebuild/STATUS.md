@@ -30,6 +30,49 @@ measurement + re-baseline): [NATIVE_PATH_FINDING.md](NATIVE_PATH_FINDING.md),
 [PERF_PLAN.md](PERF_PLAN.md). The re-baseline is P3 there; the table
 above stays the committed baseline until it lands.
 
+## 2026-12-25 — P3 re-baseline integrated; full workload re-measure; §8.1 anomaly closed as a measurement defect
+
+Integrated on `devel` (`77a4805`, from `p3-measure`): P3 deliverable 3
+(the gated full workload re-baseline) executed at base `67d0a76` — the
+post-P1 state, with the dispatch policy **not** flipped. Full detail:
+`verify/notes/p3-rebaseline-result.md`. Host hal9k, load 4.6–5.5,
+`-O2`, 1 warmup + 7 runs/side, median; three timing methods cross-checked.
+
+- **Headline ratios survive the re-measure:** nbody **1.33×**,
+  spectralnorm **1.33×**, nqueens **1.17×** (ratio = oracle/pyc).
+  Canonical `perf_run --set smoke` agrees within 0.03–0.04 s (nbody
+  1.32×, spectralnorm 1.33×, nqueens 1.15×); no stdout MISMATCH on any
+  workload. **Levels shifted, ratios did not.**
+- **Anomaly §8.1 (wall-vs-task-clock) RECONCILED → closed.** The
+  recorded oracle-side split was a **CPython version mismatch**: the
+  manual oracle runs measured 3.14.5 through the §7 `LD_LIBRARY_PATH`
+  shadow, the harness runs measured 3.14.7. Reproducing the manual runs
+  under the shadow gives 33,486,194,636 instrs vs the recorded "33.5 G"
+  (0.03 %). The "~0.2 s harness overhead on the oracle only" never
+  existed. `NATIVE_PATH_FINDING.md` §8 item 1 marked resolved; on a
+  clean 3.14.7 base all three clocks agree per-run.
+- **Anomaly §5 (i64 oracle delta) and §6 (C14–C17 movements): UNKNOWN
+  per protocol.** Oracle re-measured 0.374–0.403 s (matches the Dec-23
+  record, not the Nov-30 1.19 s — cause not in the record); the C14–C17
+  movements are at/below measured between-batch variance.
+- **Canary suite: 8/8 correct, 8/8 engaged**, all ratios within
+  run-variance of the C19 before-record (max move s_call +11%) — **no
+  P1-seam effect**, as expected (seams env-gated, default-off).
+- **Publication decision (coordinator): the stale bands are NOT
+  replaced.** `verify/perf/baseline.json` (2026-11-28) was recorded on
+  host **marvin** (nbody oracle 6.11 s vs 1.83 s here) — a different
+  machine; its levels are not comparable to this hal9k re-measure, and
+  its ratios already survive. A re-record should name its host; this
+  note is the hal9k supplementary record. The STATUS top table and
+  `baseline.json` are left untouched.
+- **Environment:** `kernel.perf_event_paranoid` restored to **4** at
+  integration (was 1 for the measurement batches). **Flag for the
+  user:** the host shell still carries
+  `LD_LIBRARY_PATH=/home/joe/local/lib:...` by default — the measured
+  source of the §8.1 defect; any future manual oracle run that forgets
+  to scrub it will silently measure 3.14.5 again. A profile fix or
+  wrapper is a user decision, not a compiler change.
+
 ## 2026-12-25 — P1 integrated: dispatch policy investigated — NO policy passes; keep current (default-off)
 
 Integrated on `devel` (`65d5341`): P1 (native dispatch policy,
