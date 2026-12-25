@@ -1396,6 +1396,22 @@ struct ArmDirectNative {
 };
 static ArmDirectNative arm_direct_native_init;
 
+// P1 policy experiment (temporary, env-gated). H2: arm the native
+// trampoline at creation for EVERY pyc function, not just the i64-sum
+// direct_native shape. The trampoline is func_vectorcall (non-standard),
+// so PyFunction_SetVectorcall clears the function version and callers'
+// CALL opcodes stay generic (SPEC_FAIL_CALL_VECTORCALL); the code object
+// never runs through ceval, so its adaptive state stays at compile time.
+// That is the measured cost of this policy (see notes/p1-*).
+static int p1_force_direct() {
+    static int v = -1;
+    if (v < 0) {
+        const char* s = getenv("PYC_P1_FORCE_DIRECT");
+        v = (s && s[0] == '1') ? 1 : 0;
+    }
+    return v;
+}
+
 // Count one native-dispatched call toward the callee's warmup window and
 // install the trampoline when the window closes. It must run BEFORE the
 // dispatch: the call that observes done == kWarmupCalls is the first one
@@ -1414,6 +1430,33 @@ int pyc_func_watch(PyFunction_WatchEvent ev, PyFunctionObject* func, PyObject* n
     PyObject* fn = reinterpret_cast<PyObject*>(func);
     if (ev == PyFunction_EVENT_CREATE) {
         Bound* b = bound_from_func(fn);
+        // P1-TEMP instrumentation (remove before ship).
+        {
+            static int p1_warmup_dbg2 = -1;
+            if (p1_warmup_dbg2 < 0)
+                p1_warmup_dbg2 = getenv("PYC_P1_WARMUP_DEBUG") ? 1 : 0;
+            if (p1_warmup_dbg2) {
+                PyObject* code = PyFunction_GET_CODE(func);
+                Py_ssize_t clen = 0;
+                char hexbuf[64];
+                if (code && PyCode_Check(code)) {
+                    PyObject* cb = PyCode_GetCode(reinterpret_cast<PyCodeObject*>(code));
+                    if (cb) {
+                        clen = PyBytes_GET_SIZE(cb);
+                        Py_ssize_t nh = clen < 24 ? clen : 24;
+                        const unsigned char* bp = reinterpret_cast<const unsigned char*>(PyBytes_AS_STRING(cb));
+                        int off = 0;
+                        for (Py_ssize_t i = 0; i < nh; ++i)
+                            off += snprintf(hexbuf + off, sizeof(hexbuf) - off, "%02x ", bp[i]);
+                        hexbuf[off ? off - 1 : 0] = 0;
+                        Py_DECREF(cb);
+                    }
+                }
+                const char* nm = (b && b->name) ? b->name : "<unbound>";
+                fprintf(stderr, "[pyc-warmup] create fn=%s bound=%d direct=%d codelen=%zd code=%s\n",
+                        nm, b ? 1 : 0, b ? b->direct_native : -1, clen, hexbuf);
+            }
+        }
         if (b) {
             // Record the binding only. The vectorcall itself is installed
             // by pyc_warmup_dispatch after the adaptive warmup window, so
@@ -1434,6 +1477,28 @@ int pyc_func_watch(PyFunction_WatchEvent ev, PyFunctionObject* func, PyObject* n
             PyFunction_SetVectorcall(func, _PyFunction_Vectorcall);
         }
     } else if (ev == PyFunction_EVENT_DESTROY) {
+        // P1-TEMP instrumentation (remove before ship): dump the warmup
+        // counter of every bound function as it is destroyed, so the
+        // dispatch policy can be observed directly. Gated on an env var.
+        static int p1_warmup_dbg = -1;
+        if (p1_warmup_dbg < 0)
+            p1_warmup_dbg = getenv("PYC_P1_WARMUP_DEBUG") ? 1 : 0;
+        if (p1_warmup_dbg) {
+            Bound* b = bound_from_func(fn);
+            if (b) {  // bound pyc functions only; skip stdlib/unbound noise
+                PyObject* code = PyFunction_GET_CODE(func);
+                Py_ssize_t clen = 0;
+                if (code && PyCode_Check(code)) {
+                    PyObject* cb = PyCode_GetCode(reinterpret_cast<PyCodeObject*>(code));
+                    if (cb) { clen = PyBytes_GET_SIZE(cb); Py_DECREF(cb); }
+                }
+                const char* nm = b->name ? b->name : "<fn>";
+                fprintf(stderr,
+                        "[pyc-warmup] destroy fn=%s warmup=%u direct=%d codelen=%zd\n",
+                        nm, b->warmup_calls.load(std::memory_order_relaxed),
+                        b->direct_native, clen);
+            }
+        }
         g_func_bound.erase(fn);
     }
     return 0;
@@ -2069,6 +2134,15 @@ PyObject* pyc_rt_make_function(const char* name, PycImpl impl,
                                         nullptr, direct_native ? 1 : 0};
     if (!b) { std::free(owned); return PyErr_NoMemory(); }
     b->fimpl = reinterpret_cast<PycFloatImpl>(saved_fimpl);
+    // P1-TEMP instrumentation (remove before ship).
+    {
+        static int p1_mf_dbg = -1;
+        if (p1_mf_dbg < 0)
+            p1_mf_dbg = getenv("PYC_P1_WARMUP_DEBUG") ? 1 : 0;
+        if (p1_mf_dbg)
+            fprintf(stderr, "[pyc-warmup] make_function name=%s direct=%d nfree=%d\n",
+                    name, direct_native, nfree);
+    }
     PyCodeObject* co = make_func_code(b);
     if (!co) return nullptr;
     PyObject* g = globals_dict();
@@ -2111,7 +2185,10 @@ PyObject* pyc_rt_make_function(const char* name, PycImpl impl,
     // non-standard vectorcall is exactly what stops callers specialising
     // CALL onto a body that will not run in ceval.
     g_func_bound[fn] = b;
-    if (direct_native && pyc_arm_direct_native) pyc_arm_direct_native(fn);
+    // P1/H2 experiment: PYC_P1_FORCE_DIRECT arms every function, not just
+    // the codegen-marked direct_native (i64-sum) shape. See p1_force_direct.
+    if ((direct_native || p1_force_direct()) && pyc_arm_direct_native)
+        pyc_arm_direct_native(fn);
     return fn;
 }
 
