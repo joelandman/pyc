@@ -1110,10 +1110,50 @@ ratio held) and the paired same-load c18/base = 0.9946 / 0.9981 / 1.0026 /
 
 ## C19 — `__pyc_eval__` pollutes `builtins` (test_xpickle)
 
-**Status: open.** Decision 2026-12-24 (user): fix test_xpickle, then P1
-(serial — both touch the `rt/support.cpp` lock file). Files:
-`compiler/src/rt/support.cpp`, `compiler/src/rt/entry.cpp`, and
-`compiler/src/rt/frame.cpp` only if the module-frame path needs it.
+**Status: closed** (integrated `c5eb30d`, 2026-12-24). Decision
+2026-12-24 (user): fix test_xpickle, then P1 (serial — both touch the
+`rt/support.cpp` lock file). Files: `compiler/src/rt/support.cpp` only
+(the ticket also allowed `entry.cpp`/`frame.cpp`; neither needed a change).
+
+**Empirical finding (the load-bearing question, answered by measurement):**
+the builtins registration was **vestigial**. Neither the function-stub nor
+the module-frame path resolves `__pyc_eval__` through globals/builtins. The
+function stub loads the helper by **LOAD_CONST identity** from `co_consts[0]`
+(opcode bytes confirmed: `RESUME; LOAD_CONST 0; PUSH_NULL; CALL` — LOAD_GLOBAL
+appears nowhere). The module-frame code object's bytecode is **never executed**
+(the module body runs native, `body()` in `pyc_rt_main`); its
+`co_names = ("__pyc_eval__",)` is only an `is_eval_stub` **marker** that keys
+the linetable unit convention (`kStubHeaderUnits + slot`) — module-level line
+events depend on the marker, not on any name resolution. History: `18b1e41`
+introduced LOAD_GLOBAL-based stubs + the registration together; a later commit
+converted the stubs to LOAD_CONST + `co_consts[0]` and left the registration
+behind. Making `pyc_rt_install_helpers` a no-op broke **nothing** (every gate
+below passed), which is the measurement that settles it.
+
+**The fix:** `pyc_rt_install_helpers` (support.cpp) is now a documented no-op
+(`return 0`, does not touch builtins). `pyc_eval_fn()`/`pyc_eval_method`
+(the function stub's `co_consts[0]`) and `pyc_eval_names()`/the `co_names`
+marker are deliberately kept — they are the mechanism, not pollution.
+
+**Gates (agent-measured on the branch; coordinator re-verified on the
+integrated tree `c5eb30d`):** test_xpickle exit 1 (12 `__pyc_eval__` errors)
+→ exit 0, 0 errors, `Ran 232 tests ... OK (skipped=38)`, stdout
+byte-identical to the oracle (modulo the timing line). `make -C verify fast`
+914/914, 100%, 912 byte-identical (the 2 STDERR_DIFFERS are the pre-existing
+harness_tmpdir/heap_address volatile collapses). obs_* 5/5. TRACING corpus
+4/4 (loop_line_events, region_focus, c_trace_contract, int_trace_locals — all
+in the 914). P2d mon probes at exact parity (min_line 13/13, warm_line 78/78,
+both_probe settrace 39/39 + monitoring 49/49). eval/exec 8/8 incl.
+func_exec_code. Builtins-cleanliness: `hasattr(builtins, "__pyc_eval__")` is
+False, `dir(builtins)` count 159 == oracle, no pyc-specific names,
+`from builtins import *` adds none. nbody -O2 compile 49.31s (≤ 180s).
+
+**Coordination need (optional follow-up, not blocking):** full removal of the
+hook (the function + the `entry.cpp:295` call + the `support.hpp:237`
+declaration) needs `support.hpp`, outside the ticket's editable set, so it was
+left as a documented no-op rather than done out-of-boundary. The removal is
+provably semantically identical to the no-op (it returns 0; the call site
+checks `< 0`). Deferred to keep the verified state intact ahead of P1.
 
 ### The divergence (measured 2026-12-24, integrated tree, -O0)
 

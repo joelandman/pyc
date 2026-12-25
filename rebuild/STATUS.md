@@ -30,6 +30,38 @@ measurement + re-baseline): [NATIVE_PATH_FINDING.md](NATIVE_PATH_FINDING.md),
 [PERF_PLAN.md](PERF_PLAN.md). The re-baseline is P3 there; the table
 above stays the committed baseline until it lands.
 
+## 2026-12-24 — C19 integrated; test_xpickle fixed; P1 next
+
+Integrated on `devel` (`c5eb30d`): C19 removes the `__pyc_eval__`
+`builtins` pollution that broke `test_xpickle`. The registration was
+**vestigial** — measured, not assumed: the eval stubs are LOAD_CONST-based
+(`RESUME; LOAD_CONST 0; PUSH_NULL; CALL`; the function stub loads the helper
+by identity from `co_consts[0]`), and the module-frame code object's bytecode
+never executes (its `co_names` is only the `is_eval_stub` linetable marker).
+Making `pyc_rt_install_helpers` a documented no-op broke nothing. Details:
+CORRECTNESS.md C19, notes/c19-builtins.md.
+
+- **test_xpickle:** exit 1 (12 `__pyc_eval__` errors) → exit 0, 0 errors,
+  `Ran 232 tests ... OK (skipped=38)`, stdout byte-identical to the oracle
+  (modulo timing). Coordinator re-verified on the integrated tree.
+- **Gates re-verified on `c5eb30d`:** `make -C verify fast` 914/914, 100%,
+  912 byte-identical (2 STDERR_DIFFERS are the pre-existing volatile
+  collapses); obs_* 5/5; TRACING corpus 4/4; P2d mon probes exact parity
+  (min_line 13/13, warm_line 78/78, both 39/39 + 49/49); eval/exec 8/8;
+  builtins-clean (`hasattr` False, `dir` count 159 == oracle, no pyc names);
+  nbody -O2 compile 49.31s.
+- **I6 note:** this closes the `test_xpickle` delta flagged in the P2b+P2d
+  entry below (the one reproducible non-pass at 375/389). A full I6
+  re-measurement (`make -C verify metric`) is **not** claimed here — it is a
+  P3 / baseline-refresh step, and the `accept` + user decision for the stale
+  baseline still stands.
+- **Optional follow-up (not blocking):** full removal of the now-no-op
+  `pyc_rt_install_helpers` hook needs `support.hpp` (outside C19's file
+  set); deferred. The no-op is provably identical to removal.
+- **Next:** P1 (native dispatch policy, PERF_PLAN.md §P1). Its flip gate is
+  met — the s_float native bar is 1.689× (≥ 1.0× oracle), so engaging native
+  will not lower the published ratios. `support.cpp` is now free for P1.
+
 ## 2026-12-24 — P2b+P2d integrated; bar re-measured 1.482×; I6 375/389, attributable delta 0
 
 Integrated on `devel` (`9ee43a4`): P2b (float params may be unboxed
