@@ -1,7 +1,9 @@
 # P3 re-baseline result — full workload re-measure (deliverable 3)
 
-**Status: IN PROGRESS** (batches B, C, shadow-probe done; perf_run smoke,
-canary suite, i64 per-run pending).
+**Status: IN PROGRESS** — batches A (perf_run smoke), B (three-way),
+C (nbody discriminate), shadow-probe, E (i64 per-run) done; D (canary
+suite) running. Anomalies: §8.1 RECONCILED (§2), §5 UNKNOWN per
+protocol (§3), §6 measured / attribution UNKNOWN (§4).
 **Base:** `67d0a76` on `p3-measure` (devel + P1 conclusion: policy NOT
 flipped, default-off kept — this is the state to re-baseline). Compiler
 driver unchanged since 2026-12-24 build (`make -C compiler` reports up to
@@ -38,8 +40,29 @@ GNU-wall medians agree with wall to <=0.01 s on every side (batch B; see
 the oracle nbody level moved because the recorded "fast" oracle numbers
 were a different CPython (3.14.5), not because this base changed.
 
-Pending: perf_run smoke canonical record (batch A), canary suite (D),
-i64 probes (E).
+Canonical harness record — `verify/perf_run.py --set smoke` (batch A,
+`raw/perfrun_smoke.json`, generated 2026-12-25T18:07Z; perf_run does not
+record loadavg itself — adjacent batches B/C carry 4.9–5.5):
+
+| workload | oracle wall | pyc wall | speedup | pyc per-run wall (min–max) |
+|---|---|---|---|---|
+| nbody | 1.834 | 1.386 | 1.32x | 1.355–1.421 |
+| spectralnorm | 1.550 | 1.163 | 1.33x | 1.153–1.189 |
+| ast_parse | 1.163 | 1.049 | 1.11x | — |
+| xml_build | 0.402 | 0.364 | 1.10x | — |
+| decimal_pi | 0.328 | 0.328 | 1.00x | — |
+| nqueens | 0.870 | 0.754 | 1.15x | 0.742–0.769 |
+
+No MISMATCH on any workload (stdout/exit cross-checked pyc vs oracle).
+Batch A agrees with batch B within 0.03–0.04 s on every side; the
+wrapper-free harness wall is the same measurement as batch B's
+`wall_a` (which includes ~5–8 ms of /usr/bin/time overhead).
+
+Note on the stale published bands: `verify/perf/baseline.json`
+(2026-11-28) was recorded on host **marvin** (64 cpus; nbody oracle
+6.11 s vs 1.83 s here) — a different machine. Its ratios (nbody 1.26x,
+spectralnorm 1.31x, nqueens 1.21x) are not directly comparable to this
+hal9k re-measure; publication should re-record on the host it names.
 
 ## 2. Anomaly 1 — wall-vs-task-clock (NATIVE_PATH_FINDING §8.1): RECONCILED
 
@@ -90,13 +113,47 @@ base all three clocks agree per-run on both sides (perf-stat task runs
 wall within 0.01–0.07 s of GNU wall). Quote ratios with the method;
 they are interchangeable here.
 
-## 3. Anomaly 2 — i64-sum baseline delta (§5): PENDING (batch E)
+## 3. Anomaly 2 — i64-sum baseline delta (§5): re-measured; oracle-side delta stays UNKNOWN per protocol
 
-Per-run oracle-side re-measure of the §5 shapes (`s_i64` wrapped,
-`i64_module` module-level, both `sum(i for i in range(20_000_000))`,
-canary sources verbatim) is queued. Recorded: pyc 0.63–0.66 s vs CPython
-1.19 s (2026-11-30); current HEAD measured 0.071–0.074 vs 0.373–0.387
-(2026-12-23). Verdict to be filled from per-run data.
+Batch E (`raw/i64_runs.json`, load 4.9–5.2): both §5 shapes verbatim
+(`s_i64` wrapped `f(20_000_000)`, `i64_module` module-level), 1 warmup +
+7 runs/side alternated, stdout parity pyc==oracle on every run (both
+print the oracle's value; nothing stored, I5).
+
+| shape | side | wall min–max (med) | task min–max | ratio (wall) |
+|---|---|---|---|---|
+| s_i64 | pyc | 0.0572–0.0676 (0.0580) | 0.050–0.060 | 6.69x |
+| s_i64 | oracle | 0.3742–0.5533 (0.3878) | 0.370–0.550 | |
+| i64_module | pyc | 0.0570–0.0585 (0.0576) | 0.050–0.050 | 6.82x |
+| i64_module | oracle | 0.3857–0.4026 (0.3927) | 0.380–0.390 | |
+
+(one s_i64 oracle run hit 0.5533 s — a load outlier; the median is
+robust to it and the other 6 runs are 0.374–0.403.)
+
+Verdicts:
+
+- **Oracle side: still disagrees with the recorded 1.19 s; recorded
+  UNKNOWN per protocol.** Current oracle 0.374–0.403 s (median
+  0.388–0.393) — consistent with the 2026-12-23 record (0.373–0.387,
+  NATIVE_PATH_FINDING §5), inconsistent with the 2026-11-30 record
+  (1.186–1.199 s, FUSION_RUNTIME_FINDING.md "i64 range sum"). The
+  cause of the Nov-30 → Dec-23 oracle-side move is NOT established by
+  the record: FUSION_RUNTIME_FINDING.md names no host and no sysroot
+  build for the 1.19 s numbers. Two candidate explanations, both
+  consistent with the data, neither verifiable from what is recorded:
+  (i) host — baseline.json shows marvin ~3.4x slower than hal9k on
+  nbody (6.11 s vs 1.83 s), and 1.19/0.38 = 3.1x; (ii) sysroot build —
+  baseline.json's oracle banner (Sep 10 2026) differs from the current
+  hal9k sysroot's (Oct 28 2026), so the Nov-30 "sysroot CPython" may
+  have been a different build. Recorded as UNKNOWN in the published
+  table, per protocol §Anomaly 2.
+- **pyc side: consistent with the record's explained cause.** Current
+  0.050–0.068 s vs the 2026-11-30 0.63–0.66 s; NATIVE_PATH_FINDING §5
+  attributes the move to `28dc9d7` (i64 range sums on first call) +
+  `297b10b` (fused body, no untraced set_lasti) — both predate this
+  base. The Dec-23 record (0.071–0.074) is within this batch's
+  per-run spread plus harness differences (batch D's canary harness
+  gives the wrapper-free number for the like-for-like comparison).
 
 ## 4. Anomaly 3 — C14–C17 movements (§6): measured; attribution UNKNOWN
 
@@ -109,16 +166,21 @@ Per-run data at this base (batch B, 7 runs/side, GNU wall, min–max):
 | spectralnorm | pyc | 1.140 | 1.140 | 1.150 | 0.010 |
 | spectralnorm | oracle | 1.510 | 1.520 | 1.560 | 0.050 |
 
-The recorded movements (C14–C16: nqueens ~0.02 s; C17: spectralnorm
-~0.05 s) are **at or below the per-run spread of a single batch at this
-base** (nqueens 0.02–0.03 s, spectralnorm oracle 0.05 s), measured at
-loads that differed between the historical sessions. Verdict: the
-movements **cannot be distinguished from run-to-run variance at this
-base's resolution**; no claim about them is supportable from this
-re-measure. Attribution of the historical movements stays **UNKNOWN**
-(settling it would require rebuilding the C13/C14/C16/C17 compiler
-slices and re-measuring under matched load — a forensic task beyond
-this deliverable, and load-confounded even then).
+The recorded movements (C14–C16: nqueens pyc quartile ~0.02 s down;
+C17: spectralnorm pyc quartile ~0.05 s up — PERF_HANDOFF.md's slice
+table) are **at or below the run-to-run variance measured at this
+base**: within this single session, batch A (perf_run) and batch B
+(three_way) put nqueens pyc at 0.754 vs 0.720 — a 0.034 s between-batch
+move on an unchanged base, larger than the recorded C14–C16 movement;
+spectralnorm pyc moved 1.163 vs 1.150 (0.013 s) and its oracle spread
+is 0.05 s per-run. Loads also differed between the historical sessions.
+Verdict: the movements **cannot be distinguished from run-to-run /
+between-batch variance at this base's resolution**; no claim about them
+is supportable from this re-measure. Attribution of the historical
+movements stays **UNKNOWN** (settling it would require rebuilding the
+C13/C14/C16/C17 compiler slices and re-measuring under matched load —
+a forensic task beyond this deliverable, and load-confounded even
+then).
 
 ## 5. Canary suite + i64 probes: PENDING (batches D, E)
 
