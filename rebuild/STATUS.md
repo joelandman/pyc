@@ -185,6 +185,12 @@ re-measure), so **no final re-baseline table is published yet**.
 - **Baseline refresh still pending a user decision:** the committed
   376/389 baseline is stale (current ~375/389); a refresh needs
   `accept` + a user decision. P3 did not accept.
+  *(Resolved 2026-12-25 — see the I6 refresh section above: the fresh
+  run came back 376/389, the "~375" was load jitter (test_argparse
+  compile-timeout phantom, did not recur), and the baseline was
+  refreshed via `measure_compare.py --update`. Note `accept` is the
+  language-corpus mechanism, not the libtest one — an earlier framing
+  conflated them.)*
 - **Coordination needs (reported, not implemented):** optional
   compiler-side per-function call counters would make engagement
   deterministic (perf sampling is probabilistic). P1-relevant measured
