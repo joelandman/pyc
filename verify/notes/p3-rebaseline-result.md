@@ -1,9 +1,9 @@
 # P3 re-baseline result — full workload re-measure (deliverable 3)
 
-**Status: IN PROGRESS** — batches A (perf_run smoke), B (three-way),
-C (nbody discriminate), shadow-probe, E (i64 per-run) done; D (canary
-suite) running. Anomalies: §8.1 RECONCILED (§2), §5 UNKNOWN per
-protocol (§3), §6 measured / attribution UNKNOWN (§4).
+**Status: FINAL.** Batches A (perf_run smoke), B (three-way), C (nbody
+discriminate), shadow-probe, D (canary suite), E (i64 per-run) done.
+Anomalies: §8.1 RECONCILED (§2), §5 UNKNOWN per protocol (§3), §6
+measured / attribution UNKNOWN (§4). Publication decision: §6/§7.
 **Base:** `67d0a76` on `p3-measure` (devel + P1 conclusion: policy NOT
 flipped, default-off kept — this is the state to re-baseline). Compiler
 driver unchanged since 2026-12-24 build (`make -C compiler` reports up to
@@ -99,7 +99,7 @@ base's fresh measurement (30.33 G, batch C) exactly.
 
 Corollaries: (1) the "~0.2 s of non-CPU wall the harness adds to the
 oracle only" never existed — it was 3.14.7-vs-3.14.5 program cost;
-(b) every measurement in §8.1's oracle column must be re-read as a
+(2) every measurement in §8.1's oracle column must be re-read as a
 3.14.5 measurement; (3) §7's side note ("3.14.5 runs nbody ~12%
 faster") is consistent: 1.48/1.80 = 0.82 here (this session's loads
 differ from §7's); (4) the shell environment on this host still carries
@@ -182,7 +182,38 @@ C13/C14/C16/C17 compiler slices and re-measuring under matched load —
 a forensic task beyond this deliverable, and load-confounded even
 then).
 
-## 5. Canary suite + i64 probes: PENDING (batches D, E)
+## 5. Canary suite (batch D) + i64 probes — 8/8 correct, 8/8 engaged
+
+`verify/perf_canary.py` full suite at this base (`raw/canary_full.json`,
+-O2, 1 warmup + 7 runs/side, median, ratio = oracle/pyc; load ~5 from
+adjacent batches — perf_canary does not record loadavg itself). Correct
+= exit+stdout vs the oracle at runtime (I5). Engaged = native samples in
+`pyf*`/`__pyc_main` (perf record -F 3997, paranoid=1).
+
+| probe | pyc | oracle | ratio | engaged (native/total) | C19 before | delta |
+|---|---|---|---|---|---|---|
+| s_float | 0.3073 | 0.4932 | 1.605x | 767/1233 | 1.590x | +1% |
+| s_int | 0.1290 | 0.3104 | 2.405x | 157/458 | 2.359x | +2% |
+| s_unused | 0.1355 | 0.2778 | 2.050x | 253/489 | 2.054x | ~0 |
+| s_obj | 0.0936 | 0.0757 | 0.809x | 90/325 | 0.825x | -2% |
+| s_unpack | 0.8090 | 0.4445 | 0.549x | 1157/3189 | 0.549x | 0 |
+| s_call | 0.1436 | 0.0764 | 0.532x | 167/529 | 0.480x | +11% |
+| s_i64 | 0.0622 | 0.3785 | 6.081x | 186/235 | 5.688x | +7% |
+| i64_module | 0.0664 | 0.3905 | 5.877x | 184/219 | 6.172x | -5% |
+
+All eight within run-variance of the C19 before-record (load ~4.7 then,
+~5 now): largest moves s_call +11%, s_i64 +7%, i64_module -5%. **No
+sign of a P1-seam effect on any native-path shape** — expected, the
+seams are env-gated and default-off, and the policy was not flipped.
+The canary suite is the standing evidence that this base's native path
+is unchanged from C19 within variance.
+
+Cross-checks: s_i64 oracle 0.3785 matches batch E (0.3878 wall med) and
+the Dec-23 record (0.373-0.387); s_i64 pyc 0.0622 (wrapper-free, same
+harness as the Dec-23 record's 0.071-0.074) is consistent within
+variance for a 60 ms run. s_float 1.605x clears the P1 flip-gate bar
+(>= 1.0x) on this base — recorded as a measurement, the gate's
+decision was P1's and P1 concluded no policy passes.
 
 ## 6. Publication
 
@@ -192,4 +223,33 @@ a measured reason in the commit (protocol §Publication). What this
 note supports: the stale bands' ratios survive (nbody 1.33x,
 spectralnorm 1.33x, nqueens 1.17x at this base, load 4.8–5.5), and the
 §8.1 anomaly is closed as a measurement-environment defect (3.14.5
-shadow), not a compiler or harness property.
+shadow), not a compiler or harness property. Two publication caveats
+measured here: (1) baseline.json was recorded on host **marvin** — a
+re-record should name its host and this note's hal9k numbers should not
+be compared to marvin's levels; (2) the §8.1 resolution means
+NATIVE_PATH_FINDING §8 item 1 should be closed as a measurement defect
+(that doc is outside this agent's file boundary — coordinator/Architect
+edit).
+
+## 7. Coordination needs (reported, not implemented)
+
+- **Publication decision** (coordinator): whether to re-record
+  `verify/perf/baseline.json` bands from this hal9k re-measure. This
+  note is the table; `make -C verify accept` was NOT run; bands and
+  STATUS table untouched.
+- **NATIVE_PATH_FINDING §8 item 1** can be closed: the wall-vs-task
+  split was the §7 LD_LIBRARY_PATH shadow (3.14.5) on the manual oracle
+  runs — evidence in §2. Doc edit is outside verify/** (not mine).
+- **The shadow is still live in the default shell environment**
+  (`LD_LIBRARY_PATH=/home/joe/local/lib:...` on this host). Every
+  protocol-compliant run scrubs it; any future manual oracle run that
+  forgets will silently measure 3.14.5 again. Worth a shell-profile fix
+  or a wrapper — user/coordinator decision, not a compiler change.
+- **`kernel.perf_event_paranoid` = 1** left as-is per protocol
+  (coordinator restores at integration).
+- **No compiler-side change is needed or implied by this measurement
+  pass.** The P1 I1 frame-liveness bug and the nqueens 12.7x
+  opportunity were escalated by P1 to the Architect; this re-baseline
+  neither confirms nor denies them (the workloads run as ceval here).
+- test_runpy.log: untouched (no harness/corpus runs in this session
+  beyond the measurement batches above).
