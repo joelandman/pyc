@@ -30,6 +30,52 @@ measurement + re-baseline): [NATIVE_PATH_FINDING.md](NATIVE_PATH_FINDING.md),
 [PERF_PLAN.md](PERF_PLAN.md). The re-baseline is P3 there; the table
 above stays the committed baseline until it lands.
 
+## 2026-12-25 — P3 integrated; measurement instruments + canaries landed; I6 repeatability confirmed; re-baseline gated on P1
+
+Integrated on `devel` (`1cacbde`): P3 (A5 verification) delivered the
+measurement infrastructure P1/P2 need. The full workload re-baseline is
+gated on P1's policy flip (integration order: P2 → P1 flip → P3
+re-measure), so **no final re-baseline table is published yet**.
+
+- **Instruments** (permanent in `verify/`, runnable copies in
+  `/tmp/opencode/p3/tools/`): `spec_diff.py` (specialization-state diff,
+  pyc vs oracle, per code object — the instrument that decides P1's
+  H2/H3), `native_engage.py` (engagement detector: static symbols +
+  perf-sample attribution; `--fail-if-no-native` regression guard),
+  `perf_canary.py` + `verify/perf/canary/` (8 oracle-compared canary
+  probes, nothing stored — I5).
+- **Canary before-record** (`verify/perf/canary_before_c19.json`, C19
+  base): 8/8 correct, 8/8 engaged; s_float 1.590×, s_int 2.359×,
+  s_i64 5.688×, i64_module 6.172×. It also captures the native-loser
+  shapes (s_unpack 0.549×, s_call 0.480×, s_obj 0.825×) — these explain
+  P1's nbody regression (advance is the tuple-unpack shape).
+- **I6 repeatability** (`verify/notes/p3-i6-repeatability.md`): 3
+  consecutive `make metric` runs → **375/375/374 of 389** (load 5–8,
+  ~28 min/run). Harness clean; jitter is the documented oracle
+  coin-flip class only. **`test_xpickle` passes all 3 runs — C19 holds
+  at harness level.** `test_argparse` is the only "now fails" every run
+  (compile timeout under load; single-case re-run passes byte-identical).
+  Resolution for policy experiments: ±1 case loaded; deltas outside the
+  coin-flip list are signal.
+- **Re-baseline:** protocol prepared
+  (`verify/notes/p3-rebaseline-protocol.md`) — clean env, -O2, 1+7
+  median, scrubbed env, three-method timing for the §8.1 wall-vs-task
+  reconciliation. Awaiting the coordinator's signal that P1's flip has
+  landed before publishing.
+- **Baseline refresh still pending a user decision:** the committed
+  376/389 baseline is stale (current ~375/389); a refresh needs
+  `accept` + a user decision. P3 did not accept.
+- **Coordination needs (reported, not implemented):** optional
+  compiler-side per-function call counters would make engagement
+  deterministic (perf sampling is probabilistic). P1-relevant measured
+  fact passed to the P1 agent: the 2-call warmup window already reaches
+  oracle-level specialization for short functions (twocall control:
+  `BINARY_OP_ADD_INT` both sides) — direct_native's risk is the
+  0-ceval-run case, not the common short-call case.
+- Control: `make -C verify fast` still 914/914 (912 byte-identical)
+  with all P3 additions in place (P3 touched only isolated `verify/**`
+  files — no compiler/corpus/`measure_run.py` change).
+
 ## 2026-12-24 — C19 integrated; test_xpickle fixed; P1 next
 
 Integrated on `devel` (`c5eb30d`): C19 removes the `__pyc_eval__`
