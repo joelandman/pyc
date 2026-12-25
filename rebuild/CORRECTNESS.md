@@ -1221,7 +1221,10 @@ test.
 
 **Status: OPEN — filed for Architect** (2026-12-25). **Latent** under the
 shipped default-off dispatch policy (the PR gate never triggers it); it
-blocks any future create-time-arming policy. Provenance: P1 (native
+blocks any future create-time-arming policy. Phase 1 measurement
+(2026-12-25, below) narrows the mechanism to a C-level native-frame
+**local-slot** cleanup failure under create-time arming; the exact slot
+remains for Phase 2. Provenance: P1 (native
 dispatch policy) reported this as the disqualifier for its H2
 (`direct_native`) hypothesis; formalized here as a correctness slice.
 Detail: `notes/p1-findings.md` §"H2 corpus I1 failure"; the escalation
@@ -1268,6 +1271,41 @@ frame slot holding the exception object, or the trampoline's
 argument/return liveness — keeps the target reachable across the
 `gc.collect()`. The exact slot is unconfirmed; this is A2-runtime /
 frame / trampoline territory, outside P1's `support.cpp` lock.
+
+**Phase 1 measurement (2026-12-25, coordinator-run; deterministic 3/3
+runs; probes + full result in
+[`notes/c20-frame-liveness.md`](../notes/c20-frame-liveness.md), binaries
+in `/tmp/opencode/c20/`).** An instrumented probe
+(`sys.getrefcount` + `gc.get_referrers`) plus a minimal ladder, each run
+as oracle / shipped / H1 / H2, localise the hold:
+
+- **A reference IS held (the "no hold / flake" model is refuted).** Under
+  H2, `rc_after_except` is 3 vs 2 for oracle/shipped/H1 — one extra
+  reference appears during the call and persists.
+- **The holder is C-level.** `gc.get_referrers` under H2 returns only the
+  module `__dict__` — the probe's own query variable (`live = wr()`); the
+  `E` instance is *not* a referrer (the exception was released) and no
+  Python frame is. The extra reference is therefore a native-frame C slot
+  invisible to gc's object-graph walk.
+- **The trigger is a local-variable assignment — not the exception, not
+  the argument.** Ladder, H2 column: `def f(o): pass` (unused param) →
+  collected; `def f(o): x = o` (a local, **no exception**) → **ALIVE**;
+  the original repro *without* `gc.collect()` → still ALIVE (a pure
+  refcount hold; gc is incidental). So hypothesis B (frame-local hold) is
+  confirmed at C level; hypothesis A (exception state) is demoted to
+  incidental; hypothesis C (trampoline/argument hold) is refuted.
+- **Conclusion.** Under create-time arming, when a native function that
+  assigned a local returns, that local's C-level slot is not released —
+  the object is held indefinitely. It is a native-frame local-slot cleanup
+  failure on the create-time-armed teardown path (ceval releases these on
+  frame teardown). Consistent with P1's localization: the ceval-warmed →
+  native path (H1) is correct; the defect is specific to the
+  create-time-armed / 0-ceval-run frame setup.
+- **Still unknown → Phase 2 (Architect).** The exact slot/struct holding
+  the reference, and *why* create-time arming diverges from the
+  ceval-warmed path, need a gdb watchpoint on the target's `ob_refcnt`
+  (`-O0 -g` build) or temporary runtime instrumentation — A2-runtime /
+  frame territory.
 
 **Why it matters (the parking condition).** This is the disqualifier for
 H2 (uniform `direct_native`) and it blocks **any** future create-time
