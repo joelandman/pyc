@@ -30,6 +30,70 @@ measurement + re-baseline): [NATIVE_PATH_FINDING.md](NATIVE_PATH_FINDING.md),
 [PERF_PLAN.md](PERF_PLAN.md). The re-baseline is P3 there; the table
 above stays the committed baseline until it lands.
 
+## 2026-12-26 — C20 Phase 3: blanket exit sweep implemented, refuted by measurement, reverted; blast-radius strategy recorded
+
+C20 (`CORRECTNESS.md`) — orphaned int/float mirror reference at native
+function exit. The approved fix (blanket exit sweep: `decref(.b); .b =
+null; .s = 0` for every `.s == 2` mirror before every `ret`) was
+implemented in `compiler/src/codegen.cpp` (7 ret sites), compiled, and
+the probe's leak was fixed — but the binary then **SIGSEGV'd
+deterministically** on any run with 2+ native calls (shipped and H2,
+-O0/-O2 alike). Watchpoint trace (33 hits,
+`/tmp/opencode/c20-phase2/watch_rc2.log`): post-fix the object's
+refcount hits **0 at `__pyc_main`'s decref during call 1** — freed
+while main still holds it; call 2 is use-after-free. The sweep is the
+only difference: it releases **2** mirror refs per call where the true
+orphan is **1**.
+
+- **Ledger resolved (Phase 3):** the param-seed mirror `.o.b` is a
+  **borrowed cache (net 0)** — the seed's asb incref is cancelled by
+  the seed's `emit_decref` (lower.cpp:2849), and the seed only runs
+  for params the body never re-stores (lower.cpp:2830 `param_writes`
+  check). The measured **+1** leak is entirely the **body-stored local
+  mirror `.x.b`** (the `x = o` asb store). The earlier static +2
+  prediction and the "emit_decref drops the snapshot ref" reading are
+  both refuted — `PyTuple_GetItem` returns *borrowed*. The IR dump
+  confirms: the body's asb (`.islot1.b`) is the only unpaired mirror
+  incref, and the seed's net is 0 whether one or both of its asb arms
+  execute (the second overwrites the first, releasing it).
+- **Reverted** (`git checkout compiler/src/codegen.cpp`; tree clean).
+  Baseline re-verified post-revert: sweep-free IR (0 markers),
+  `r2_multi` shipped collected@1,2 / ALIVE@3,4,5, H2 ALIVE@1..5, all
+  exit 0; `make -C verify fast` **914/914 (100.00%)**.
+- **Blast-radius measurement strategy** (the plan C20 §Constraints
+  points at here). The leak needs an int/float-candidate local
+  (islot/fslot machinery) receiving a boxed value; the fix touches
+  every ret path of functions that have such locals. Two-stage,
+  re-runnable on any codebase — the corpus number is a lower bound;
+  blast radius depends on the codebase examined:
+  1. **Static screen:** compile each program `pyc --emit-llvm` and
+     count state-2 mirror stores (`store i8 2, ptr %[if]slot`).
+     Over-approximate (includes the balanced seed mirrors); programs
+     with zero edges are unaffected by leak *and* fix. Scanner:
+     `/tmp/opencode/c20/blast_scan.sh` (results in
+     `/tmp/opencode/c20/blast_scan_results.tsv`).
+     **Run 2026-12-26 (reverted compiler, pre-fix baseline): 371/1160
+     corpus programs (32.0%) carry ≥1 edge; 789 unaffected; 0 compile
+     failures.** Per tier: language 248/914, concurrency 9/10, stress
+     47/85, programs 49/93, realapp 13/19, boundary 3/27, known-gaps
+     2/12. Densest: `nbody_unroll.py` (385), `nbody_soa.py` (153),
+     `int_stress.py` (147). Edges are an upper bound on exposure — an
+     edge only leaks if the body-stored mirror executes with a boxed
+     value at runtime *and* the function goes native; the dynamic probe
+     below is the precise instrument.
+  2. **Dynamic probe:** for programs with edges, measure per-call
+     refcount delta vs the oracle — gdb refcnt-watchpoint harness
+     (`/tmp/opencode/c20-phase2/watch_rc2.py`) or weakref-liveness
+     (`r2_multi`-style). Pre-fix: +1 per native call (body-stored
+     mirrors). Post-fix: must be 0 (collected) with no crashes.
+- **Fix direction (revised):** blanket sweep refuted. The correct fix
+  must release body-stored mirrors but not seed-balanced ones; codegen
+  cannot tell them apart by op type (both lower to the same unbox-miss
+  → asb pattern), so lowering/codegen coordination is required — three
+  candidate designs in `CORRECTNESS.md` §C20 "Fix direction". lower.cpp
+  is a lock file: designs touching it need user authorisation (the
+  2026-12-26 authorisation covered codegen.cpp only).
+
 ## 2026-12-25 — I6 baseline refreshed: 376/389 confirmed stable across C18/C19/P1/P2/P3; test_frame cleans up
 
 Item 2 of the post-P1 follow-ups. Ran a fresh `make -C verify metric`

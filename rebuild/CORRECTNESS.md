@@ -1220,7 +1220,10 @@ test.
 ## C20 — orphaned int/float mirror reference at native-function exit (weakref target pinned forever)
 
 **Status: OPEN — mechanism fully localised (Phase 2, three-way
-converged); fix approved and in progress (coordinator, 2026-12-26).**
+converged); first fix attempt (blanket exit sweep) implemented
+2026-12-26, empirically REFUTED (over-release → SIGSEGV) and reverted;
+correct fix requires an ownership distinction between seed-balanced and
+body-stored mirrors (Phase 3, below).**
 **NOT latent** — the original "latent under shipped policy" framing is
 refuted by measurement below. Provenance: P1 (native dispatch policy)
 reported this as the disqualifier for its H2 (`direct_native`)
@@ -1302,17 +1305,20 @@ audits; all three agents converged. Full records:
    (`emit_float_store_boxed`, codegen.cpp:2497-2533 — same asb
    pattern, same missing exit release; source-audited, not yet
    gdb-traced).
-6. **Param-seed bad path (lower.cpp:2843-2848)** carries a matching
-   intent/comment mismatch: the comment says ".b holds one new
-   reference ... would outlive the frame. Drop it" but
-   `emit_decref(obj)` drops the *snapshot* (GetItem) reference, not the
-   separate `.b` reference. Open ledger detail: static reasoning
-   predicts up to +2 per call (seed `.o.b` + local `.x.b`) but the
-   measured probe is exactly **+1**, and the gdb ledger marks the
-   param-seed block net-balanced for the measured probe. Which mirror
-   survives needs a targeted probe; it does **not** affect the fix —
-   an exit sweep releases every state-2 mirror at exit regardless of
-   where it came from.
+6. **Param-seed bad path (lower.cpp:2843-2848)** — the open ledger
+   detail is **RESOLVED by the Phase-3 trace** (below). The earlier
+   source-audit claim ("`emit_decref(obj)` drops the *snapshot*
+   (GetItem) reference, not the `.b` reference") was a **misreading**:
+   `PyTuple_GetItem` returns *borrowed* (its incref never fires a
+   refcnt watchpoint), so there is no snapshot ref to drop. What the
+   seed actually does: asb takes +1 into `.o.b`, `store_back`
+   republishes into frame slot 0 (+1), then `emit_decref(obj)` drops
+   one ref — cancelling the asb incref. The param mirror `.o.b` is
+   left as a **borrowed cache (net 0)**, `.s == 2`; the seed is
+   net-balanced, exactly as its comment intends. The measured **+1**
+   leak is therefore entirely the **body-stored local mirror `.x.b`**
+   (the `x = o` asb store), not the seed mirror. The static +2
+   prediction is refuted.
 7. **Phase 1 results stand** (refcnt 3-vs-2, holder C-level and
    invisible to `gc.get_referrers`, assignment-triggered, no exception
    or gc needed, deterministic 3/3) — they localised the hold to a
@@ -1333,16 +1339,58 @@ audits; all three agents converged. Full records:
   call 3). The defect is in codegen's mirror lifecycle, not in the
   arming policy; "block create-time arming" would only hide it.
 
-**Fix direction (approved; coordinator implementing).** Function-exit
-mirror sweep: before **every** `ret` of a function that has int/float
-locals — normal **and** error/cold blocks — for each islot/fslot with
-`.s == 2`: `decref(.b); .b = null; .s = 0`. The sweep must be
-idempotent with respect to the existing param-seed `emit_decref`s
-(lower.cpp:2849/2904) — either keep them and make the sweep null-safe,
-or drop them once the sweep exists. Lowering needs no change (its
-`release(v)` is already correct). Do NOT fix by disabling native, by
-special-casing the test, or by making the lazy gate a permanent
-workaround.
+**Phase 3 (2026-12-26): first fix attempt implemented and refuted.**
+The approved blanket exit sweep — `emit_mirror_sweep()` before every
+`ret` (7 sites: `Op::Return`, `Op::ReturnErr`, the list-fail block,
+both `emit_return_float` paths, 2 inline float-call fail blocks); for
+every islot/fslot with `.s == 2`: `decref(.b); .b = null; .s = 0` —
+was implemented in codegen.cpp, compiled, and initially looked
+correct: `r2_multi` reported `collected` at every n (the probe's leak
+was fixed). But the binary then **SIGSEGV'd deterministically** under
+shipped and H2 alike (-O0; -O2 identical), on any run with 2+ native
+calls; `no_weakref.py` (no weakref involved) reproduces it. Watchpoint
+trace (33 hits, `/tmp/opencode/c20-phase2/watch_rc2.log`): post-fix
+the object's refcount hits **0 at `__pyc_main`'s decref during call
+1** — freed while main still holds it; call 2 is use-after-free.
+Pre-fix the same call ends at rc 3 → main's decref → 2 (leak, alive).
+The sweep is the only difference: it releases **2** mirror refs per
+call where the true orphan is **1**. `.o.b` is a borrowed cache (point
+6, resolved); `.x.b` is the owned orphan. The point-4 ledger closes
+only this way: the seed's asb ↔ the seed's `emit_decref` is one of the
+two balanced pairs (else the seed would add a second orphan and the
+net would be +2, refuting the measurement), leaving the unpaired asb
+(0x92296) as the body's `x = o` store. Over-release of exactly 1 →
+refcount underflow → UAF. **Reverted** (`git checkout
+compiler/src/codegen.cpp`; tree clean). Baseline re-verified
+post-revert: sweep-free IR (0 markers, 15 rets), `r2_multi` shipped
+collected@1,2 / ALIVE@3,4,5, H2 ALIVE@1..5, all exit 0;
+`make -C verify fast` 914/914 (100.00%).
+
+**Fix direction (Phase 3, revised — blanket sweep refuted).** The
+correct fix must release **body-stored** mirrors at exit but **not**
+seed-balanced ones. Codegen cannot tell them apart by op type: both
+the seed's mirror store and the body's `x = o` store lower to the same
+unbox-miss → asb pattern; the distinction exists only in lowering
+(the seed emits the extra `emit_decref`, and only for params the body
+never re-stores — lower.cpp:2830 `param_writes` check). Candidate
+designs, to be picked by measurement, not reasoning:
+1. Lowering marks seed-created mirrors as borrowed (flag or state
+   value); the sweep skips borrowed mirrors. Touches lower.cpp +
+   codegen.cpp.
+2. Drop the seed's `emit_decref`s (lower.cpp:2849/2904) so every
+   mirror is uniformly owned, and the sweep releases every `.s == 2`
+   mirror. Ledger-consistent for never-re-stored params (seed +1,
+   sweep −1) and re-stored params (seed creates no mirror; body's asb
+   +1, sweep −1). Must verify exception/landing-pad exits and the
+   mirror-overwrite edge (which already releases the old `.b`).
+   Touches lower.cpp.
+3. Keep the seed's `emit_decref`; emit the sweep only for mirrors a
+   body store can reach (lowering tracks reachability). Touches
+   lower.cpp + codegen.cpp.
+Note: lower.cpp is a lock file; the 2026-12-26 authorisation covered
+codegen.cpp only — designs 1-3 need the user's go-ahead for lower.cpp.
+Do NOT fix by disabling native, by special-casing the test, or by
+making the lazy gate a permanent workaround.
 
 **Gates (for the fix).**
 

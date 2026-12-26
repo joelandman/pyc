@@ -1,11 +1,12 @@
-# C20 — orphaned islot mirror reference at native-function exit (Phase 1 + Phase 2 measurement)
+# C20 — orphaned islot mirror reference at native-function exit (Phase 1–3 measurement)
 
 Measurement note for [CORRECTNESS.md](../rebuild/CORRECTNESS.md)
 **C20** (native reference leak / weakref target pinned forever). This
-note persists the probes beyond `/tmp` and records the Phase-1 and
-Phase-2 results. Phase 2 (gdb watchpoint + two source audits)
-superseded this note's original Phase-1 conclusion — both are kept,
-with the correction marked.
+note persists the probes beyond `/tmp` and records the Phase-1,
+Phase-2, and Phase-3 results. Phase 2 (gdb watchpoint + two source
+audits) superseded this note's original Phase-1 conclusion; Phase 3
+(the refuted blanket-sweep fix attempt) resolved the ledger detail
+Phase 2 left open — all are kept, with corrections marked.
 
 **Bug (summary).** Under create-time arming (P1's H2,
 `PYC_P1_FORCE_DIRECT=1`), `verify/corpus/language/except_exc_collect.py`
@@ -98,11 +99,16 @@ briefed to resolve the gdb agent's open question
    (`emit_float_store_boxed`, codegen.cpp:2497-2533; source-audited,
    not gdb-traced).
 6. **Param-seed bad path** (lower.cpp:2843-2848): the comment admits
-   ".b holds one new reference ... would outlive the frame. Drop it"
-   but `emit_decref(obj)` drops the snapshot ref, not the `.b` ref.
-   Open ledger detail: static reasoning predicts up to +2/call, the
-   measured probe is exactly +1, and the gdb ledger marks the
-   param-seed block net-balanced for it. Does not affect the fix.
+   ".b holds one new reference ... would outlive the frame. Drop it".
+   The Phase-2 reading ("`emit_decref(obj)` drops the snapshot ref,
+   not the `.b` ref") was a **misreading — resolved by Phase 3**:
+   `PyTuple_GetItem` returns *borrowed* (its incref never fires a
+   refcnt watchpoint), so there is no snapshot ref to drop. The seed's
+   asb incref into `.o.b` is cancelled by the seed's `emit_decref`
+   (net 0 whether one or both of the seed's asb arms execute — the
+   second overwrites the first and releases it), leaving `.o.b` a
+   **borrowed cache**. The static +2/call prediction is refuted; the
+   measured **+1** is entirely the **body-stored local mirror `.x.b`**.
 7. **P1's "H1-native still CORRECT" was vacuous.** Under H1 the native
    impl never ran for the corpus probes: `inner` raises, so it is
    called <3×/phase; gdb shows `warmup=2` and impl breakpoints never
@@ -112,12 +118,71 @@ briefed to resolve the gdb agent's open question
    `kWarmupCalls` (=2) warmup calls → the 3rd call runs the impl and
    leaks. H2 only moves the first native call from call-3 to call-1.
 
-**Fix (approved; in progress).** Function-exit mirror sweep before
-every `ret` (normal + cold): for each islot/fslot with `.s == 2`,
-`decref(.b); .b = null; .s = 0`, idempotent with the param-seed
-`emit_decref`s (lower.cpp:2849/2904). Lowering unchanged. Plus a
-corpus liveness regression probe (3+ calls, boxed value into an
-int-candidate local, weakref must die).
+**Fix attempt 1 (approved 2026-12-26; implemented; REFUTED — see
+Phase 3).** Function-exit mirror sweep before every `ret` (normal +
+cold): for each islot/fslot with `.s == 2`, `decref(.b); .b = null;
+.s = 0`, idempotent with the param-seed `emit_decref`s
+(lower.cpp:2849/2904). Lowering unchanged.
+
+## Phase-3 result (2026-12-26: blanket sweep implemented, refuted by measurement, reverted)
+
+The sweep above was implemented in `compiler/src/codegen.cpp`
+(`emit_mirror_sweep()` at 7 ret sites: `Op::Return`, `Op::ReturnErr`,
+the list-fail block, both `emit_return_float` paths, 2 inline
+float-call fail blocks), compiled, and initially looked correct:
+`r2_multi` reported `collected` at every n — the probe's leak was
+fixed. But the binary then **SIGSEGV'd deterministically** under
+shipped and H2 alike (-O0; -O2 identical) on any run with 2+ native
+calls; `no_weakref.py` (no weakref involved) reproduces it, so the
+crash is independent of the liveness observable.
+
+**The trace (ground truth, 33 watchpoint hits,
+`/tmp/opencode/c20-phase2/watch_rc2.log`).** Post-fix, the object's
+refcount hits **0 at `__pyc_main`'s decref during call 1** — freed
+while main still holds it; call 2 is use-after-free. Pre-fix the same
+call ends at rc 3 → main's decref → 2 (leak, alive). The sweep is the
+only difference: it releases **2** mirror refs per call where the true
+orphan is **1** — over-release of exactly 1 → refcount underflow → UAF.
+
+**Ledger resolved** (closes point 6's open detail). The param-seed
+mirror `.o.b` is a **borrowed cache (net 0)**: the seed's asb incref
+is cancelled by the seed's `emit_decref` (lower.cpp:2849), and the
+seed only runs for params the body never re-stores (lower.cpp:2830
+`param_writes` check). The IR dump of `r2_multi` confirms: the body's
+asb (`.islot1.b`, the `x = o` store) is the **only unpaired mirror
+incref**; the seed's net is 0 whether one or both of its asb arms
+execute (the second overwrites the first and releases it). The
+measured +1 leak is entirely the body-stored local mirror `.x.b`.
+
+**Reverted** (`git checkout compiler/src/codegen.cpp`; tree clean).
+Baseline re-verified post-revert: sweep-free IR (0 markers, 15 rets),
+`r2_multi` shipped collected@1,2 / ALIVE@3,4,5, H2 ALIVE@1..5, all
+exit 0; `make -C verify fast` **914/914 (100.00%)**.
+
+**Fix direction (revised).** The correct fix must release
+**body-stored** mirrors at exit but **not** seed-balanced ones. Codegen
+cannot tell them apart by op type — both the seed's mirror store and
+the body's `x = o` store lower to the same unbox-miss → asb pattern —
+so lowering/codegen coordination is required. Three candidate designs
+are recorded in `CORRECTNESS.md` §C20 "Fix direction"; lower.cpp is a
+lock file, so designs touching it need user authorisation (the
+2026-12-26 authorisation covered codegen.cpp only). The corpus
+liveness regression probe (3+ calls, boxed value into an int-candidate
+local, weakref must die) is **still pending** — it is the gate the
+correct fix must pass.
+
+**Blast-radius static screen (2026-12-26, reverted compiler).**
+`/tmp/opencode/c20/blast_scan.sh` compiles every `verify/corpus` .py
+with `--emit-llvm` and counts state-2 mirror stores. Result:
+**371/1160 programs (32.0%) carry ≥1 edge; 789 unaffected; 0 compile
+failures.** Per tier: language 248/914, concurrency 9/10, stress
+47/85, programs 49/93, realapp 13/19, boundary 3/27, known-gaps
+2/12. Densest: `nbody_unroll.py` (385), `nbody_soa.py` (153),
+`int_stress.py` (147). Edges are an upper bound on exposure (seed
+mirrors are balanced; an edge only leaks if the body-stored mirror
+executes with a boxed value and the function goes native) — the
+dynamic refcount probe is the precise instrument. Strategy recorded in
+`rebuild/STATUS.md` §2026-12-26.
 
 ## Probes
 
