@@ -1219,11 +1219,15 @@ test.
 
 ## C20 — orphaned int/float mirror reference at native-function exit (weakref target pinned forever)
 
-**Status: OPEN — mechanism fully localised (Phase 2, three-way
-converged); first fix attempt (blanket exit sweep) implemented
-2026-12-26, empirically REFUTED (over-release → SIGSEGV) and reverted;
-correct fix requires an ownership distinction between seed-balanced and
-body-stored mirrors (Phase 3, below).**
+**Status: FIXED (Design 2 "uniform ownership", 2026-12-26, Phase 4
+below) — every slot mirror is owned and released exactly once by a
+function-exit sweep; the param seed no longer drops its own mirror ref.
+Leak and the Phase-3 over-release both gone; probe + liveness + I6
+gates measured (I6: 375/389, no compiler regression — the -1 is
+test_logging oracle flakiness). History: mechanism localised Phase 2
+(three-way converged); first fix attempt (blanket sweep, Phase 3)
+empirically REFUTED (over-release → SIGSEGV) and reverted; Design 2
+authorised by the user 2026-12-26 incl. lower.cpp edits.**
 **NOT latent** — the original "latent under shipped policy" framing is
 refuted by measurement below. Provenance: P1 (native dispatch policy)
 reported this as the disqualifier for its H2 (`direct_native`)
@@ -1383,42 +1387,160 @@ designs, to be picked by measurement, not reasoning:
    sweep −1) and re-stored params (seed creates no mirror; body's asb
    +1, sweep −1). Must verify exception/landing-pad exits and the
    mirror-overwrite edge (which already releases the old `.b`).
-   Touches lower.cpp.
+   Touches lower.cpp. **[CHOSEN 2026-12-26 — user picked Design 2 and
+   authorised lower.cpp; implemented in Phase 4 below.]**
 3. Keep the seed's `emit_decref`; emit the sweep only for mirrors a
    body store can reach (lowering tracks reachability). Touches
    lower.cpp + codegen.cpp.
 Note: lower.cpp is a lock file; the 2026-12-26 authorisation covered
 codegen.cpp only — designs 1-3 need the user's go-ahead for lower.cpp.
-Do NOT fix by disabling native, by special-casing the test, or by
-making the lazy gate a permanent workaround.
+**(Granted 2026-12-26 for Design 2.)** Do NOT fix by disabling native,
+by special-casing the test, or by making the lazy gate a permanent
+workaround.
 
-**Gates (for the fix).**
+**Phase 4 (2026-12-26): Design 2 implemented and verified.**
+User authorised Design 2 (uniform ownership) incl. lower.cpp edits.
 
-- New corpus regression probe: a function called 3+ times, an
-  int-candidate local receiving a non-int object, weakref must die
-  after `gc.collect()` — output byte-identical to the oracle. Fails
-  under shipped pre-fix; must pass post-fix.
-- `except_exc_collect.py` prints `as True / bare True` under BOTH the
-  shipped policy AND H2.
-- `r2_multi` sweep: shipped `-O0`/`-O2` report `collected` at 1/2/3/5
-  calls.
-- `make -C verify fast`: 914/914 + the new probe, no new failures.
-- I6: `Lib/test` pass rate may not regress.
-- No regression in the nbody / spectralnorm / nqueens perf bands.
+*Implementation.*
+- `compiler/src/lower.cpp`: removed the `emit_decref` from both
+  param-seed paths (int seed, old line 2849; float seed, old line
+  2904); comments updated. Every mirror is now uniformly **owned**: the
+  seed's asb/asfb incref is no longer cancelled at seed time and is
+  instead released exactly once by the exit sweep.
+- `compiler/src/codegen.cpp`: `emit_mirror_sweep()` — straight-line,
+  no branches: for each islot/fslot of the current function,
+  `load .b; store .b = null; store .s = 0; pyc_rt_decref(.b)`. Safe
+  because `.b` is non-null only in state 2 (only the asb/asfb edge
+  stores a non-null `.b`, in lockstep with `.s = 2`; the asi edge,
+  entry, and the sweep itself null it) and `pyc_rt_decref` is
+  `Py_XDECREF` (support.cpp:620), so a slot that never received a
+  mirror decrefs null (no-op). Idempotent. Called at all 6
+  ret-emitting sites — `Op::Return`, `Op::ReturnErr`,
+  `emit_list_fail_block`, both `emit_return_float` paths, and the
+  `emit_call_float_direct` / `emit_call_float` fail blocks — the same
+  site set as the Phase-3 attempt, now with the correct ledger.
+
+*Ledger (why this does not repeat Phase 3's over-release).* Seed mirror
+`.o.b`: asb +1, sweep −1 → net 0 (Phase-3 bug: seed's asb +1 *and*
+seed's `emit_decref` −1 made it a borrowed cache the sweep then
+decref'd again → −1 over-release). Body-stored mirror `.x.b`: asb +1,
+sweep −1 → net 0 (pre-fix: +1 orphan). Re-stored params: the seed does
+not run (lower.cpp:2830 `param_writes`); body asb +1, sweep −1 → net 0.
+Overwrite edge: the asb store releases the old `.b` itself, the new one
+is owned, the sweep releases it → net 0. Every reference released
+exactly once.
+
+*Verification (all measured 2026-12-26 on the Design-2 compiler).*
+- `r2_multi` sweep: shipped -O0 `collected` at n=1,2,3,4,5; shipped
+  -O2 `collected` at n=1,3,5; H2 -O0 `collected` at n=1..5; H2 -O2
+  `collected` at n=1,3,5. All exit 0. (Pre-fix: ALIVE shipped 3+, H2
+  1+.)
+- `except_exc_collect.py`: `as True / bare True` under oracle, shipped,
+  AND H2 (byte-identical). Pre-fix H2 printed `as False / bare False`.
+- New corpus regression probe
+  `verify/corpus/language/weakref_frame_exit.py` (r2_multi shape, n=5
+  hard-coded — the corpus runner passes no argv): oracle `calls=5
+  collected`; Design-2 compiler byte-identical under shipped -O0/-O2
+  and H2 -O0/-O2; pre-fix binary (`r2_reverted` n=5) prints `calls=5
+  ALIVE` — the probe catches the bug and gates it.
+- `make -C verify` (language + known-gaps + concurrency): **937/937
+  (100.00%)**, +1 case (the new probe), nothing regressed;
+  `compiler/baseline-language.json` refreshed 936→937 per the
+  comparator's standard procedure. (`make -C verify fast` 914/914 was
+  measured pre-probe; verify subsumes it — re-run post-metric for the
+  exact fast number.)
+- Perf smoke (-O2, 7 runs): nbody 1.33x, spectralnorm 1.32x, ast_parse
+  1.11x, xml_build 1.11x, decimal_pi 1.00x, nqueens 1.15x — every
+  workload ≥ CPython. The drift ALERTs vs `perf/baseline.json` are
+  confounded by a stale baseline: the baseline's **CPython-side**
+  absolute times differ ~2.8x from current (nbody 4.845 s vs 1.741 s),
+  and oracle timing is independent of any compiler change. The d_sp
+  speedup deltas are mixed within ±10%, and nbody — the densest mirror
+  program in the corpus (385 edges) — *improved* (1.26→1.33). Perf is a
+  report-only target; bands are healthy.
+- I6 (`make -C verify metric`, full `Lib/test`): **375/389 (96.40%)** vs
+  baseline 376/389 (96.66%); comparator verdict **"OK — compared,
+  nothing regressed."** The only pass→fail transition is
+  `test_logging.py`, which the harness flagged `oracle_varied: True`
+  (baseline: `False`) → `ORACLE_UNSTABLE`: the harness ran CPython twice
+  and CPython disagreed with itself. Measured directly — test_logging's
+  wall-clock line `Ran 274 tests in Xs` varies between two idle runs
+  (23.223 s vs 22.598 s), pure CPython output with pyc absent from the
+  oracle runs, so no compiler change can cause it. `test_runpy.py`
+  TIMEOUT is pre-existing (already impactful in the baseline; a
+  longrunning case whose *oracle* hit the 600 s cap). No case moved
+  pass→fail on a pyc flag; no new I1 silent-wrong; no case disappeared.
+  **I6: no compiler regression.** The libtest baseline is left at
+  376/389 — the 1-case dip is flakiness, not absorbed into the baseline.
+
+*Follow-ups (recorded, not blocking).*
+- Float-machine probe: the fslot asfb edge (`pyc_rt_unbox_float`
+  requires `PyFloat_CheckExact`, support.cpp:2272) has the identical
+  bug and is covered by the sweep (`emit_mirror_sweep` walks
+  `float_locals` too), but it is neither gdb-traced nor probe-tested.
+  A probe needs a float-candidate local (the `FloatCandidates`
+  fixed-point analysis, scope.cpp:1172) receiving a non-exact float
+  (e.g. a `float` subclass). **Empirical obstacle (measured
+  2026-12-26):** `def f(o): x = o; return x` classifies `o`/`x` as INT
+  candidates (`PYC_DUMP_INTLOCALS=1` → `intlocals f: o* x*`,
+  `floatlocals f:` empty) — a param is never bound to a non-int in the
+  body, so it always survives `IntCandidates`, and float candidates
+  exclude int locals (scope.cpp:1193). Float candidacy therefore
+  requires float-typed dataflow, which conflicts with a non-exact
+  runtime value: float arithmetic on a subclass returns an *exact*
+  float, and a param cannot seed float candidacy. Reaching the asfb
+  edge needs a non-trivial construction (e.g. a call/subscript the
+  float analysis unboxes but that yields a subclass) — a research task,
+  not a one-liner.
+- The direct-frame / i64 / wrapper emitters' `ret double` sites
+  (codegen.cpp ~3341–3450) are NOT covered by the sweep — same site set
+  as Phase 3. Whether those ABIs can host state-2 mirrors is unverified;
+  if they can, the sweep must be extended there.
+
+**Gates (for the fix) — status 2026-12-26 (Phase 4).**
+
+- [x] New corpus regression probe: a function called 3+ times, an
+   int-candidate local receiving a non-int object, weakref must die
+   after `gc.collect()` — output byte-identical to the oracle. Fails
+   under shipped pre-fix; must pass post-fix.
+   → `verify/corpus/language/weakref_frame_exit.py`; oracle/shipped/
+   H2 × -O0/-O2 all `calls=5 collected`; pre-fix binary `ALIVE`.
+- [x] `except_exc_collect.py` prints `as True / bare True` under BOTH
+   the shipped policy AND H2. → measured (Phase 4).
+- [x] `r2_multi` sweep: shipped `-O0`/`-O2` report `collected` at
+   1/2/3/5 calls. → measured (Phase 4; H2 too).
+- [x] `make -C verify fast`: 914/914 + the new probe, no new
+   failures. → re-run post-fix **915/915 (100.00%)** (913 byte-identical);
+   `make -C verify` (language + known-gaps + concurrency) **937/937
+   (100.00%)** incl. the probe.
+- [x] I6: `Lib/test` pass rate may not regress. → metric
+  **375/389 (96.40%)**, comparator "nothing regressed"; the -1 vs
+  baseline is `test_logging.py` `oracle_varied: True` (CPython
+  disagreed with itself — measured wall-clock line, pyc absent from
+  oracle runs). No compiler regression.
+- [x] No regression in the nbody / spectralnorm / nqueens perf bands.
+   → nbody 1.33x, spectralnorm 1.32x, nqueens 1.15x (all ≥ CPython;
+   drift ALERTs confounded by a stale baseline — see Phase 4).
 
 **Constraints.**
 
-- `compiler/src/codegen.cpp` is a lock file (one writer); this fix is
-  authorised by the user 2026-12-26 after the three-way localisation.
+- `compiler/src/codegen.cpp` and `compiler/src/lower.cpp` are lock
+  files (one writer); this fix is authorised by the user 2026-12-26
+  after the three-way localisation — codegen.cpp first, then lower.cpp
+  for Design 2 (Phase 4).
 - I1 invariant: a silent wrong answer is the worst outcome. This bug
   is exactly that class (memory retention + observable liveness
   divergence); it must not remain live under any policy.
 - Do not unbox a vector/tile/list to fix this (Fusion invariant,
   `rebuild/FUSION_RUNTIME_FINDING.md`); the fix is reference liveness,
   not layout.
-- Blast radius is scope-limited but unquantified: the leak requires an
-  int/float-candidate local (islot machinery) receiving a boxed value.
-  Measurement strategy recorded in `rebuild/STATUS.md` (static scan of
-  compiled corpus programs for asb/fasb mirror edges + dynamic
-  refcount probes).
+- Blast radius quantified 2026-12-26 (static screen, pre-fix compiler):
+  **371/1160 corpus programs (32.0%) carry ≥1 state-2 mirror edge**;
+  789 unaffected; 0 compile failures. Per tier: language 248/914,
+  concurrency 9/10, stress 47/85, programs 49/93, realapp 13/19,
+  boundary 3/27, known-gaps 2/12. Densest: `nbody_unroll.py` (385),
+  `nbody_soa.py` (153), `int_stress.py` (147). Edges are an upper
+  bound on exposure (seed mirrors are balanced); the dynamic refcount
+  probe is the precise instrument. Strategy + scanner:
+  `rebuild/STATUS.md` §2026-12-26, `/tmp/opencode/c20/blast_scan.sh`.
 

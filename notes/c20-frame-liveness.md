@@ -2,11 +2,12 @@
 
 Measurement note for [CORRECTNESS.md](../rebuild/CORRECTNESS.md)
 **C20** (native reference leak / weakref target pinned forever). This
-note persists the probes beyond `/tmp` and records the Phase-1,
-Phase-2, and Phase-3 results. Phase 2 (gdb watchpoint + two source
-audits) superseded this note's original Phase-1 conclusion; Phase 3
-(the refuted blanket-sweep fix attempt) resolved the ledger detail
-Phase 2 left open — all are kept, with corrections marked.
+note persists the probes beyond `/tmp` and records the Phase-1
+through Phase-4 results. Phase 2 (gdb watchpoint + two source audits)
+superseded this note's original Phase-1 conclusion; Phase 3 (the
+refuted blanket-sweep fix attempt) resolved the ledger detail Phase 2
+left open; Phase 4 (Design 2, uniform ownership) fixed the leak — all
+are kept, with corrections marked.
 
 **Bug (summary).** Under create-time arming (P1's H2,
 `PYC_P1_FORCE_DIRECT=1`), `verify/corpus/language/except_exc_collect.py`
@@ -169,7 +170,66 @@ lock file, so designs touching it need user authorisation (the
 2026-12-26 authorisation covered codegen.cpp only). The corpus
 liveness regression probe (3+ calls, boxed value into an int-candidate
 local, weakref must die) is **still pending** — it is the gate the
-correct fix must pass.
+correct fix must pass. **[Superseded by Phase 4 below: Design 2 chosen
+and authorised incl. lower.cpp; probe landed as
+`verify/corpus/language/weakref_frame_exit.py`.]**
+
+## Phase-4 result (2026-12-26: Design 2 "uniform ownership" implemented and verified)
+
+The user picked **Design 2** and authorised lower.cpp. Implementation:
+
+- `compiler/src/lower.cpp`: the param seed's `emit_decref` removed from
+  both paths (int seed old :2849, float seed old :2904); comments
+  updated. Every mirror is now uniformly **owned** — the seed's asb/asfb
+  incref is released exactly once by the exit sweep instead of being
+  cancelled at seed time.
+- `compiler/src/codegen.cpp`: `emit_mirror_sweep()` — straight-line, no
+  branches: per islot/fslot, `load .b; store .b = null; store .s = 0;
+  pyc_rt_decref(.b)`. Safe because `.b` is non-null only in state 2 and
+  `pyc_rt_decref` is `Py_XDECREF` (support.cpp:620); idempotent. Called
+  at all 6 ret-emitting sites (same set as the Phase-3 attempt:
+  `Op::Return`, `Op::ReturnErr`, `emit_list_fail_block`, both
+  `emit_return_float` paths, the two float-call fail blocks).
+
+Why this does not repeat Phase 3's over-release: the seed no longer
+drops its own ref, so seed mirror `.o.b` is owned (+1) and the sweep
+releases it (−1) → net 0 (Phase 3 decref'd an already-balanced borrowed
+cache → −1 over-release → UAF). Body mirror `.x.b`: +1/−1 → net 0 (the
+fixed leak). Re-stored params: no seed; body +1/−1 → net 0. Overwrite
+edge: the store releases the old `.b`, the sweep the new → net 0.
+
+Verification (all measured, Design-2 compiler):
+
+- `r2_multi`: `collected` at every n — shipped -O0 n=1..5, shipped -O2
+  n=1,3,5, H2 -O0 n=1..5, H2 -O2 n=1,3,5; all exit 0.
+- `except_exc_collect.py`: `as True / bare True` under oracle, shipped
+  AND H2 (pre-fix H2: `as False / bare False`).
+- Probe landed: `verify/corpus/language/weakref_frame_exit.py` (n=5
+  hard-coded; the corpus runner passes no argv). Oracle and Design-2
+  compiler byte-identical (`calls=5 collected`) under shipped/H2 ×
+  -O0/-O2; pre-fix binary prints `calls=5 ALIVE` — the probe catches
+  the bug.
+- `make -C verify`: **937/937 (100.00%)**, +1 case (the probe);
+  `make -C verify fast`: **915/915 (100.00%)** — nothing regressed;
+  `compiler/baseline-language.json` refreshed 936→937.
+- Perf smoke (-O2): nbody 1.33x, spectralnorm 1.32x, nqueens 1.15x —
+  all ≥ CPython. Drift ALERTs vs the committed baseline are confounded
+  by a stale baseline (its CPython-side absolute times differ ~2.8x —
+  oracle timing is compiler-independent); d_sp deltas mixed ±10%,
+  nbody (densest mirror program, 385 edges) improved 1.26→1.33.
+- I6 (`make -C verify metric`, full Lib/test): **375/389 (96.40%)** vs
+  baseline 376/389; comparator "nothing regressed". The -1 is
+  `test_logging.py` `oracle_varied: True` (CPython disagreed with itself
+  — measured wall-clock line `Ran 274 tests in Xs` varies between idle
+  runs; pyc absent from oracle runs). No compiler regression; libtest
+  baseline left at 376/389.
+
+Follow-ups (not blocking): a float-machine probe (the fslot asfb edge,
+`PyFloat_CheckExact` miss, has the identical bug and is sweep-covered
+but untraced/unprobed; needs a float-candidate local receiving a
+non-exact float), and confirming the direct-frame/i64/wrapper `ret`
+sites (codegen.cpp ~3341–3450, not sweep-covered) cannot host state-2
+mirrors.
 
 **Blast-radius static screen (2026-12-26, reverted compiler).**
 `/tmp/opencode/c20/blast_scan.sh` compiles every `verify/corpus` .py

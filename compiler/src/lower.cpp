@@ -2844,9 +2844,11 @@ private:
                 emit_br(join, n.loc);
                 set_block(bad);
                 store_back();
-                // .b holds one new reference. This name is not stored again,
-                // so that reference would outlive the frame.
-                emit_decref(obj, n.loc);
+                // .b holds one new reference (owned). This name is not
+                // stored again, so the function-exit mirror sweep (codegen
+                // emit_mirror_sweep) releases it at return. No decref here:
+                // C20 Design 2 makes every mirror uniformly owned, and the
+                // sweep drops it exactly once.
                 release(tok, n.loc);
                 emit_br(join, n.loc);
                 set_block(join);
@@ -2897,11 +2899,11 @@ private:
                 emit_br(join, n.loc);
                 set_block(bad);
                 store_back();
-                // .b holds one new reference. This name is not stored again,
-                // so that reference would outlive the frame. Drop it: later
-                // loads only incref .b, and the frame slot keeps the object
-                // alive for the duration of the call.
-                emit_decref(obj, n.loc);
+                // .b holds one new reference (owned). This name is not
+                // stored again, so the function-exit mirror sweep (codegen
+                // emit_mirror_sweep) releases it at return -- no decref here
+                // (C20 Design 2, uniform ownership). Later loads only incref
+                // .b, and the frame slot keeps the object alive for the call.
                 release(tok, n.loc);
                 emit_br(join, n.loc);
                 set_block(join);

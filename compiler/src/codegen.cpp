@@ -307,6 +307,41 @@ private:
         }
     }
 
+    // C20 fix (Design 2, uniform ownership): release boxed mirrors that are
+    // still owned at function exit. An islot/fslot whose mirror is live
+    // (.b != null) holds one reference taken by the asb edge of
+    // emit_int_store_boxed / emit_float_store_boxed; the allocas die with
+    // the C frame, so without this sweep that reference is orphaned (the
+    // C20 leak -- a weakref target pinned forever, an I1 liveness
+    // divergence). .b is non-null only in state 2 (only the asb/asfb
+    // edges store a non-null .b, in lockstep with .s = 2; the asi/asf
+    // edges, entry, and this sweep null it), and pyc_rt_decref is
+    // Py_XDECREF, so this straight-line sweep is
+    // safe and idempotent: a slot that never received a boxed mirror
+    // decrefs null (no-op). The param seed no longer drops its own mirror
+    // reference (lower.cpp int/float seed), so every mirror reaching here
+    // is owned and is released exactly once. Emits nothing for functions
+    // with no int/float locals.
+    void emit_mirror_sweep() {
+        const ir::Function& f = m_.functions[cur_fn_];
+        if (f.int_locals.empty() && f.float_locals.empty()) return;
+        need("declare void @pyc_rt_decref(ptr)");
+        for (std::size_t s = 0; s < f.locals.size(); ++s) {
+            std::string p;
+            if (f.int_locals.count(f.locals[s]))
+                p = islot(static_cast<std::uint32_t>(s));
+            else if (f.float_locals.count(f.locals[s]))
+                p = fslot(static_cast<std::uint32_t>(s));
+            else
+                continue;
+            std::string t = fresh();
+            o_ << "  " << t << " = load ptr, ptr " << p << ".b\n";
+            o_ << "  store ptr null, ptr " << p << ".b\n";
+            o_ << "  store i8 0, ptr " << p << ".s\n";
+            o_ << "  call void @pyc_rt_decref(ptr " << t << ")\n";
+        }
+    }
+
     void emit_function(std::size_t idx) {
         const ir::Function& f = m_.functions[idx];
         bool is_main = (f.name == "__main__");
@@ -1659,6 +1694,7 @@ private:
             }
             case Op::Return:
                 observe();
+                emit_mirror_sweep();
                 if (emit_f64_) {
                     // A parked object is the real return (const identity, or
                     // the slow PyNumber result). 0.0 is only the register
@@ -1680,6 +1716,7 @@ private:
                 break;
             case Op::ReturnErr:
                 observe();
+                emit_mirror_sweep();
                 if (emit_f64_) {
                     o_ << "  ret double 0x0000000000000000\n";
                     break;
@@ -2630,6 +2667,7 @@ private:
                               bool is_main) {
         if (!local_fail) return;
         o_ << fail << ":\n";
+        emit_mirror_sweep();
         if (emit_f64_) o_ << "  ret double 0x0000000000000000\n";
         else if (is_main) o_ << "  ret i32 1\n";
         else o_ << "  ret ptr null\n";
@@ -2955,6 +2993,7 @@ private:
 
     void emit_return_float(const ir::Instr& in) {
         observe();
+        emit_mirror_sweep();
         if (emit_f64_) {
             o_ << "  ret double " << v(in.args[0]) << "\n";
             return;
@@ -3672,6 +3711,7 @@ private:
         o_ << "  br label %bb" << in.target << "\n";
         if (local_fail) {
             o_ << fail << ":\n";
+            emit_mirror_sweep();
             if (emit_f64_) o_ << "  ret double 0x0000000000000000\n";
             else if (is_main) o_ << "  ret i32 1\n";
             else o_ << "  ret ptr null\n";
@@ -3774,6 +3814,7 @@ private:
         o_ << "  br label %bb" << in.target_else << "\n";
         if (local_fail) {
             o_ << fail << ":\n";
+            emit_mirror_sweep();
             if (emit_f64_) o_ << "  ret double 0x0000000000000000\n";
             else if (is_main) o_ << "  ret i32 1\n";
             else o_ << "  ret ptr null\n";

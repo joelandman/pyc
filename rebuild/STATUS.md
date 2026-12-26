@@ -6,8 +6,8 @@ section is that day's measurement.
 
 | Check | Record |
 |---|---|
-| language + known-gaps + concurrency | `compiler/baseline-language.json`: **936/936** impactful, 934 byte-identical. `STDERR_DIFFERS` only on `case_208.py` and `case_209.py`. Recorded on this host at `-O0`, 32 jobs. |
-| corpus on disk | 914 language + 12 known-gaps + 10 concurrency = **936** files. The baseline matches that set. |
+| language + known-gaps + concurrency | `compiler/baseline-language.json`: **937/937** impactful, 935 byte-identical. `STDERR_DIFFERS` only on `case_208.py` and `case_209.py`. Recorded on this host at `-O0`, 32 jobs (2026-12-26 refresh — +`weakref_frame_exit.py`, the C20 liveness probe). |
+| corpus on disk | 915 language + 12 known-gaps + 10 concurrency = **937** files. The baseline matches that set. |
 | `Lib/test` (I6) | `compiler/baseline-libtest.json`: **376/389 (96.66%)**, `-O0`, sysroot 3.14.7, `--stdlib`, measured 2026-12-25 (refresh — count unchanged from 2026-11-07). |
 | i64 `sum` | `sum(i for i in range(...))` and an i64 constant element, no filter, `direct_native`. Once-called `-O2`, N=20_000_000: 0.63–0.66s versus CPython 1.19s. |
 | other `sum` shapes | Boxed `<sumcomp>` forced on: 3.86s versus 1.21s. Unboxing only the matmul index was about 10× slower and was reverted. Tiles and an unboxed list layout are rejected. [FUSION_RUNTIME_FINDING.md](FUSION_RUNTIME_FINDING.md). |
@@ -29,6 +29,59 @@ three-workstream plan (dispatch policy / native loop overhead /
 measurement + re-baseline): [NATIVE_PATH_FINDING.md](NATIVE_PATH_FINDING.md),
 [PERF_PLAN.md](PERF_PLAN.md). The re-baseline is P3 there; the table
 above stays the committed baseline until it lands.
+
+## 2026-12-26 — C20 Phase 4: Design 2 (uniform ownership) implemented and verified; the leak is fixed
+
+The user picked **Design 2** from the three Phase-3 candidates and
+authorised lower.cpp. Every slot mirror is now uniformly **owned** and
+released exactly once by a function-exit sweep:
+
+- `compiler/src/lower.cpp`: the param seed's `emit_decref` removed
+  from both paths (int seed old :2849, float seed old :2904). The seed
+  mirror is no longer a borrowed cache; the sweep releases it.
+- `compiler/src/codegen.cpp`: `emit_mirror_sweep()` — straight-line
+  `load .b; store .b = null; store .s = 0; pyc_rt_decref(.b)` per
+  islot/fslot at all 6 ret-emitting sites (same set as the Phase-3
+  attempt). `.b` is non-null only in state 2 and `pyc_rt_decref` is
+  `Py_XDECREF`, so the sweep is null-safe and idempotent.
+
+Ledger: seed mirror +1/−1 → 0 (Phase 3's over-release is gone — the
+seed no longer cancels its own ref, so the sweep's decref is the first
+release); body mirror +1/−1 → 0 (the leak); re-stored params: no seed,
+body +1/−1 → 0; overwrite edge: store releases old, sweep releases new.
+
+Measured (Design-2 compiler, 2026-12-26):
+
+- `r2_multi`: `collected` at every n — shipped -O0 n=1..5, -O2 n=1,3,5;
+  H2 -O0 n=1..5, -O2 n=1,3,5; all exit 0 (pre-fix: ALIVE shipped 3+,
+  H2 1+).
+- `except_exc_collect.py`: `as True / bare True` under oracle, shipped
+  AND H2 (pre-fix H2: `as False / bare False`) — the I1 divergence is
+  closed under both policies.
+- New corpus probe `verify/corpus/language/weakref_frame_exit.py`
+  (n=5 hard-coded; the runner passes no argv): byte-identical with the
+  oracle under shipped/H2 × -O0/-O2; pre-fix binary prints `ALIVE` —
+  it catches the bug. Baseline refreshed 936→937.
+- `make -C verify`: **937/937 (100.00%)**; `make -C verify fast`:
+  **915/915 (100.00%)** — nothing regressed.
+- Perf smoke (-O2): nbody 1.33x, spectralnorm 1.32x, nqueens 1.15x —
+  all ≥ CPython. Drift ALERTs vs the committed baseline are confounded
+  by a stale baseline (its CPython-side absolute times differ ~2.8x —
+  oracle timing is compiler-independent); d_sp deltas mixed ±10%, nbody
+  (densest mirror program, 385 edges) improved 1.26→1.33.
+- I6 (`make -C verify metric`, full Lib/test): **375/389 (96.40%)** vs
+  baseline 376/389; comparator "nothing regressed". The -1 is
+  `test_logging.py` `oracle_varied: True` (CPython disagreed with itself
+  — wall-clock line varies between idle runs, 23.223 s vs 22.598 s; pyc
+  is absent from oracle runs). `test_runpy.py` TIMEOUT pre-existing. No
+  compiler regression; libtest baseline left at 376/389 (dip is
+  flakiness, not absorbed).
+
+Follow-ups (recorded in `CORRECTNESS.md` §C20 Phase 4, not blocking):
+a float-machine probe (the fslot asfb edge has the identical bug, is
+sweep-covered, but is untraced/unprobed), and confirming the
+direct-frame/i64/wrapper `ret` sites (codegen.cpp ~3341–3450, not
+sweep-covered) cannot host state-2 mirrors.
 
 ## 2026-12-26 — C20 Phase 3: blanket exit sweep implemented, refuted by measurement, reverted; blast-radius strategy recorded
 
