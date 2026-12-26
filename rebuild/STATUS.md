@@ -6,8 +6,8 @@ section is that day's measurement.
 
 | Check | Record |
 |---|---|
-| language + known-gaps + concurrency | `compiler/baseline-language.json`: **937/937** impactful, 935 byte-identical. `STDERR_DIFFERS` only on `case_208.py` and `case_209.py`. Recorded on this host at `-O0`, 32 jobs (2026-12-26 refresh — +`weakref_frame_exit.py`, the C20 liveness probe). |
-| corpus on disk | 915 language + 12 known-gaps + 10 concurrency = **937** files. The baseline matches that set. |
+| language + known-gaps + concurrency | `compiler/baseline-language.json`: **938/938** impactful, 936 byte-identical. `STDERR_DIFFERS` only on `case_208.py` and `case_209.py`. Recorded on this host at `-O0`, 32 jobs (2026-12-26 refresh — +`weakref_frame_exit.py`, the C20 int-machine liveness probe; +`weakref_float_exit.py`, the C20 float-machine probe). |
+| corpus on disk | 916 language + 12 known-gaps + 10 concurrency = **938** files. The baseline matches that set. |
 | `Lib/test` (I6) | `compiler/baseline-libtest.json`: **376/389 (96.66%)**, `-O0`, sysroot 3.14.7, `--stdlib`, measured 2026-12-25 (refresh — count unchanged from 2026-11-07). |
 | i64 `sum` | `sum(i for i in range(...))` and an i64 constant element, no filter, `direct_native`. Once-called `-O2`, N=20_000_000: 0.63–0.66s versus CPython 1.19s. |
 | other `sum` shapes | Boxed `<sumcomp>` forced on: 3.86s versus 1.21s. Unboxing only the matmul index was about 10× slower and was reverted. Tiles and an unboxed list layout are rejected. [FUSION_RUNTIME_FINDING.md](FUSION_RUNTIME_FINDING.md). |
@@ -29,6 +29,36 @@ three-workstream plan (dispatch policy / native loop overhead /
 measurement + re-baseline): [NATIVE_PATH_FINDING.md](NATIVE_PATH_FINDING.md),
 [PERF_PLAN.md](PERF_PLAN.md). The re-baseline is P3 there; the table
 above stays the committed baseline until it lands.
+
+## 2026-12-26 — C20 follow-ups closed: float-machine leak measured live and probed; four-ABI audit closes the sweep-coverage question
+
+Both C20 Phase-4 follow-ups (`CORRECTNESS.md` §C20 Phase 4) are closed
+the same day:
+
+- **Float-machine probe — the float asfb leak was LIVE, and it is now
+  probed.** The earlier "empirical obstacle" (float candidacy conflicts
+  with a non-exact runtime value; a param cannot seed float candidacy)
+  is bypassed by a dead-code binding: `if False: o = o + 0.0` makes the
+  param a float candidate (classification: `floatlocals f: o p`)
+  without re-binding it at runtime, so `p = o` stores the caller's
+  non-exact `MyFloat` into `p`'s fslot and the asfb mirror edge
+  (`pyc_rt_unbox_float` requires `PyFloat_CheckExact`) executes.
+  Measured with a pre-fix binary (HEAD~1 `codegen.cpp`/`lower.cpp`
+  rebuilt): weakref target **ALIVE** at n=5 under shipped AND H2 — the
+  float machine had the identical bug, live, not theoretical. With the
+  Design-2 compiler: **collected** (shipped/H2 × -O0/-O2),
+  byte-identical with the oracle. Added as corpus probe
+  `verify/corpus/language/weakref_float_exit.py` (fails pre-fix,
+  passes post-fix). Baseline refreshed 937→938; `make -C verify`
+  **938/938**, `fast` **916/916** — nothing regressed.
+- **Four-ABI audit — no sweep extension needed.** The direct-frame and
+  i64 `ret` sites cannot host state-2 mirrors by construction (direct
+  initialises every param slot to state 1 and its eligible-op gate
+  admits no store op; i64 operates purely on SSA values and references
+  no islot/fslot), and there is no "wrapper" emitter. Main + f64 entry
+  are the only ABIs that emit mirror edges, and both route through the
+  swept `emit_instr`. Full audit in `CORRECTNESS.md` §C20 Phase 4
+  follow-ups.
 
 ## 2026-12-26 — C20 Phase 4: Design 2 (uniform ownership) implemented and verified; the leak is fixed
 

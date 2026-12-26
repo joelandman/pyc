@@ -1488,14 +1488,65 @@ exactly once.
   exclude int locals (scope.cpp:1193). Float candidacy therefore
   requires float-typed dataflow, which conflicts with a non-exact
   runtime value: float arithmetic on a subclass returns an *exact*
-  float, and a param cannot seed float candidacy. Reaching the asfb
+  float, and a param cannot seed float candidacy. ~~Reaching the asfb
   edge needs a non-trivial construction (e.g. a call/subscript the
   float analysis unboxes but that yields a subclass) — a research task,
-  not a one-liner.
-- The direct-frame / i64 / wrapper emitters' `ret double` sites
+  not a one-liner.~~
+  **RESOLVED (measured 2026-12-26, same day): the asfb edge IS
+  reachable, the float leak was LIVE, and the probe now exists.** The
+  obstacle is bypassed by a dead-code binding: `if False: o = o + 0.0`
+  makes the param `o` a float candidate (the candidate analysis counts
+  bindings under `if False`; classification dump: `floatlocals f: o
+  p`) WITHOUT re-binding `o` at runtime, so `o` still holds the
+  caller's non-exact `MyFloat`; then `p = o` (`p` a float candidate
+  too, `is_float(o)`) stores the non-exact value into `p`'s fslot —
+  `pyc_rt_unbox_float` fails `PyFloat_CheckExact` and the asfb mirror
+  edge executes at runtime. Measured with a pre-fix binary (HEAD~1
+  `codegen.cpp`/`lower.cpp` rebuilt): weakref target **ALIVE** at n=5
+  under both shipped and H2 — the float machine had the identical C20
+  bug, live, not theoretical. With the Design-2 compiler:
+  **collected** (shipped/H2 × -O0/-O2), byte-identical with the
+  oracle. Corpus probe `verify/corpus/language/weakref_float_exit.py`
+  (fails pre-fix, passes post-fix); baseline refreshed 937→938;
+  `make -C verify` 938/938, `fast` 916/916 — nothing regressed. No
+  call/subscript construction was needed.
+- ~~The direct-frame / i64 / wrapper emitters' `ret double` sites
   (codegen.cpp ~3341–3450) are NOT covered by the sweep — same site set
   as Phase 3. Whether those ABIs can host state-2 mirrors is unverified;
-  if they can, the sweep must be extended there.
+  if they can, the sweep must be extended there.~~
+  **RESOLVED (audited 2026-12-26): no sweep extension needed — the fix
+  is complete across all four function ABIs.** Codegen emits four
+  `define`s: main (`ptr`/`i32`, codegen.cpp:385), f64 entry
+  (`double`, :451), direct-frame (`double …direct`, :3176), i64
+  (`i64 …i64`, :4036). There is no "wrapper" emitter (the follow-up's
+  mention was speculative). Coverage:
+  - **Main + f64 entry — swept.** Both route through `emit_blocks`
+    (:877; main calls it at :370/:405, `emit_f64_function` at :429/:458)
+    → `emit_instr` (:1270), which holds every sweep site
+    (`Op::Return` :1694, `Op::ReturnErr` :1715, `Op::ReturnFloat` →
+    `emit_return_float` :1727/:2994, the list-fail and float-call fail
+    blocks). `emit_f64_` only changes the emitted `ret` to `double`; the
+    sweep precedes it. These are the **only** ABIs that emit the
+    islot/fslot asb/asfb mirror edges.
+  - **Direct-frame — mirror-free by construction.** Entry
+    (:3183–3197) initialises every param slot to state 1 (`.s = 1`,
+    `.b = null`). The eligible-op gate `direct_loud_ok` (:3015) admits
+    only exact numeric ops (IntLoad, FloatAdd/Sub/Mul/Div, IntCmp,
+    IntAddOvf…, CondBr/Br/Phi, ReturnFloat, DecRef, a GIL-acquire
+    CallCApi) and **no store op** — there is no path that writes a boxed
+    value into `.b`, so a state-2 mirror cannot exist. Any function that
+    boxes a value into a candidate local has a block failing
+    `direct_block_ok` (:3034) and falls to the main emitter (swept).
+  - **i64 — mirror-free by construction.** `emit_int_direct_function`
+    (:4013–4357) operates purely on i64 SSA values (`%v{arg_id}`); it
+    references no `islot`/`fslot`/`.b`/`int_locals`/`float_locals`
+    anywhere (verified over its full body), and re-boxes the i64 result
+    at `ibox`. `Op::ReturnInt` stores `@pyc_int_direct_obj = null` then
+    `ret i64`; `decref_args` releases boxed *arguments*, not mirrors.
+    A state-2 mirror cannot exist.
+  Conclusion: the sweep's site set (main emitter) is exactly the set of
+  ABIs that can host mirrors; the direct/i64 ABIs cannot, so there is no
+  residual C20 leak there and nothing to extend.
 
 **Gates (for the fix) — status 2026-12-26 (Phase 4).**
 
