@@ -1217,136 +1217,160 @@ test.
 - MAY edit: support.cpp, entry.cpp, frame.cpp (sole writer this ticket).
   MAY NOT edit: verify/**, rebuild/**. Report any need outside rt/.
 
-## C20 — native-frame reference liveness (weakref target kept alive)
+## C20 — orphaned int/float mirror reference at native-function exit (weakref target pinned forever)
 
-**Status: OPEN — filed for Architect** (2026-12-25). **Latent** under the
-shipped default-off dispatch policy (the PR gate never triggers it); it
-blocks any future create-time-arming policy. Phase 1 measurement
-(2026-12-25, below) narrows the mechanism to a C-level native-frame
-**local-slot** cleanup failure under create-time arming; the exact slot
-remains for Phase 2. Provenance: P1 (native
-dispatch policy) reported this as the disqualifier for its H2
-(`direct_native`) hypothesis; formalized here as a correctness slice.
-Detail: `notes/p1-findings.md` §"H2 corpus I1 failure"; the escalation
-is also recorded in `rebuild/PERF_PLAN.md` §P1 and `rebuild/STATUS.md`.
+**Status: OPEN — mechanism fully localised (Phase 2, three-way
+converged); fix approved and in progress (coordinator, 2026-12-26).**
+**NOT latent** — the original "latent under shipped policy" framing is
+refuted by measurement below. Provenance: P1 (native dispatch policy)
+reported this as the disqualifier for its H2 (`direct_native`)
+hypothesis; formalized here as a correctness slice. Detail:
+`notes/p1-findings.md` §"H2 corpus I1 failure"; also recorded in
+`rebuild/PERF_PLAN.md` §P1 and `rebuild/STATUS.md`. Probe sources and
+the full Phase-1 record: `notes/c20-frame-liveness.md`.
 
-**The divergence (measured 2026-12-25; reproduced independently by the
-coordinator on the integrated tree).** Case:
-`verify/corpus/language/except_exc_collect.py` — raises an exception
-carrying a reference to `obj`, catches it, drops the local, `gc.collect()`s,
-and asserts the weakref target is collectable (`wr() is None` → `True`).
-Same binary/toolchain, four configurations:
+**Severity correction (2026-12-26, coordinator-measured).** The leak is
+**live under the shipped production policy**. Call-count sweep
+(`r2_multi.py`: `def f(o): x = o; return 1`, object passed in, weakref
+liveness checked after `obj = None; gc.collect()`; identical at `-O0`
+and `-O2`):
 
-- oracle (CPython 3.14.7): `as True / bare True` — the reference.
-- pyc, current policy (default-off, lazy warmup gate): `True / True` — correct.
-- pyc, H1 (`PYC_P1_COUNT_CEVAL=1`, count ceval-arrived calls): `True / True` — correct.
-- pyc, H2 (`PYC_P1_FORCE_DIRECT=1`, create-time-armed / 0-ceval-run):
-  **`as False / bare False`** — a **silent wrong answer (I1)**.
+| calls | oracle | shipped | H2 (`PYC_P1_FORCE_DIRECT=1`) |
+|---|---|---|---|
+| 1 | collected | collected | ALIVE |
+| 2 | collected | collected | ALIVE |
+| 3 | collected | **ALIVE** | ALIVE |
+| 5 | collected | **ALIVE** | ALIVE |
 
-Under H2 the weakref target is kept alive: `wr()` returns the object
-instead of `None`. A silent wrong answer is the worst outcome available
-under the CHARTER (I1) — worse than a crash, far worse than a refusal.
+Shipped installs the trampoline after `kWarmupCalls` (=2) warmup calls,
+so the **3rd call runs the native impl and leaks**. Any function called
+3+ times whose int/float-candidate local receives a boxed (non-int)
+value orphans one reference per native call — memory retention, plus a
+silent wrong answer (I1) for any program that observes liveness. The
+PR gate misses it because the corpus checks return *values*, not object
+*liveness*, and the one liveness-checking corpus program
+(`verify/corpus/language/except_exc_collect.py`) calls its function
+<3 times (below the warmup threshold), so it passes under shipped
+(914/914) and fails only under H2 (913/914).
 
-**Localization (measured by P1).** P1's localization probe (exc3.py:
-`inner` called 3× so it goes native under H1) shows H1 still CORRECT and
-H2 wrong. So the bug is **not "ran native" per se**: a function that ran
-a ceval frame first and then went native (H1's warmup path) is correct.
-It requires H2's **create-time-armed / 0-ceval-run profile** — a function
-whose trampoline is armed at creation and that never runs a ceval frame.
-Under the shipped lazy-warmup-gate policy the trampoline is armed only
-after `kWarmupCalls` (=2) *native-dispatched* calls, which requires a
-ceval frame to have run and dispatched first; a once-called entry
-(nqueens `solve`, warmup=1) and a ceval-`MAKE_FUNCTION`-created closure
-(nqueens `rec`, UNBOUND) are never counted. So the shipped policy never
-arms a 0-ceval-run function and never triggers this. **The bug is latent,
-not live** — which is why `verify fast` is 914/914 on the shipped tree.
+**The original divergence (still true, now understood as one instance
+of the general bug).** `verify/corpus/language/except_exc_collect.py`
+prints `as True / bare True` under oracle/shipped/H1 and
+**`as False / bare False` under H2** — a silent wrong answer. H2 arms
+at creation, so its very first call runs the impl and leaks; shipped
+leaks from call 3 onward. Same defect.
 
-**Mechanism (hypothesis — the Architect should confirm by measurement,
-not assume).** Native execution holds a reference to the weakref target
-that ceval would release. In the ceval path the `except` handler's
-reference to `obj` is dropped when the handler exits, so after
-`obj = None; gc.collect()` the target is collectable and `wr()` is
-`None`. Under H2's create-time-armed native frame some reference — the
-frame slot holding the exception object, or the trampoline's
-argument/return liveness — keeps the target reachable across the
-`gc.collect()`. The exact slot is unconfirmed; this is A2-runtime /
-frame / trampoline territory, outside P1's `support.cpp` lock.
+**Mechanism (Phase 2: gdb watchpoint trace + two independent source
+audits; all three agents converged. Full records:
+`/tmp/opencode/c20-phase2/findings.md` (gdb, ephemeral),
+`/tmp/opencode/c20-src/findings.md`, `/tmp/opencode/c20-src2/findings.md`
+(source audits, ephemeral — key content folded into this ticket and
+`notes/c20-frame-liveness.md`).**
 
-**Phase 1 measurement (2026-12-25, coordinator-run; deterministic 3/3
-runs; probes + full result in
-[`notes/c20-frame-liveness.md`](../notes/c20-frame-liveness.md), binaries
-in `/tmp/opencode/c20/`).** An instrumented probe
-(`sys.getrefcount` + `gc.get_referrers`) plus a minimal ladder, each run
-as oracle / shipped / H1 / H2, localise the hold:
+1. **The leak is NOT frame teardown** (corrects Phase 1's conclusion).
+   `pyc_rt_interp_leave → _PyFrame_ClearExceptCode → _PyFrame_ClearLocals`
+   (frame.cpp) releases *every* frame-slot reference on return; the gdb
+   17-hit watchpoint trace confirms both frame slots are released
+   (hits 12–13). The frame side is provably balanced.
+2. **The orphan is the state-2 object-mirror reference** in the
+   int-unboxing state machine: the `%islotN.b` C-stack alloca
+   (codegen.cpp:275-285). When an int-candidate local is stored a
+   non-int value, `emit_int_store_boxed`'s **asb** edge takes
+   `pyc_rt_incref(source)` and stores it in `.b`
+   (**codegen.cpp:2206-2211**). `.b` refs are released in the whole
+   compiler *only* on mirror-**overwrite** (codegen.cpp:2201-2203 asi,
+   2207-2211 asb, 1911-1914 int-store-i64 slow edge). A local stored
+   once and never re-stored gets no overwrite → the ref survives.
+3. **There is no function-exit mirror sweep.** The `Op::Return` arm
+   (codegen.cpp:1660-1689) emits a bare `ret` (normal and cold blocks
+   alike); the islot/fslot allocas are C-stack allocas, not frame
+   slots, so `_PyFrame_ClearLocals` cannot see them. A non-NULL `.b`
+   at return is **orphaned**: the alloca dies with the C frame and the
+   reference is lost forever.
+4. **gdb ledger:** executed path = 3 explicit `pyc_rt_incref`s
+   (offsets 0x914e5, 0x92041, 0x92296) vs 2 `pyc_rt_decref`s (0x916ca,
+   0x924bb) → net **+1**. The pair-less incref is **0x92296 = the asb
+   mirror store (codegen.cpp:2206)**; the mirror-read incref
+   (0x92041 = codegen.cpp:2173-2174) *is* balanced by lowering's
+   `release(v)` (lower.cpp:9915/4893 → the decref at 0x924bb).
+   Post-return pointer scan (C stack + datastack + heap): the surviving
+   ref has **no live owner** — it is a lost reference, not a held one.
+   The `pyc_rt_slot_take` snapshot tuple is refcount-clean (a red
+   herring); frame republish (`store_local`, codegen.cpp:2214) takes
+   its own frame ref and does not consume the mirror ref.
+5. **The float state machine has the identical bug**
+   (`emit_float_store_boxed`, codegen.cpp:2497-2533 — same asb
+   pattern, same missing exit release; source-audited, not yet
+   gdb-traced).
+6. **Param-seed bad path (lower.cpp:2843-2848)** carries a matching
+   intent/comment mismatch: the comment says ".b holds one new
+   reference ... would outlive the frame. Drop it" but
+   `emit_decref(obj)` drops the *snapshot* (GetItem) reference, not the
+   separate `.b` reference. Open ledger detail: static reasoning
+   predicts up to +2 per call (seed `.o.b` + local `.x.b`) but the
+   measured probe is exactly **+1**, and the gdb ledger marks the
+   param-seed block net-balanced for the measured probe. Which mirror
+   survives needs a targeted probe; it does **not** affect the fix —
+   an exit sweep releases every state-2 mirror at exit regardless of
+   where it came from.
+7. **Phase 1 results stand** (refcnt 3-vs-2, holder C-level and
+   invisible to `gc.get_referrers`, assignment-triggered, no exception
+   or gc needed, deterministic 3/3) — they localised the hold to a
+   C-level native slot; Phase 2 identified *which* slot and *why*.
 
-- **A reference IS held (the "no hold / flake" model is refuted).** Under
-  H2, `rc_after_except` is 3 vs 2 for oracle/shipped/H1 — one extra
-  reference appears during the call and persists.
-- **The holder is C-level.** `gc.get_referrers` under H2 returns only the
-  module `__dict__` — the probe's own query variable (`live = wr()`); the
-  `E` instance is *not* a referrer (the exception was released) and no
-  Python frame is. The extra reference is therefore a native-frame C slot
-  invisible to gc's object-graph walk.
-- **The trigger is a local-variable assignment — not the exception, not
-  the argument.** Ladder, H2 column: `def f(o): pass` (unused param) →
-  collected; `def f(o): x = o` (a local, **no exception**) → **ALIVE**;
-  the original repro *without* `gc.collect()` → still ALIVE (a pure
-  refcount hold; gc is incidental). So hypothesis B (frame-local hold) is
-  confirmed at C level; hypothesis A (exception state) is demoted to
-  incidental; hypothesis C (trampoline/argument hold) is refuted.
-- **Conclusion.** Under create-time arming, when a native function that
-  assigned a local returns, that local's C-level slot is not released —
-  the object is held indefinitely. It is a native-frame local-slot cleanup
-  failure on the create-time-armed teardown path (ceval releases these on
-  frame teardown). Consistent with P1's localization: the ceval-warmed →
-  native path (H1) is correct; the defect is specific to the
-  create-time-armed / 0-ceval-run frame setup.
-- **Still unknown → Phase 2 (Architect).** The exact slot/struct holding
-  the reference, and *why* create-time arming diverges from the
-  ceval-warmed path, need a gdb watchpoint on the target's `ob_refcnt`
-  (`-O0 -g` build) or temporary runtime instrumentation — A2-runtime /
-  frame territory.
+**Corrections to the P1 record (from the source audits).**
+- "H1-native still CORRECT" (`notes/p1-findings.md`) was **vacuous**:
+  under H1 the native impl never ran for those probes. `inner` *raises*
+  and the try block aborts at the first raise, so it is called <3× per
+  phase; gdb shows `warmup=2` and the impl breakpoints
+  (`pyf1_f`, `pyc_rt_run_from_frame`, `pyc_rt_invoke_code`) never fire
+  under H1. The adopted code object carries real CPython bytecode
+  (verified by disassembly: `RESUME; LOAD_FAST; STORE_FAST;
+  LOAD_SMALL_INT; RETURN_VALUE`), so ceval executes the body during
+  warmup — correct, no islot, no leak.
+- "The bug requires H2's create-time-armed / 0-ceval-run profile" is
+  **wrong**: H2 only changes *when* the impl first runs (call 1 vs
+  call 3). The defect is in codegen's mirror lifecycle, not in the
+  arming policy; "block create-time arming" would only hide it.
 
-**Why it matters (the parking condition).** This is the disqualifier for
-H2 (uniform `direct_native`) and it blocks **any** future create-time
-arming policy. The nqueens 12.7× opportunity (P1) needs create-time
-arming to reach nqueens' unbound `rec`; it is parked until (this bug is
-fixed) AND (P2 makes native bodies win at call-heavy shapes).
-Shape-conditional arming would be I3 callsite dispatch — escalated to
-the Architect, not implemented.
+**Fix direction (approved; coordinator implementing).** Function-exit
+mirror sweep: before **every** `ret` of a function that has int/float
+locals — normal **and** error/cold blocks — for each islot/fslot with
+`.s == 2`: `decref(.b); .b = null; .s = 0`. The sweep must be
+idempotent with respect to the existing param-seed `emit_decref`s
+(lower.cpp:2849/2904) — either keep them and make the sweep null-safe,
+or drop them once the sweep exists. Lowering needs no change (its
+`release(v)` is already correct). Do NOT fix by disabling native, by
+special-casing the test, or by making the lazy gate a permanent
+workaround.
 
-**Fix direction (for the Architect — choose by measurement).** The fix
-is native-frame / trampoline reference liveness: a native frame must
-release references to objects that the corresponding ceval scope would
-release when it exits (exception-handler scope, argument scope). Do NOT
-fix by special-casing the test, by disabling native, or by making the
-shipped lazy gate a permanent workaround — the bug must be fixed so
-create-time arming becomes safe. Note I1a: a refusal to arm is a
-hypothesis, not a resting place; but here the shipped policy is not
-refusing — it is correct — and the defect is in the native frame's
-reference management, reachable only when arming is moved to creation.
+**Gates (for the fix).**
 
-**Gates (for the eventual fix).**
-
-- `except_exc_collect.py` prints `as True / bare True` (byte-identical
-  to the oracle) under BOTH the default-off policy AND the
-  create-time-arming profile (however that is eventually exposed; the P1
-  seam `PYC_P1_FORCE_DIRECT` is the current reference).
-- `make -C verify fast`: 914/914, no new failures.
-- A corpus case that exercises the create-time-arming path, so the
-  regression is caught by the PR gate rather than by an env-gated
-  experiment. The existing `except_exc_collect` does NOT trigger under
-  the shipped policy, so it is not by itself a sufficient regression
-  gate for this bug.
-- No regression in the nbody / spectralnorm / nqueens bands.
+- New corpus regression probe: a function called 3+ times, an
+  int-candidate local receiving a non-int object, weakref must die
+  after `gc.collect()` — output byte-identical to the oracle. Fails
+  under shipped pre-fix; must pass post-fix.
+- `except_exc_collect.py` prints `as True / bare True` under BOTH the
+  shipped policy AND H2.
+- `r2_multi` sweep: shipped `-O0`/`-O2` report `collected` at 1/2/3/5
+  calls.
+- `make -C verify fast`: 914/914 + the new probe, no new failures.
+- I6: `Lib/test` pass rate may not regress.
+- No regression in the nbody / spectralnorm / nqueens perf bands.
 
 **Constraints.**
 
-- A2-runtime / frame / trampoline territory (`compiler/src/rt/`,
-  `compiler/include/pyc/rt/`; frame liveness). Outside the P1 ticket's
-  boundaries — that is why it is filed here, not fixed.
-- I1 invariant: a silent wrong answer is the worst outcome. This bug is
-  exactly that class; it must not ship under any arming policy until fixed.
+- `compiler/src/codegen.cpp` is a lock file (one writer); this fix is
+  authorised by the user 2026-12-26 after the three-way localisation.
+- I1 invariant: a silent wrong answer is the worst outcome. This bug
+  is exactly that class (memory retention + observable liveness
+  divergence); it must not remain live under any policy.
 - Do not unbox a vector/tile/list to fix this (Fusion invariant,
   `rebuild/FUSION_RUNTIME_FINDING.md`); the fix is reference liveness,
   not layout.
+- Blast radius is scope-limited but unquantified: the leak requires an
+  int/float-candidate local (islot machinery) receiving a boxed value.
+  Measurement strategy recorded in `rebuild/STATUS.md` (static scan of
+  compiled corpus programs for asb/fasb mirror edges + dynamic
+  refcount probes).
+
