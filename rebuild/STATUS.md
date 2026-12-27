@@ -30,6 +30,64 @@ measurement + re-baseline): [NATIVE_PATH_FINDING.md](NATIVE_PATH_FINDING.md),
 [PERF_PLAN.md](PERF_PLAN.md). The re-baseline is P3 there; the table
 above stays the committed baseline until it lands.
 
+## 2026-12-27 — P2e integrated: tuple value-forwarding lands; s_unpack 0.53× → 1.64×; H1/H3 falsified
+
+Integrated on `devel` (`3c06c09`, ff from `p2e-shapes`): **P2e**
+(PERF_PLAN §P2e) — the call-heavy shapes that gate the parked nqueens
+12.7× opportunity. One hypothesis won; two were falsified by
+measurement; the ticket's premises were corrected in both falsified
+cases.
+
+- **H2 (s_unpack) — landed.** `a, b = i, i + 1` (tuple-literal RHS of
+  matching arity, bare-name int-local targets, pure int elements, no
+  element reads a target) now forwards each store straight to its slot
+  — the same IR as `a = e1; b = e2`, no tuple built and unpacked
+  (`lower.cpp` +61, `scope.cpp` +26). The swap shape (`a, b = b, a`)
+  stays on the tuple path (simultaneity is the semantics); stars,
+  nested targets, and non-int elements keep build+unpack. The i64 slot
+  state byte stays the runtime guard — fail-closed, I1. Call-count
+  scaling: **4724.5 → 1451.2 instr/iter** (oracle 1585.2 —
+  instruction ratio 1.09×, pyc now wins on the shape); canary
+  **0.532× → 1.640×**.
+- **H1 (s_call) — falsified as stated.** "Call-boundary dispatch
+  dominates" is wrong: routing `s += helper(x)` through the float call
+  path was instruction-neutral (3935 → 3919/iter, below ~1% variance)
+  and wall-neutral — dispatch is reshaped, not reduced. The real
+  per-iteration cost is **callee param boxing** + caller publish +
+  frame setup. The gate change was reverted (measured-neutral). A fix
+  needs callee param typing or function inlining — broad, outside the
+  ticket's layer.
+- **H3 (s_obj) — falsified as stated.** "Boxed-read tax" is wrong:
+  boxing the loop var is parity-class (pyc 198.7/iter vs oracle
+  175.2 — 2% of the gap). The gap is **per-iter method resolution**
+  (pyc 1318.4 vs oracle 118.9 instr/iter, 11.1×):
+  `_PyObject_GetMethod` + type lookup + bound-method alloc every
+  iteration vs CPython's adaptive specialization. A fix needs
+  bound-method caching in `support.cpp` (A2 report).
+
+Coordinator verification, independent of the agent report: canary
+re-measure (1 warmup + 7 runs, median, scrubbed, `--no-engage`, the
+same protocol as the HEAD re-measure): s_unpack **1.628×** (before:
+0.529×), s_float BAR **1.652×**, s_i64 **6.514×**, s_call/s_obj
+unchanged (0.450×/0.779× — codegen-unchanged under H2; batch
+variance). nbody 500k interleaved A/B (base vs H2 binaries, same
+session, load ~5.4): medians 1.33s vs **1.31s** — no regression
+(DONE WHEN 7). obs_* suite **5/5 byte-identical** (stdout+stderr).
+`make -C verify fast`: **916/916, 100%**.
+
+- **Report to the tracing-contract owner:** `mon_events` shows a
+  2-event `C_RETURN` diff vs the oracle — pyc fires a spurious
+  `C_RETURN` right after each compiled function's `PY_RETURN` (the
+  return path crosses a C-level trampoline). Measured identical
+  between base `40ca852` and H2: pre-existing, not introduced here.
+- **Follow-ups (not blockers):** (1) s_call residual — callee param
+  typing or inlining; this still gates the nqueens revisit (`rec` is
+  the nested-call shape). (2) s_obj residual — bound-method caching
+  (A2). (3) The `h2_sound.py` soundness probe (10/10 shapes) lives in
+  agent scratch (`/tmp/opencode/p2e/variants/`) — corpus-promotion
+  candidate. (4) The full-set perf baseline was not re-recorded
+  post-P2e (last record 2026-12-26; the nbody A/B is within variance).
+
 ## 2026-12-26 — Perf full-set re-baseline on hal9k: committed baseline replaced
 
 `make -C verify perf-full` re-measured the FULL set (12 workloads) on
