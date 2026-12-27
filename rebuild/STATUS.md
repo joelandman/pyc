@@ -80,9 +80,20 @@ are NOT attributable to either without a side-by-side at the old commit
 on this host; the P3 re-baseline already did that work for the smoke
 set. The marvin record stays in git history.
 
-Open follow-up (optional): `verify/perf/variance.json` is still
-marvin/smoke (2026-11-28, 5 runs); re-recording it on hal9k would make
-the variance-gated comparison same-host.
+Follow-up closed (same day): `verify/perf/variance.json` re-recorded on
+hal9k/smoke (5 runs, git `0e64105`, threshold = max(0.02, 3×robust-CV),
+the same parameters as the marvin record). The variance-gated
+comparison (`perf_compare --variance`) is now same-host for this
+machine: nbody 8.1%, nqueens 4.4%, xml_build 3.9%, decimal_pi 3.1%,
+spectralnorm 3.0%, ast_parse 2.0% (floor) — looser than marvin's 2–3%
+band because this host is busier (nbody robust-CV 2.7% vs marvin's
+0.12%). The robust CV did its job: nqueens had one blip run (0.937 vs
+mean 1.115; plain CV 8.9%, robust CV 1.5% — the blip does not set the
+gate). Means match the full-set record above. Also fixed
+`perf_variance.py --runs` mode, broken since creation (`5c42206`):
+`_run_set` re-invoked perf_variance.py itself instead of the sibling
+perf_run.py; the marvin model was necessarily pooled via `--records`.
+CI only consumes the model (`--variance`), so it was never affected.
 
 ## 2026-12-26 — C20 follow-ups closed: float-machine leak measured live and probed; four-ABI audit closes the sweep-coverage question
 

@@ -295,7 +295,11 @@ def _run_set(set_name: int, runs: int, quiet: bool) -> list[dict]:
     pooled; the artifacts (--trace/--flame) are skipped -- this is variance,
     not the observation half of the perf plan."""
     import tempfile
-    run_py = Path(__file__).resolve()
+    # The sibling runner, not this file: _run_set builds perf_run.py's
+    # command line (--no-artifacts --pyc-flag). Pointing at __file__ here
+    # made the --runs mode re-invoke itself and die on unrecognized args
+    # (broken since 5c42206; the marvin record was pooled via --records).
+    run_py = Path(__file__).resolve().parent / "perf_run.py"
     tmp = tempfile.mkdtemp(prefix="pyc-perf-var-")
     records = []
     for i in range(runs):
