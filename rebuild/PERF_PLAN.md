@@ -383,6 +383,137 @@ does).
 **NOT YOURS.** `support.cpp` changes (report). Compiler-side changes.
 Dispatch policy (P1). Param unboxing (P2b).
 
+## P2e — Call-heavy shapes: make native win at s_call / s_unpack / s_obj
+
+**Layer:** A3/A4. **Ticket owner:** SWE-compiler.
+**Base:** `devel` @ `8eba300` (post-C20). **Date:** 2026-12-26.
+**May edit:** `compiler/src/scope.cpp`, `compiler/src/lower.cpp`
+(lock), `compiler/src/codegen.cpp` (lock). This ticket owns both lock
+files for its duration.
+**May not edit:** `support.cpp` (report needs instead), `frame.cpp`,
+`verify/**`, `rebuild/**`.
+
+**CONTRACT.** The native path stops losing at the call-heavy shapes
+the survey identified — a nested call per iteration (s_call), a tuple
+build+unpack per iteration (s_unpack), a boxed read per iteration
+(s_obj) — each at parity with (or better than) oracle ceval, or a
+written falsification per hypothesis. The BAR (s_float ≥ 1.0×,
+currently 1.60×) and every other canary hold; I2/TRACING/observation
+parity is preserved exactly. This is the gate on the parked nqueens
+12.7× opportunity (P1 result): native bodies must stop losing at
+call-heavy shapes before create-time arming is revisited.
+
+**The problem (measured).** Canary ratios, ratio = oracle/pyc
+(>1 ⇒ pyc faster), -O2, 1 warmup + 7 runs, median, scrubbed env.
+P3 record = `verify/notes/p3-rebaseline-result.md` §5 (2026-12-25,
+base `67d0a76`); HEAD re-measure = same protocol, `8eba300`,
+2026-12-26 (`/tmp/opencode/c20/canary_p2e.json`; load ~4.9, as the
+P3 batch):
+
+| shape | P3 record | HEAD re-measure | taxes (shape_survey) |
+|---|---|---|---|
+| s_call (nested call in loop) | 0.532× | 0.509× | call, loc |
+| s_unpack (tuple unpack in loop) | 0.549× | 0.529× | tuple, box, loc |
+| s_obj (loop var read as object) | 0.809× | 0.827× | box, publish, loc |
+| s_float (BAR, control) | 1.605× | 1.600× | — (post-P2b/c) |
+| s_i64 (fused control) | 6.081× | 6.163× | — |
+
+(loc was hoisted by P2c; publish fixed by P2 — the residuals are the
+call boundary, tuple allocation, and boxed reads. The shape survey's
+follow-up signal named param unboxing — done, P2b — and tuple
+unpacking as the two highest-leverage targets.)
+
+s_call and s_unpack are the dispatch-gate shapes: nqueens `rec` is
+call-heavy (the 12.7× opportunity) and nbody `advance` — the shape
+that regressed 4.0× under H2 — is tuple-unpack + list-index heavy.
+s_obj is best-effort (closest to parity; its box tax is partly
+inherent — a list holds boxed ints, and CPython pays the alloc too).
+
+Code regions (pointers, not conclusions):
+
+- The float call path: `emit_call_float` / `emit_call_float_direct`
+  (codegen.cpp:3513, 3725) — "enter 0 falls through to `pyc_rt_call`
+  (warmup)": the per-iteration call boundary.
+- Direct-frame eligibility: `direct_loud_ok` / `direct_call_filler`
+  (codegen.cpp:840, 3015) — a function that calls a Python function
+  per iteration is not direct-eligible; the main emitter's call
+  machinery applies.
+- Tuple unpack: `unpack_into` (lower.cpp:4578) — fixed unpacks have
+  an `Op::Unpack`/`UnpackLoad` fast path, but `a, b = i, i + 1`
+  still BUILDS a tuple before unpacking it.
+- Boxed reads: the asb edge / `emit_int_store_boxed` (codegen.cpp;
+  C20's audit localized the store at :2206) — s_obj's per-iteration
+  boxing.
+
+**Work items (each measured on the canary suite before/after).**
+
+1. **Quantify.** The call-count-scaling method
+   (notes/quantification.md: `perf stat -e instructions`, N-call
+   variants, per-native-call increment) on s_call, s_unpack, s_obj:
+   instructions/iteration native vs oracle; classify every
+   steady-state runtime call (observation path vs bookkeeping).
+   Publish `notes/p2e-quantification.md`. Engagement +
+   `perf_event_paranoid` state recorded (coordinator lowers paranoid
+   at ticket start and restores at integration — the established
+   convention, PERF_PLAN §Measurement protocol).
+2. **Hypotheses (test, not adopt).** They predict different
+   observations:
+   - **H1 (s_call) — call-boundary tax.** The per-iteration
+     `pyc_rt_call`/trampoline path + arg/return boxing dominates; a
+     direct native→native call path (or small-helper inlining)
+     recovers it. Discriminator: instructions/iter with the call
+     removed (s_float shape + the same arithmetic) vs with it; IR
+     inspection of the emitted call sequence.
+   - **H2 (s_unpack) — tuple build→unpack allocation.** Value-
+     forwarding the unpack target (`a, b = i, i+1` → direct values,
+     no tuple) recovers it. Discriminator: IR of the build+unpack
+     sequence; a no-tuple probe with identical arithmetic.
+   - **H3 (s_obj) — boxed-read tax.** `IntLoadBoxed` → PyLong alloc
+     via a runtime call per iteration; a cheaper boxing path
+     recovers part of the gap. Discriminator: instructions/iter
+     with the append removed.
+   Each carries the controls that must keep passing: s_float BAR,
+   the obs_* suite, s_i64 fused control.
+3. **Design + implement the winner(s)** — soundness note naming
+   every frame-observation path (the P2 work-item-2 pattern).
+   Constraints: no list unboxing / tiles / packed buffers
+   (FUSION_RUNTIME_FINDING.md is closed); no fast-math; I3 (no
+   dispatch chains on type/method names); the slot state bytes stay
+   the runtime guard — a value that is not the expected type takes
+   the boxed path transparently (I1).
+4. **Deliverable:** updated canary table + written analysis. If a
+   shape cannot be made to win, the falsifying measurement per
+   hypothesis (the P1 pattern) — "no fix passes" is a valid result,
+   and the nqueens opportunity stays parked with a stronger record.
+
+**INVARIANTS.** I2 (obs_* suite byte-identical), TRACING.md contract,
+I1 (no wrong value; a refusal is a hypothesis, not a place to stop),
+I5 (oracle at runtime, never a string), I9, I6 (`make -C verify fast`
+916/916, no new failures; no adopted change regresses Lib/test).
+
+**BANNED.** List unboxing / tiles / unboxed list layouts. Fast-math /
+`nsw` without a fit proof. Touching `support.cpp` (report runtime
+needs instead). Flipping the dispatch policy — the nqueens revisit is
+a coordinator/Architect decision AFTER this ticket lands, gated on
+its numbers. `verify/**` (ask the coordinator for a probe slot).
+
+**DONE WHEN.** (1) The quantification table exists (instr/iter,
+runtime-call classification); (2) at least one of s_call/s_unpack/
+s_obj improves — number + method (1 warmup + 7 runs, median, scrubbed
+env, oracle `$PYC_SYSROOT/bin/python3`), output byte-identical to the
+oracle; or a written falsification per hypothesis; (3) the BAR holds
+(s_float ≥ 1.0×) and no canary regresses beyond run-variance (record
+the spread; P3's canary batch moved up to +11% batch-to-batch on
+s_call); (4) obs_* suite byte-identical; (5) TRACING probes pass;
+(6) `make -C verify fast` passes, no new failures; (7) nbody does not
+regress — the H2 4.0× regression was the tuple-unpack `advance`
+shape; this ticket must not reintroduce it.
+
+**NOT YOURS.** Dispatch policy (P1, closed — the env-gated seams stay
+as they are). The runtime side of call-boundary changes (report —
+`support.cpp` lock). `verify/**` (P3 owns). The nqueens dispatch
+revisit (post-ticket, coordinator).
+
 ## P3 — Measurement infrastructure and re-baseline
 
 **Layer:** A5 (verify). **Ticket owner:** verification agent per
