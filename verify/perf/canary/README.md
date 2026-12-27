@@ -1,6 +1,6 @@
 # Native-path canary probes (PERF_PLAN P3 deliverable 4)
 
-Eight oracle-compared probes. They are the native-path canaries: each
+Ten oracle-compared probes. They are the native-path canaries: each
 engages the pyc native path, so if native codegen regresses, a canary
 shows it even while the published workloads stay ceval
 (NATIVE_PATH_FINDING.md §1).
@@ -17,12 +17,17 @@ from a string (I5).
 | `s_obj.py` | loop var read as object | call 3 of 6 |
 | `s_unpack.py` | tuple unpack in loop | call 3 of 6 |
 | `s_call.py` | nested call in loop (quiet-call path) | call 3 of 6 |
+| `s_callint.py` | nested call in loop, INT args (P2f control) | call 3 of 6 |
+| `s_callmix.py` | nested call in loop, MIXED int/float args (P2f control) | call 3 of 6 |
 | `s_i64.py` | fused i64 sum in a function (CONTROL) | `direct_native`, call 1 |
 | `i64_module.py` | module-level fused i64 sum | `direct_native`, call 1 |
 
 Provenance: `s_*.py` are the P2 shape-survey probes
 (`/tmp/opencode/p2/probes/`, surveyed in `notes/shape_survey.md`, base
-`7953316`), committed here verbatim. `s_float.py` is the same program as
+`7953316`), committed here verbatim. `s_callint.py` / `s_callmix.py`
+are P2f controls (coordinator-added 2026-12-27): the s_call shape with
+int and mixed int/float args — the fail-closed contract for callee
+param typing (PERF_PLAN §P2f). `s_float.py` is the same program as
 `native_probe.py` in PERF_PLAN.md §"Probe sources" and NATIVE_PATH_FINDING.md §8.
 `i64_module.py` is the PERF_PLAN.md `i64_module.py` shape.
 

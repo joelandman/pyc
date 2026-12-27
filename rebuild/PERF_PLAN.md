@@ -514,6 +514,142 @@ as they are). The runtime side of call-boundary changes (report —
 `support.cpp` lock). `verify/**` (P3 owns). The nqueens dispatch
 revisit (post-ticket, coordinator).
 
+## P2f — s_call residual: callee param typing at the call boundary
+
+**Layer:** A3/A4 with A2 entry coordination (the P2b pattern).
+**Ticket owner:** SWE-compiler.
+**Base:** `devel` @ `a9dd45b` (post-P2e). **Date:** 2026-12-27.
+**May edit:** `compiler/src/scope.cpp`, `compiler/src/lower.cpp`
+(lock), `compiler/src/codegen.cpp` (lock), `compiler/src/rt/entry.cpp`
+(A2 entry coordination, as P2b had). This ticket owns the two lock
+files for its duration.
+**May not edit:** `support.cpp` (report needs instead), `frame.cpp`,
+`verify/**`, `rebuild/**`.
+
+**CONTRACT.** The native path reaches parity with (or better than)
+oracle ceval at the nested-call shape (s_call), or a written
+falsification per hypothesis. This is the LAST gate on the parked
+nqueens 12.7× opportunity (P1 result; P2e closed s_unpack, the
+nbody `advance` shape — s_call, the `rec` shape, is what remains).
+The BAR (s_float ≥ 1.0×, currently 1.65×) and every other canary
+hold; I2/TRACING/observation parity preserved exactly.
+
+**The problem (measured).** P2e H1 falsification
+(`notes/p2e-falsifications.md`, base `40ca852`+H2, 2026-12-26/27):
+
+- s_call stands at 0.45–0.57× (coordinator canary re-measure
+  2026-12-27, `--no-engage`: 0.450×; P3 record 0.532×).
+- The dispatch mechanism is FALSIFIED: routing the call through the
+  float call path was instruction-neutral (3935 → 3919/iter, below
+  ~1% variance) — `trampoline`+`pyc_rt_call` are replaced by
+  `float_enter/leave` + `interp_enter/leave`; every native call path
+  pays frame setup + observation regardless of dispatcher.
+- The call overhead is **3123 instr/iter (pyc) vs 297 (oracle)** —
+  a 10.5× gap (discriminator: s_call 3935 vs s_float 812 for the
+  same arithmetic minus the call; oracle 1143 vs 847). It
+  decomposes into: (1) DOMINANT — **callee param boxing**: `helper`'s
+  `v` is an int candidate (named params are int candidates by design,
+  failing closed at IntLoad); called with a float `x`, the `.f64`
+  entry pays `pyc_rt_slot_take` (4.3%) + a FAILING `pyc_rt_unbox_int`
+  + `PyNumber_Multiply` (1.2%) + `PyFloat_FromDouble`; the callee
+  body itself is 11.5%. (2) Caller publish for the float accumulator
+  (I2 frame mirror): `pyc_rt_frame_local_set` 6.0% +
+  `pyc_rt_store_local` 2.6% + `PyFloat_FromDouble` 2.3% — inherent,
+  CPython mirrors too. (3) Frame setup + observation:
+  enter/leave + `fire_monitor` (1.5%).
+
+Caveat: P2e's decomposition was measured on the (reverted) gate-
+experiment build; work item 1 re-quantifies at this ticket's base.
+The fail-closed int-candidacy default exists because a float-typed
+param can regress int-arg callers — the controls below exist for
+exactly that reason.
+
+Code regions (pointers, not conclusions):
+
+- The `.f64` entry param path: `pyc_rt_slot_take` / `pyc_rt_unbox_int`
+  failure / `PyNumber_Multiply` fallback (entry.cpp + codegen param
+  typing — P2b's landed machinery is the starting point, not the
+  answer: P2b unboxed params that were float CANDIDATES; `helper`'s
+  `v` is an int candidate used in a float context).
+- `IntCandidates` (scope.cpp) — param candidacy rules; the P2e H2
+  commit (`a0e3913`) just touched this file.
+- `direct_arg` / the direct-call ABI (codegen.cpp, `direct_loud_ok` /
+  `direct_call_filler` ~:840/:3015) — H2's dependency.
+- s_call probe: `verify/perf/canary/s_call.py` — `helper(v): return
+  v * 1.0000001`, called once per iteration from a native loop with a
+  float arg.
+
+**Work items (each measured on the canary suite before/after).**
+
+1. **Re-quantify at base.** The 3123/iter decomposition above,
+   re-measured at `a9dd45b` with the call-count-scaling method
+   (notes/quantification.md): slot_take / failing unbox_int /
+   PyNumber_Multiply / FromDouble / publish / frame-setup shares.
+   Publish `notes/p2f-quantification.md`. perf stat + perf record
+   available (`perf_event_paranoid = -1`, user-set; reverts on
+   reboot — do not change it).
+2. **Hypotheses (test, not adopt).** They predict different
+   observations:
+   - **H1 (param typing) — the dominant term.** A float-context param
+     of a float-returning function unboxes as a float: FloatUnbox in
+     the `.f64` entry, or drop it from int candidacy when used ONLY in
+     float contexts (scope.cpp + codegen param typing). This affects
+     EVERY float-returning function. Discriminator: instr/iter on
+     s_call before/after; the IR of the entry's param path. Controls
+     that must keep passing: an INT-arg caller probe (new: a
+     float-returning function called with int args — the fail-closed
+     contract), s_i64 fused control, nbody.
+   - **H2 (direct float call ABI).** Extend `direct_arg` to accept a
+     live double and generate a `.direct(double)` entry — requires
+     H1's typing and touches the call ABI. Discriminator: IR +
+     instr/iter. Test only if H1 lands.
+   - **H3 (documented alternative) — small-helper inlining.** pyc has
+     NO inlining mechanism; inlining `helper` into `hot` reduces
+     s_call to the s_float shape (812/iter — beats the oracle). This
+     is a large new compiler feature: if H1/H2 do not recover enough,
+     a written scoping of inlining (blast radius, interaction with
+     the observation contract, expected recovery) is a VALID
+     deliverable — implementation is not required.
+3. **Design + implement the winner(s)** — soundness note naming every
+   frame-observation path (the P2 work-item-2 pattern). Constraints:
+   no list unboxing / tiles / packed buffers (FUSION_RUNTIME_FINDING.md
+   closed); no fast-math; I3; the slot state bytes stay the runtime
+   guard; a param that is not the expected type at some point takes
+   the boxed path transparently (I1) — int↔float arg mixes in both
+   directions must be sound.
+4. **Deliverable:** updated canary table + written analysis;
+   per-hypothesis verdict (fixed, or falsified with the measurement).
+   "No fix passes" is a valid result (the P1/P2e pattern).
+
+**INVARIANTS.** I2 (obs_* suite byte-identical), TRACING.md contract,
+I1 (no wrong value; a refusal is a hypothesis, not a place to stop),
+I5 (oracle at runtime, never a string), I9, I6 (`make -C verify fast`
+passes, no new failures; no adopted change regresses Lib/test).
+
+**BANNED.** List unboxing / tiles / unboxed list layouts. Fast-math /
+`nsw` without a fit proof. Touching `support.cpp` (report runtime
+needs instead). Changing the fail-closed int-candidacy default
+without the int-arg control proving the callers stay sound. Flipping
+the dispatch policy. `verify/**` (ask the coordinator for a probe
+slot).
+
+**DONE WHEN.** (1) The re-quantification table exists (instr/iter
+shares); (2) s_call improves — number + method (1 warmup + 7 runs,
+median, scrubbed env, oracle `$PYC_SYSROOT/bin/python3`), output
+byte-identical — or a written falsification per hypothesis; (3) the
+BAR holds (s_float ≥ 1.0×) and no canary regresses beyond
+run-variance (record the spread; P3's batch moved up to +11% on
+s_call); (4) obs_* suite byte-identical; (5) TRACING probes pass;
+(6) `make -C verify fast` passes, no new failures; (7) nbody does not
+regress; (8) the int-arg caller control does not regress — the
+fail-closed contract is preserved or the change is rejected.
+
+**NOT YOURS.** s_obj method-resolution caching (`support.cpp`, A2 —
+a separate ticket; P2e H3 localized the gap at 11.1× per-iter method
+machinery). Dispatch policy (P1, closed). The nqueens revisit itself
+(post-ticket coordinator/Architect decision, gated on these numbers).
+`verify/**` (P3 owns).
+
 ## P3 — Measurement infrastructure and re-baseline
 
 **Layer:** A5 (verify). **Ticket owner:** verification agent per

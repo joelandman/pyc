@@ -62,6 +62,10 @@ CANARIES = [
     ("s_obj", "loop var read as object", "native from call 3"),
     ("s_unpack", "tuple unpack in loop", "native from call 3"),
     ("s_call", "nested call in loop (quiet-call path)", "native from call 3"),
+    ("s_callint", "nested call in loop, INT args (P2f control)",
+     "native from call 3"),
+    ("s_callmix", "nested call in loop, MIXED int/float args (P2f control)",
+     "native from call 3"),
     ("s_i64", "fused i64 sum in function (CONTROL)", "direct_native, call 1"),
     ("i64_module", "module-level fused i64 sum", "direct_native, call 1"),
 ]
