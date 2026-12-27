@@ -30,6 +30,60 @@ measurement + re-baseline): [NATIVE_PATH_FINDING.md](NATIVE_PATH_FINDING.md),
 [PERF_PLAN.md](PERF_PLAN.md). The re-baseline is P3 there; the table
 above stays the committed baseline until it lands.
 
+## 2026-12-26 — Perf full-set re-baseline on hal9k: committed baseline replaced
+
+`make -C verify perf-full` re-measured the FULL set (12 workloads) on
+the working host at `431dc9c` (post-C20): hal9k (32 cpus, load ~4.5),
+oracle 3.14.7 (Oct 28 build, `cp314-3.14.7-tier1`), `-O2`, 1 warmup +
+7 runs/side, median, pinned `child_env`, 439.5 s. Set pin
+`e435d797022529f4` is identical to the old baseline's (workload files
+unchanged since Nov) and the oracle version matches, so the records are
+comparable at the record level. **The fresh record is adopted as
+`verify/perf/baseline.json`**, superseding the 2026-12-25 coordinator
+decision to leave it untouched (user instruction 2026-12-26; the P3
+note's condition — "a re-record should name its host" — is met: the
+record names hal9k).
+
+Why replace: the marvin baseline's absolute times are ~2.5–4x this
+host's on BOTH sides (nbody oracle 6.11 s vs 1.74 s, spectralnorm 5.94
+vs 1.47) — the confound recorded in the C20 Phase-4 notes. Against it
+every local run alerts on all 12 workloads' absolute deltas (today:
+12/12 ALERT, warning-only). The hal9k record gives same-host speedup
+references for future drift alerts.
+
+New bands (oracle/pyc medians, speedup):
+
+| workload | class | cpython | pyc | speedup |
+|---|---|---|---|---|
+| nbody | numeric | 1.745 | 1.304 | 1.34x |
+| spectralnorm | numeric | 1.467 | 1.095 | 1.34x |
+| ast_parse | pure-python | 0.966 | 0.864 | 1.12x |
+| xml_build | pure-python | 0.357 | 0.321 | 1.11x |
+| decimal_pi | c-bound | 0.319 | 0.324 | 0.98x |
+| nqueens | pure-python | 0.806 | 0.700 | 1.15x |
+| pidigits | numeric | 0.368 | 0.280 | 1.31x |
+| matmul | numeric | 0.991 | 0.877 | 1.13x |
+| mail_parse | pure-python | 0.426 | 0.378 | 1.13x |
+| mandelbrot | numeric | 1.539 | 1.278 | 1.20x |
+| json_validate | real-app | 0.809 | 0.703 | 1.15x |
+| host_encode | real-app | 0.362 | 0.332 | 1.09x |
+
+All ≥ 1.0x except decimal_pi (c-bound; ~1.0 expected — the marvin
+baseline also had it at 1.00x). Consistent with the C20 Phase-4 smoke
+numbers on this host (nbody 1.33x, spectralnorm 1.32x, nqueens 1.15x)
+and with the P3 re-baseline's "levels shifted, ratios did not".
+
+Speedup deltas vs the marvin baseline range −8.9% (ast_parse) to +6.2%
+(nbody), mixed by class (numeric up, pure-python/real-app down 3–9%).
+These conflate host difference with the Nov→Dec compiler changes and
+are NOT attributable to either without a side-by-side at the old commit
+on this host; the P3 re-baseline already did that work for the smoke
+set. The marvin record stays in git history.
+
+Open follow-up (optional): `verify/perf/variance.json` is still
+marvin/smoke (2026-11-28, 5 runs); re-recording it on hal9k would make
+the variance-gated comparison same-host.
+
 ## 2026-12-26 — C20 follow-ups closed: float-machine leak measured live and probed; four-ABI audit closes the sweep-coverage question
 
 Both C20 Phase-4 follow-ups (`CORRECTNESS.md` §C20 Phase 4) are closed
