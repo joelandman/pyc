@@ -30,6 +30,75 @@ measurement + re-baseline): [NATIVE_PATH_FINDING.md](NATIVE_PATH_FINDING.md),
 [PERF_PLAN.md](PERF_PLAN.md). The re-baseline is P3 there; the table
 above stays the committed baseline until it lands.
 
+## 2026-12-27 — P2f integrated: s_call residual falsified as param typing; the call boundary IS the observation contract
+
+Integrated on `devel` (`40e848f`, ff from `p2f-params`): **P2f**
+(PERF_PLAN §P2f) — the s_call residual, the last compiler-side gate
+on the parked nqueens 12.7× opportunity. **No compiler change
+adopted** — the contract's "written falsification per hypothesis"
+branch (the P1/P2e pattern). Notes-only: 5 `notes/p2f-*.md`, 704
+insertions, 0 compiler lines.
+
+- **The ticket's premise is contradicted (third correction in the
+  chain).** "Callee param boxing — DOMINANT" is false. The s_call
+  family differs only in the arg type to `helper`, so
+  `s_call − s_callint` isolates the float-arg param penalty
+  directly: **~183/iter, ~6% of the 3123.7/iter call overhead**
+  (disclosed range 68–183 across increment pairs; ≤6% either way).
+  The other **~94% (~2940/iter) is the call boundary + frame
+  publish, paid even with int args**. The profile evidence the ticket
+  relied on (`pyc_rt_slot_take`) is param-SEED overhead paid by every
+  call — higher in s_callint (1.92%) than s_call (1.42%); the
+  float-specific slice is `PyNumber_Multiply` (1.02%, absent in
+  s_callint) + failing unboxes.
+- **H1 (param typing) — falsified as the fix.** Variants (a)
+  drop-from-int-candidacy and (b) FloatUnbox-in-.f64 are straight
+  swaps that regress the fail-closed control (`s_callint`) ~5% —
+  rejected by the ticket's own DONE WHEN 8 (the differential already
+  measures both endpoints; no prototype needed). Variant (c), dual
+  representation, is the only sound version — bounded by the same
+  ~6%, cannot reach parity (1143/iter needs a 3.4× cut), and risks
+  the slot state machine (I1 surface on every float-returning
+  function): **not adopted** — charter priority, measured gain vs
+  measured risk.
+- **H3 (inlining) — the only parity lever, and it collides with I2.**
+  Recovery is already measured: `s_float` IS s_call with the helper
+  inlined — 811.6 vs 3935.2 instr/iter, ratio ~1.41× (pyc wins),
+  recovering the entire 3123.7. But CPython does not inline ordinary
+  calls (oracle-verified 2026-12-27: calls create observable frames /
+  tracebacks; PEP 709 inlines only comprehensions, which pyc
+  matches), and the call overhead IS the observation contract —
+  inlining deletes the frame that traceback / getframe / locals() /
+  settrace / monitoring read. Sound routes: (a) prove-absent-
+  observation — not viable (observation state is runtime-mutable;
+  obs_tracer arms a tracer mid-loop by design); (b) **lazy frame
+  reconstruction** (the JIT-deopt pattern, sound + fast, large —
+  center of gravity in frame.cpp/support.cpp); (c) **cut
+  call-boundary cost without inlining** (keeps parity, helps every
+  call shape — but mostly support.cpp, and recursion cannot be
+  inlined anyway, so nqueens's `rec` needs this route regardless);
+  (d) opt-in divergence — not permissible under I2.
+- **nqueens decision state:** do NOT flip dispatch on an H1-sized
+  (6%) gain. The 12.7× requires native call-heavy shapes to WIN; the
+  remaining levers are (b)/(c), both A2-runtime-layer (new locks:
+  `support.cpp`/`frame.cpp`), neither scoped as a ticket yet.
+- **Coordinator verification:** the raw sweep arithmetic was
+  recomputed independently from `/tmp/opencode/p2f/instr_sweep.txt`
+  (every increment reproduces; the s_callint n5→n6 outlier is real
+  in the data — a per-binary effect, not noise); cross-session
+  reproducibility s_call 3935.2 vs P2e's 3934.9 (0.1%); gates
+  inherited from the `a9dd45b` build verified this session (corpus
+  939/939, obs_* 5/5, nbody A/B) — the branch ships no compiler
+  change. The agent's own gate runs are artifacted
+  (`/tmp/opencode/p2f/`: verify_fast.log 917/917, obs suite, nbody
+  1.304s, canary_base.json).
+- **Open items:** `p2f_sound.py` (param-typing soundness probe,
+  byte-identical; source in `notes/p2f-sound-probe.md`) — promote to
+  the corpus only if param typing is revisited. The s_callint
+  n5/n6 outlier re-measurement was left pending by the agent; the
+  verdict is invariant across the disclosed range, so it does not
+  gate anything.
+
 ## 2026-12-27 — P2e integrated: tuple value-forwarding lands; s_unpack 0.53× → 1.64×; H1/H3 falsified
 
 Integrated on `devel` (`3c06c09`, ff from `p2e-shapes`): **P2e**
