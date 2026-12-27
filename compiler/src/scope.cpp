@@ -786,8 +786,30 @@ struct IntCandidates {
                 if (!cand.count(n.id)) return;
                 if (!value || !is_int(*value)) drop(n.id);
             },
-            // Unpacking yields elements this cannot type. Reject outright.
-            [&](const Tuple& t)   { for (const expr& x : t.elts) bind(x, nullptr); },
+            [&](const Tuple& t)   {
+                // A tuple-literal RHS of matching arity, bare-name targets,
+                // and no stars types each element from its counterpart:
+                // `a, b = i, i + 1` binds a from i, b from i + 1. The
+                // lowering forwards those stores without building a tuple;
+                // the i64 slot guards fail closed at runtime, so a wrong
+                // prediction costs speed, never correctness.
+                if (value && std::holds_alternative<Tuple>(value->v)
+                    && std::get<Tuple>(value->v).elts.size() == t.elts.size()) {
+                    const Tuple& v = std::get<Tuple>(value->v);
+                    bool plain = true;
+                    for (const expr& x : t.elts)
+                        if (!std::get_if<Name>(&x.v)) { plain = false; break; }
+                    for (const expr& x : v.elts)
+                        if (std::holds_alternative<Starred>(x.v)) { plain = false; break; }
+                    if (plain) {
+                        for (std::size_t i = 0; i < t.elts.size(); ++i)
+                            bind(t.elts[i], &v.elts[i]);
+                        return;
+                    }
+                }
+                // Unpacking yields elements this cannot type. Reject outright.
+                for (const expr& x : t.elts) bind(x, nullptr);
+            },
             [&](const List& l)    { for (const expr& x : l.elts) bind(x, nullptr); },
             [&](const Starred& x) { if (x.value) bind(*x.value, nullptr); },
             [&](const auto&)      {},

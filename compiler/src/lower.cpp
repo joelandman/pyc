@@ -9925,6 +9925,67 @@ private:
                 if (can_store_float(nm->id, *a.value))
                     return try_store_float(nm->id, *a.value, a.loc);
             }
+            // Value forwarding for a fixed-shape tuple unpack: `a, b = e1, e2`
+            // with bare-name int-local targets and pure int-expression
+            // elements stores each value straight into its slot -- the same
+            // IR as `a = e1; b = e2`, with no tuple built and unpacked.
+            // CPython evaluates every element before the first store; that
+            // order is unobservable here because int expressions are pure
+            // and no element reads a target -- the aliasing check keeps the
+            // swap shape (`a, b = b, a`) on the tuple path, where
+            // simultaneity is the semantics. The deopt paths below re-lower
+            // pure expressions only. Stars, nested targets, non-int elements,
+            // and non-int-local targets keep the build+unpack path.
+            if (const Tuple* t = std::get_if<Tuple>(&a.targets[0].v)) {
+                const Tuple* v = std::get_if<Tuple>(&a.value->v);
+                if (v && t->elts.size() == v->elts.size()
+                    && !force_boxed_ints_ && class_ns_.empty()) {
+                    std::set<std::string> targets;
+                    bool forward = true;
+                    for (const expr& x : t->elts) {
+                        const Name* nm = std::get_if<Name>(&x.v);
+                        if (!nm || !int_locals_.count(nm->id)
+                            || !locals_.count(nm->id)) { forward = false; break; }
+                        targets.insert(nm->id);
+                    }
+                    if (forward) {
+                        for (const expr& x : v->elts)
+                            if (!is_int_expr(x)) { forward = false; break; }
+                    }
+                    if (forward) {
+                        // No element may read a target name: a store must not
+                        // feed a later element's value.
+                        std::function<bool(const expr&)> hits =
+                            [&](const expr& e) {
+                                return std::visit(ov{
+                                    [&](const Name& n) {
+                                        return targets.count(n.id) > 0;
+                                    },
+                                    [&](const BinOp& b) {
+                                        return b.left && b.right
+                                            ? hits(*b.left) || hits(*b.right)
+                                            : true;
+                                    },
+                                    [&](const UnaryOp& u) {
+                                        return u.operand ? hits(*u.operand)
+                                                         : true;
+                                    },
+                                    [&](const auto&) { return false; },
+                                }, e.v);
+                            };
+                        for (const expr& x : v->elts)
+                            if (hits(x)) { forward = false; break; }
+                    }
+                    if (forward) {
+                        for (std::size_t i = 0; i < t->elts.size(); ++i) {
+                            const Name* nm = std::get_if<Name>(&t->elts[i].v);
+                            if (!nm || !try_store_int(nm->id, v->elts[i], a.loc))
+                                return false;
+                        }
+                        return true;
+                    }
+                }
+            }
         }
         bool ok = true;
         ir::Value v = lower_expr(*a.value, &ok);
