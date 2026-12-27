@@ -6,8 +6,8 @@ section is that day's measurement.
 
 | Check | Record |
 |---|---|
-| language + known-gaps + concurrency | `compiler/baseline-language.json`: **938/938** impactful, 936 byte-identical. `STDERR_DIFFERS` only on `case_208.py` and `case_209.py`. Recorded on this host at `-O0`, 32 jobs (2026-12-26 refresh — +`weakref_frame_exit.py`, the C20 int-machine liveness probe; +`weakref_float_exit.py`, the C20 float-machine probe). |
-| corpus on disk | 916 language + 12 known-gaps + 10 concurrency = **938** files. The baseline matches that set. |
+| language + known-gaps + concurrency | `compiler/baseline-language.json`: **939/939** impactful, 937 byte-identical. `STDERR_DIFFERS` only on `case_208.py` and `case_209.py`. Recorded on this host at `-O0`, 32 jobs (2026-12-27 refresh — +`unpack_forward_shapes.py`, the P2e H2 tuple value-forwarding soundness probe). |
+| corpus on disk | 917 language + 12 known-gaps + 10 concurrency = **939** files. The baseline matches that set. |
 | `Lib/test` (I6) | `compiler/baseline-libtest.json`: **376/389 (96.66%)**, `-O0`, sysroot 3.14.7, `--stdlib`, measured 2026-12-25 (refresh — count unchanged from 2026-11-07). |
 | i64 `sum` | `sum(i for i in range(...))` and an i64 constant element, no filter, `direct_native`. Once-called `-O2`, N=20_000_000: 0.63–0.66s versus CPython 1.19s. |
 | other `sum` shapes | Boxed `<sumcomp>` forced on: 3.86s versus 1.21s. Unboxing only the matmul index was about 10× slower and was reverted. Tiles and an unboxed list layout are rejected. [FUSION_RUNTIME_FINDING.md](FUSION_RUNTIME_FINDING.md). |
