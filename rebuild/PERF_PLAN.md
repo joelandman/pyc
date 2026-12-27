@@ -650,6 +650,190 @@ machinery). Dispatch policy (P1, closed). The nqueens revisit itself
 (post-ticket coordinator/Architect decision, gated on these numbers).
 `verify/**` (P3 owns).
 
+## P2g — Call-boundary cost: decompose the ~2940/iter and cut what cuts
+
+**Layer:** A2 (object model & runtime binding). **Ticket owner:**
+SWE-runtime. **Base:** `devel` @ `55f7734` (post-P2f). **Date:**
+2026-12-27. **May edit:** `compiler/src/rt/support.cpp` (lock —
+P2g owns it for the ticket's duration).
+**May not edit:** `compiler/src/rt/frame.cpp` (report needs —
+P2h owns it in parallel), `compiler/src/lower.cpp`,
+`compiler/src/codegen.cpp`, `compiler/src/scope.cpp` (report —
+compiler-side is out of this ticket), `verify/**`, `rebuild/**`.
+
+**CONTRACT.** The ~2940/iter call-boundary cost (P2f's
+`s_callint − s_float` differential) is decomposed into named
+components, each with a reducibility verdict (cuttable without
+semantic change / irreducible — with the reason), and at least one
+cut lands with a measurement — or a written falsification ("the
+boundary is irreducible without semantic change" is a valid result
+if the decomposition shows why). Every call shape benefits
+(s_call, s_callint, s_callmix, and the nqueens `rec` shape); I2
+observable-state parity is preserved EXACTLY — the call boundary
+exists because CPython's observation contract requires it
+(P2f H3: "the call overhead IS the observation contract").
+
+**The problem (measured).** P2f (`notes/p2f-quantification.md`,
+base `ef41a83`): the float-arg param penalty is ~183/iter (~6%);
+the call boundary + frame publish is **~2940/iter (pyc) vs 366.0
+(oracle)** — an 8× gap on the boundary alone, paid even with int
+args. Wall ratios: s_call 0.44–0.57×, s_callint 0.55×, s_callmix
+0.44× (same-session batches vary; compare like-for-like). Profile
+symbols on the boundary (P2e + P2f, n6 binaries): `trampoline`
+6.5%, `pyc_rt_frame_local_set` 4.75%, `PyFloat_FromDouble` 2.7%,
+`pyc_rt_store_local` 2.7%, `pyc_rt_interp_enter` 2.4%,
+`pyc_rt_slot_take` 1.4–1.9%, `fire_monitor` ~1.5%,
+`pyc_rt_decref` 2.8–3.3%, `pyc_rt_call` 2.2%.
+
+**Work items (each measured before/after).**
+
+1. **Decompose.** On the s_callint shape (the PURE boundary probe —
+   int args, no float tax): perf record + call-count scaling
+   (`notes/quantification.md`) + runtime-call classification —
+   instructions/iter per component: trampoline dispatch, interp
+   enter/leave, frame setup/teardown, slot seed, caller publish
+   (frame_local_set/store_local/FromDouble), monitoring fires,
+   refcount bookkeeping. For each: is it reducible without semantic
+   change? (A component is reducible if cutting it keeps every
+   observation route byte-identical — obs_* suite + TRACING probes
+   are the definition.) Publish `notes/p2g-quantification.md`
+   incrementally; commit as a milestone.
+2. **Cut.** For each reducible component: implement in
+   `support.cpp` with a soundness note naming every frame-observation
+   path (the P2 work-item-2 pattern). Frame.cpp-side needs →
+   REPORT to the coordinator (P2h owns frame.cpp in parallel; the
+   coordinator arbitrates cross-lock changes — do not edit it).
+3. **nqueens.** The `rec` shape is the target workload
+   (`verify/perf/workloads/nqueens.py`, argv per the perf harness):
+   compile + measure before/after with the perf protocol
+   (`make -C verify perf` machinery or `verify/perf_run.py`).
+   nqueens `rec` is RECURSIVE — inlining can never help it (P2f
+   H3); boundary cuts are the only compiler-side route, which is
+   why this ticket exists.
+
+**INVARIANTS.** I2 (obs_* suite byte-identical; mon_events' known
+pre-existing 2-event C_RETURN delta must not GROW — it is
+report-only), TRACING.md contract (per-call PY_START/PY_RETURN,
+LINE events, caret, tracer redirect — including MID-LOOP arming:
+obs_tracer installs a tracer mid-run by design), I1, I5, I6
+(`make -C verify fast` 917/917; no adopted change regresses
+Lib/test), I9.
+
+**BANNED.** Removing or deferring per-call observation (monitoring
+fires, frame materialization, publish) — that is I2 divergence, not
+a cut (P2's lazy publish is landed and sound; anything beyond it
+diverges). Fast-math. Touching frame.cpp / lower.cpp / codegen.cpp /
+scope.cpp (report). Flipping the dispatch policy. `verify/**`
+(report probe needs to the coordinator).
+
+**DONE WHEN.** (1) The decomposition table exists (instr/iter per
+component + reducibility verdict + reason); (2) at least one cut
+lands — number + method (1 warmup + 7 runs, median, scrubbed env,
+oracle `$PYC_SYSROOT/bin/python3`) — or a written falsification per
+component; (3) the BAR holds (s_float ≥ 1.0×) and no canary
+regresses beyond run-variance (same-session; record the spread);
+(4) obs_* byte-identical, mon_events delta not grown; (5) TRACING
+probes pass; (6) `make -C verify fast` 917/917; (7) nbody does not
+regress; (8) nqueens measured before/after (perf protocol, both
+sides) — improvement or recorded variance.
+
+**NOT YOURS.** Inlining / lazy frame reconstruction (P2h, parallel).
+Compiler-side typing (P2f, closed). The nqueens dispatch revisit
+(post-ticket coordinator/Architect decision). `verify/**` (P3).
+
+## P2h — Lazy frame reconstruction: sound inlining (design + skeleton + one-path PoC)
+
+**Layer:** A3/A4 + A2. **Ticket owner:** SWE-compiler.
+**Base:** `devel` @ `55f7734` (post-P2f). **Date:** 2026-12-27.
+**May edit:** `compiler/src/rt/frame.cpp` (lock — P2h owns it for
+the ticket's duration), `compiler/src/lower.cpp` (lock),
+`compiler/src/codegen.cpp` (lock).
+**May not edit:** `compiler/src/rt/support.cpp` (P2g owns it in
+parallel — report needs to the coordinator),
+`compiler/src/scope.cpp` (report), `verify/**`, `rebuild/**`.
+
+**CONTRACT.** A sound design for I2-preserving inlining — lazy frame
+reconstruction, the JIT-deopt pattern extended from slots to whole
+frames — plus a gated skeleton and a proof-of-concept on ONE
+observation path with measurements. Full landing is a FOLLOW-UP
+ticket; this ticket's deliverable is design + skeleton + PoC +
+measurement, milestone-committed. Steady state pays no callee frame;
+observation pays a one-time reconstruction. The DEFAULT build must
+be unchanged (the skeleton is gated — no canary/corpus movement;
+use an existing env-gated seam if appropriate, P1 record).
+
+**The problem (measured + scoped).** P2f H3
+(`notes/p2f-h3-inlining.md` — read FIRST, it is the design
+starting point): inlining recovers the ENTIRE 3123.7/iter call
+overhead — `s_float` IS s_call with the helper inlined: 811.6 vs
+3935.2 instr/iter, ratio ~1.41× (pyc WINS). But CPython does not
+inline ordinary calls (oracle-verified 2026-12-27: calls create
+observable frames/tracebacks; PEP 709 inlines only comprehensions,
+which pyc matches) — the call overhead IS the observation contract.
+Sound routes: prove-absent-observation (not viable — observation
+state is runtime-mutable); **lazy frame reconstruction (this
+ticket)**; boundary cuts without inlining (P2g, parallel); opt-in
+divergence (BANNED — I2). Recursion caveat: a recursive callee
+cannot be inlined (nqueens `rec` needs the frame anyway — P2g's
+route); scope is SMALL NON-RECURSIVE callees.
+
+**Work items (milestones, each committed).**
+
+1. **Design doc** (`notes/p2h-design.md`): the reconstruction
+   metadata format (what an inlined site emits: arg values, frame
+   layout, line map, code object identity), the trigger points —
+   exception unwind, tracer/monitoring arming INCLUDING MID-LOOP
+   (obs_tracer arms mid-run by design), `sys._getframe`/`inspect`,
+   `locals()`/`f_locals`, debugger step-into — f_locals
+   materialization, traceback frame synthesis, monitoring event
+   replay for the reconstructed call. Blast radius per trigger.
+   support.cpp needs (fire_monitor replay) → REPORT to the
+   coordinator (P2g's lock); do not edit support.cpp.
+2. **Skeleton** (gated, default build unchanged): inline a small
+   non-recursive callee body at the call site — lowering: args,
+   early returns, the existing call paths stay for everything else
+   (no closures/freevars/recursion in the first cut); emit
+   reconstruction metadata; steady state runs the inlined body with
+   no callee frame.
+3. **PoC on ONE observation path** — traceback reconstruction is
+   the recommended first path (the H3 scoping's table ranks the
+   routes): an exception in an inlined callee must synthesize the
+   callee frame so the traceback is byte-identical to the oracle.
+   Mid-loop tracer arming on the PoC path must fire the right
+   events (report support.cpp needs rather than diverging).
+4. **Measure:** steady-state gain on the inlined shape (an s_call-
+   shaped variant with the call inlined by the skeleton —
+   instr/iter + wall, method quoted) and the reconstruction cost on
+   the PoC path (one-time, per observation).
+
+**INVARIANTS.** I1 (a wrong reconstruction is a silent-wrong-answer
+surface — the PoC path must be byte-identical on every reachable
+observation), I2 (obs_* suite byte-identical; the DEFAULT build is
+bit-for-bit the base compiler's output), TRACING.md, I5, I6
+(`make -C verify fast` 917/917), I9.
+
+**BANNED.** Opt-in divergence (a flag that accepts observability
+loss). Inlining recursive callees. Inlining when reconstruction is
+not implemented for a reachable observation route (the gated
+skeleton must refuse — I1a — not diverge). Fast-math. Touching
+support.cpp / scope.cpp (report). `verify/**` (report probe needs).
+
+**DONE WHEN.** (1) The design doc exists (metadata format, trigger
+points, blast radius, support.cpp needs reported); (2) the skeleton
+compiles and the default build is unchanged (canary + corpus
+byte-identical to base); (3) the PoC path is byte-identical to the
+oracle, including mid-loop arming; (4) steady-state gain measured on
+the inlined shape (number + method); (5) reconstruction cost
+measured on the PoC path; (6) `make -C verify fast` 917/917;
+(7) a follow-up ticket scope for full landing (the remaining
+observation routes, closures, the dispatch interaction).
+
+**NOT YOURS.** support.cpp changes (P2g's lock — report). Boundary
+cuts without inlining (P2g). Recursive shapes (P2g/nqueens via
+boundary). Compiler-side param typing (P2f, closed). The nqueens
+dispatch revisit (post-ticket coordinator/Architect decision).
+`verify/**` (P3).
+
 ## P3 — Measurement infrastructure and re-baseline
 
 **Layer:** A5 (verify). **Ticket owner:** verification agent per
