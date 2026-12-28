@@ -1121,7 +1121,57 @@ frameless `.direct(d)` call).
 nqueens dispatch revisit. support.cpp changes (report). `verify/**`
 (P3 — report probe needs). Lowering or renegotiating any bar.
 
-**Status:** LAUNCHED (agent session; worktree `p2h-ii-floatparam`).
+**Status:** LANDED (Option 1 — the int-arg trade accepted; see closure below).
+
+### P2h-ii closure (2026-12-28): route B landed; the int-arg trade accepted (Option 1)
+
+**Verdict: LANDED** (merge `3e0bd62`). Work item 2 — the atomic route-B change
+(float-param typing + the `'d'` machinery) — landed with the float-arg traceback
+PoC byte-identical. Work item 1 (Gate-0 augassign) was implemented, measured a
+standalone net regression (+0.66-1.52% instr on the call canaries — float-slot
+overhead with no Gate-1 win), and **reverted** (route C, fail-closed). Full
+record: `notes/p2h-ii-findings.md` (B0-B8) + coordinator verification.
+
+**The trade (instructions PRIMARY, -O2, min-of-3, coordinator-reproduced to
+within noise).** One helper = one param typing. Typing helper `'d'` (required
+for the float-arg win) intrinsically makes int-arg callers pay through the framed
+body:
+
+| shape | delta | verdict |
+|---|---|---|
+| v_assignfloat (FLOAT-arg assign) | **-62%** framed→frameless | the win — kept |
+| s_call (augassign FLOAT-arg) | **-10.63%** | the win — kept |
+| s_callmix | -1.48% | small gain |
+| v_assignint (INT-arg assign) | **+170%** frameless→boxed | the loss |
+| s_callint (INT-arg augassign; P2f control) | **+7.62%** | the loss — contract relaxed |
+| s_float (BAR) / nbody | +0.00% | hold |
+
+**The gate tension (reported, consciously accepted).** s_callint's +7.62%
+violates its "int-arg callers must not regress" header contract and DONE WHEN-5.
+It is the intrinsic B2 trade the ticket anticipated ("helper's typing changes
+their framed helper body → measure for regression"). **User decision (Option 1):
+accept the trade, land.** The s_callint contract is relaxed to "must not regress
+beyond the route-B trade." This is the first time a committed control's contract
+has been consciously traded against a measured win — recorded here so the
+precedent is explicit, not implicit.
+
+**Coordinator verification (all seven gates green, independent):** changeset
+within locks (scope.cpp/lower.cpp/codegen.cpp + notes; support.cpp/verify/
+frame.cpp/rebuild untouched); WI2 binary == committed source (make up-to-date,
+md5 6f50eab); all six perf numbers reproduce; corpus spot-check confirms the
+coupling (every base `.direct` has a new counterpart — no eligibility loss; every
+change a B1-intended i64→double, shape-driven); obs_* 5/5 byte-identical;
+mon_events stream IDENTICAL base-vs-new (not grown, total 40); verify fast
+919/919.
+
+**Option 2 ("have both") DEFERRED, not abandoned.** Recovering the int-arg win
+without losing the float-arg win needs TWO mechanisms: (A) multiple `.direct`
+variants (`'i'`+`'d'`, callsite dispatch on arg type) to recover v_assignint;
+(B) a framed-body int-arg fast path to recover s_callint (UNCERTAIN payoff —
+s_callint is generic and never calls `.direct`; the cost is in the framed body).
+Full pickup note: **`notes/p2h-iii-haveboth.md`**. Not urgent — no published
+workload is affected (the shapes are canaries/scratch); Option 1 is a stable,
+verified place to stop.
 
 ## P3 — Measurement infrastructure and re-baseline
 

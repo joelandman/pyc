@@ -30,6 +30,50 @@ measurement + re-baseline): [NATIVE_PATH_FINDING.md](NATIVE_PATH_FINDING.md),
 [PERF_PLAN.md](PERF_PLAN.md). The re-baseline is P3 there; the table
 above stays the committed baseline until it lands.
 
+## 2026-12-28 — P2h-ii integrated: route B landed (float-arg frameless); the int-arg trade accepted (Option 1)
+
+Integrated on `devel` (`3e0bd62`, merge from `p2h-ii`): **P2h-ii**
+(PERF_PLAN §P2h-ii) — the atomic route-B landing. **LANDED (Option 1).**
+
+- **The atomic change (WI2, `62b2982`).** A param used as a direct float
+  operand (`/`, or `+ - *` with a const-float other operand) becomes a float
+  candidate (scope.cpp `ForcedFloatParams` walker, run in `int_locals` before
+  the fixpoint); `direct_params_of` emits `'d'` (retiring the P2b deferral);
+  `emit_float_call` gains the load-eligible split (FloatLoad hit → direct
+  machinery; miss → FULL boxed, never sitofp); codegen admits `Op::FloatLoad`
+  (mirrors IntLoad) + a param-slot pre-check. One real bug fixed: LLVM
+  domination (per-instance `owned_`/`held2` leaked into the next machinery's
+  landing pad → per-instance `forget`).
+- **WI1 (Gate-0 augassign) reverted (route C).** Implemented, measured a
+  standalone net regression (+0.66-1.52% instr on the call canaries — float-slot
+  overhead with no Gate-1 win), reverted. The augassign shape stays generic as
+  today. Fail-closed per DONE WHEN (1).
+- **WI3: the float-arg traceback PoC is byte-identical** to the oracle at -O0
+  & -O2 (n_events 42, mid-loop tracer arming incl. `('exception',29)`).
+  **frame.cpp UNCHANGED** — the existing `'d'` reconstruction is float-correct;
+  no new fire_monitor replay need.
+- **The trade (instructions PRIMARY, coordinator-reproduced).** One helper =
+  one typing. Helper `'d'` (the float-arg win) intrinsically makes int-arg
+  callers pay: v_assignfloat **−62%** / s_call **−10.63%** (wins) vs v_assignint
+  **+170%** / s_callint **+7.62%** (losses); s_callmix −1.48%; s_float (BAR)
+  +0.00%; nbody +0.00%.
+- **The precedent this sets.** s_callint's +7.62% violates its "int-arg callers
+  must not regress" contract and DONE WHEN-5. **User decision (Option 1): accept
+  the trade.** The s_callint contract is consciously relaxed to "must not
+  regress beyond the route-B trade" — the first time a committed control's
+  contract has been traded against a measured win. Recorded explicitly so the
+  precedent is not implicit.
+- **Coordinator verification (seven gates green, independent):** changeset within
+  locks; WI2 binary == committed source (md5 6f50eab); all six perf numbers
+  reproduce within noise; corpus spot-check confirms no eligibility loss (every
+  base `.direct` has a new counterpart; every change B1-intended i64→double,
+  shape-driven); obs_* 5/5 byte-identical; mon_events stream IDENTICAL
+  base-vs-new (total 40); verify fast 919/919.
+- **Option 2 ("have both") DEFERRED with a pickup note**
+  (`notes/p2h-iii-haveboth.md`): multiple `.direct` variants (recover v_assignint)
+  + a framed-body int-arg fast path (recover s_callint; uncertain payoff). Not
+  urgent — no published workload is affected.
+
 ## 2026-12-28 — P2h-i integrated: route-B premise falsified (5th correction); reconstruction tax measured
 
 Integrated on `devel` (`eec1bd0`, merge from `p2h-i`): **P2h-i**
