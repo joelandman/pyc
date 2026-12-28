@@ -18,9 +18,9 @@
       "-O0"
     ]
   },
-  "total": 939,
-  "passing": 939,
-  "clean": 937,
+  "total": 941,
+  "passing": 941,
+  "clean": 939,
   "pass_rate": 100.0,
   "counts": {
     "STDERR_DIFFERS": 2
@@ -10099,6 +10099,32 @@
     {
       "case": "dir_no_classcell.py",
       "path": "/home/joe/work/pc/pyc/verify/corpus/language/dir_no_classcell.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "direct_call_traceback.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/direct_call_traceback.py",
+      "flags": [],
+      "diagnostic": "",
+      "normalizers": [],
+      "oracle_varied": false,
+      "oracle_timed_out": false,
+      "exit": {
+        "oracle": 0,
+        "subject": 0
+      }
+    },
+    {
+      "case": "direct_call_tracer_arming.py",
+      "path": "/home/joe/work/pc/pyc/verify/corpus/language/direct_call_tracer_arming.py",
       "flags": [],
       "diagnostic": "",
       "normalizers": [],
