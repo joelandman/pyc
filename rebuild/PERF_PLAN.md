@@ -992,41 +992,136 @@ proven on the int-arg path (route-C PoC, corpus); the observation tax
 is now measured; the gate is proven a no-op; the `'d'`-unreachability
 is localized to exactly one scope.cpp rule (the P2h-ii enabler).
 
-## P2h-ii — scope.cpp float typing (scope clarified by P2h-i; DRAFT — launch pending user decision)
+## P2h-ii — Atomic route-B landing: scope.cpp float typing + the `'d'` machinery + the float-arg PoC
 
-**Layer:** A3 (scope). **Ticket owner:** SWE-compiler. **Base:**
-`devel` @ the P2h-i merge. **May edit:** `compiler/src/scope.cpp`
-(lock). **May not edit:** `compiler/src/rt/support.cpp`,
-`verify/**`, `rebuild/**` (report).
+**Layer:** A3 (scope) + A3/A4 (lower/codegen) + A2 (frame PoC).
+**Ticket owner:** SWE-compiler. **Base:** `devel` @ `ad8721f`
+(post-P2h-i). **Date:** 2026-12-28.
+**May edit:** `compiler/src/scope.cpp` (lock),
+`compiler/src/lower.cpp` (lock), `compiler/src/codegen.cpp` (lock),
+`compiler/src/rt/frame.cpp` (lock) — plus your own
+`notes/p2h-ii-*.md`.
+**May not edit:** `compiler/src/rt/support.cpp` (report — a new
+fire_monitor replay need goes to the coordinator), `verify/**`,
+`rebuild/**` (report probe needs).
 
-**Purpose (two rules, one lock, both surfaced by P2h/P2h-i):**
+**CONTRACT.** Complete the inlining story. Land the ATOMIC change that
+(a) unlocks the augassign canary shape (`s += helper(i)`, Gate 0) and
+(b) makes the float-arg assign call (`s = s + helper(x)`) frameless,
+retiring the P2b `'d'` deferral. This is the resolution of P2h-i's
+falsification: route B is unreachable without a scope.cpp typing
+change, and that change alone regresses direct eligibility — so the
+typing and the machinery must land together. Read FIRST:
+`notes/p2h-i-findings.md` (the falsification + the measured baseline),
+`notes/p2h-design.md` (§5/§7/§8 route-B skeleton; §Gate 0/§Gate 2),
+`notes/p2h-quantification.md` (the measured landscape).
 
-1. **The augassign rule (Gate 0, P2h).** `float_locals` drops an
-   augassign target whose RHS is not `is_float`, so the
-   `s += helper(i)` shape is blocked upstream of every design gate.
-   Treat calls to registered float functions as float in the
-   augassign rule; fail closed otherwise (I1a).
-2. **Float-candidate params (the route-B enabler, P2h-i A3/A10).**
-   A direct-eligible callee's param never becomes a float candidate
-   (scope.cpp C11 + the `float_locals` int-set erasure at
-   scope.cpp:1215), so the `'d'` spec is unreachable. Letting a
-   direct-eligible callee's param be a float candidate makes `'d'`
-   reachable; route B (P2h-i 1a/1b/1c + the float-arg traceback PoC)
-   then lands as the follow-up ticket.
+**CRITICAL — the coupling (why this is atomic; do NOT land scope.cpp
+alone).** `direct_params_of` (lower.cpp:3485-3495) requires every
+param in `int_locals_` and `return false` otherwise. If scope.cpp
+makes a direct-eligible callee's param a float candidate (erasing it
+from `int_locals`, scope.cpp:1215) WITHOUT `direct_params_of` learning
+to emit `'d'`, that function LOSES direct eligibility — a regression
+on s_callint/s_call/s_callmix (all use `helper`, which would regress).
+The scope.cpp float-param typing and the lower.cpp/codegen.cpp `'d'
+machinery (P2h-i work items 1a/1b/1c) are ONE atomic change. Verify
+this coupling empirically before landing (compile the canaries at each
+milestone; the spec must go `'i'` → `'d'`, never to "no spec").
 
-**Baseline to sweep against (P2h-i A3):** 20 body-ok functions, every
-param `int=1, float=0`. After the typing change, re-run the sweep and
-verify EVERY body that gains a float candidate is intended and sound
-(a wrong typing is a silent-wrong-answer surface, I1).
+**Work items (land incrementally; milestone-commit each).**
 
-**Gates:** corpus sweep (fail-closed); `make -C verify fast`
-919/919; obs_* byte-identical; mon_events 40v38 not grown; nbody no
-regression; BAR (s_float ≥ 1.0×) on the PRIMARY (instruction) metric
-(PERF_PLAN §Measurement protocol). Program-wide typing change: own
-corpus sweep + fail-closed verification (I6 Lib/test not regressed).
+1. **The augassign rule (scope.cpp; localized; Gate 0 unlock).**
+   `float_locals` drops an augassign target whose RHS is not
+   `is_float`, blocking `s += helper(i)` upstream of every design
+   gate (P2h Gate 0). Treat a call to a registered float function as
+   float in the augassign rule; fail closed otherwise (I1a). This rule
+   is independent of the float-param typing — land + sweep it first if
+   clean. Unlocks the augassign canary shape (report a canary-probe
+   need to the coordinator; do NOT add to verify/**).
+2. **Float-param typing (scope.cpp) + the `'d'` machinery
+   (lower.cpp/codegen.cpp) — ATOMIC.**
+   - scope.cpp: a param USED as float in the body becomes a float
+     candidate (not forced int by C11). Fail closed (ambiguous → keep
+     int, I1a).
+   - lower.cpp `direct_params_of`: emit `'d'` for a float-candidate
+     param (retire the P2b deferral, lower.cpp:3487-3495).
+   - lower.cpp `direct_arg`: add the live-double case (lower.cpp:4227
+     `'d'` branch) — FloatLoad the arg slot as a double, deopt to the
+     framed edge on a miss (never guess, I1).
+   - codegen.cpp: admit `Op::FloatLoad` in `direct_loud_ok`
+     (:3034) + `direct_succs` + `direct_tail` + the
+     `emit_direct_function` switch — the gate P2h-i A7 proved a
+     no-op on the OLD corpus (1175/1175); it becomes load-bearing once
+     params are float candidates. The `'d'` param support already
+     exists (codegen.cpp:3179/3185-3196 seeds `%fslot` state-1).
+   - The predicate gates which callees qualify; everything else keeps
+     the existing call path (I1a refuse-not-diverge).
+3. **Float-arg traceback PoC (frame.cpp + a scratch probe).** Extend
+   the route-C probe shape (`verify/corpus/language/
+   direct_call_traceback.py`) to a FLOAT-arg raiser: div-by-zero
+   inside the frameless `.direct` body → dbail →
+   `pyc_rt_float_reenter` reconstructs → the framed body re-runs and
+   raises. The raise-point frame (`co_name`/line/`f_locals`) +
+   mid-loop tracer arming byte-identical to the oracle. Report any NEW
+   fire_monitor replay need (support.cpp — coordinator's lock).
+4. **Reconstruction-cost measurement (float-arg path).** Now that the
+   float-arg path can be frameless, measure the one-time
+   reconstruction cost + the steady-state gain (target: approach
+   s_float's 811.6 instr/iter / ~1.6× wall). Compare against the
+   int-arg tax P2h-i A5 measured (frameless 1091 vs framed 8380
+   instr/raiser-call, ~7.7×). Method quoted; instructions PRIMARY.
 
-**Status:** DRAFT — not launched. Pending user decision (the P2h-i
-closure routes decision above).
+**Gates (per PERF_PLAN §Measurement protocol, instruction-count-PRIMARY).**
+
+- **Corpus sweep (the big one).** Baseline (P2h-i A3): 20 body-ok
+  functions, every param `int=1, float=0`. After the typing change,
+  re-run the sweep (instrument `direct_params_of`, env-gated) and
+  verify EVERY body that gains a float candidate is INTENDED and
+  sound — a wrong typing is a silent-wrong-answer surface (I1). The
+  spec must go `'i'`→`'d'` for intended bodies, never to "no spec"
+  (the coupling). Any UNINTENDED change: fail closed + report.
+- The augassign-rule sweep (work item 1) separately: the augassign
+  shape works, no existing shape regresses.
+- `make -C verify fast` 919/919 (I6; Lib/test not regressed).
+- obs_* suite byte-identical; mon_events 40v38 not grown (I2).
+- BAR holds (s_float ≥ 1.0×) and no canary regresses on the PRIMARY
+  (instruction) metric beyond variance. The L1i cliff WILL move
+  wall/cycles on any runtime change — record `pyc_instructions`, do
+  not chase the cliff.
+- nbody does not regress.
+
+**INVARIANTS.** I1 (a wrong typing or reconstruction is a
+silent-wrong-answer surface; fail closed; the dbail fallback is sound
+by construction), I2 (obs_* byte-identical; mon_events not grown), I3
+(no dispatch chains on type/method names), I5 (oracle at runtime,
+never a string), I6, I9 (an unmeasured claim is never valid),
+TRACING.md (mid-loop arming).
+
+**BANNED.** Opt-in divergence. Inlining RECURSIVE callees. Diverging
+when reconstruction is unimplemented (refuse — I1a). Fast-math. `nsw`
+without a fit proof. Landing scope.cpp float-param typing WITHOUT the
+`'d'` machinery (the coupling — a regression). Touching
+support.cpp/verify/** (report). Chasing the L1i cliff in wall/cycles
+(record instructions).
+
+**DONE WHEN.** (1) The augassign rule lands + sweeps clean (or a
+written fail-closed refuse); (2) the float-param typing + `'d'
+machinery land atomically + the corpus sweep shows every change
+intended (specs `'i'`→`'d'`, no function loses direct eligibility);
+(3) the float-arg traceback PoC is byte-identical to the oracle
+including mid-loop arming; (4) the reconstruction cost + steady-state
+gain are measured (method quoted, instructions primary) vs the int-arg
+tax; (5) the BAR holds + no canary regresses on the PRIMARY metric;
+(6) obs_* byte-identical; (7) `make -C verify fast` 919/919; (8) nbody
+no regression; (9) the `'d'` spec is demonstrably reachable (a
+direct-eligible callee with a float-candidate param compiles to a
+frameless `.direct(d)` call).
+
+**NOT YOURS.** Recursive shapes (P2g/nqueens via boundary). The
+nqueens dispatch revisit. support.cpp changes (report). `verify/**`
+(P3 — report probe needs). Lowering or renegotiating any bar.
+
+**Status:** LAUNCHED (agent session; worktree `p2h-ii-floatparam`).
 
 ## P3 — Measurement infrastructure and re-baseline
 
