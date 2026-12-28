@@ -30,6 +30,53 @@ measurement + re-baseline): [NATIVE_PATH_FINDING.md](NATIVE_PATH_FINDING.md),
 [PERF_PLAN.md](PERF_PLAN.md). The re-baseline is P3 there; the table
 above stays the committed baseline until it lands.
 
+## 2026-12-28 — P2h-i integrated: route-B premise falsified (5th correction); reconstruction tax measured
+
+Integrated on `devel` (`eec1bd0`, merge from `p2h-i`): **P2h-i**
+(PERF_PLAN §P2h-i) — the float-arg live-double `direct_arg` ticket.
+**NOT LANDED (refuse, I1a):** the route-B mechanism is empirically
+unreachable. Notes-only integration (`notes/p2h-i-findings.md`).
+
+- **The falsification (A3, measured).** A corpus sweep of the
+  instrumented `direct_params_of` (entire corpus): **20 body-ok
+  functions, every param `int=1, float=0`** — zero float-candidate
+  params anywhere. A direct-eligible body is one `return
+  direct_expr` with no bindings, so every named param stays an int
+  local (scope.cpp C11) and is erased from `float_locals`
+  (scope.cpp:1215): "direct-eligible" and "float-candidate param"
+  are mutually exclusive. Work items 1b/1c are dead code; the design
+  note said the `'d'` spec is unreachable by design
+  (p2h-design.md:102-108) — the ticket contradicted its own design.
+  **Fifth premise correction in the chain** (P1 ×2, P2e ×2, P2f ×1,
+  P2h Gate 0 ×1, P2h-i ×1).
+- **The gate is a measured no-op (A7).** Full work-item 1(a)
+  (FloatLoad in `direct_loud_ok` + `succs` + `tail` + emit), two
+  distinct binaries (md5 verified): **1175/1175** corpus files
+  byte-identical at `--emit-llvm -O0` (determinism-checked). The
+  future FloatLoad admission is safe by construction.
+- **Reconstruction tax measured (A5).** Int-arg PoC path (harness
+  argv bug fixed), N-ladder, `perf stat -e instructions` min-of-3
+  (PRIMARY): frameless **1091** vs dbail→reenter→framed **8380**
+  instr/raiser-call — observation tax **~7289 (~7.7×)** (~424 ns
+  secondary). The number any future frameless-raiser landing
+  amortizes.
+- **Coordinator verification:** worktree notes-only + clean;
+  code-level mutual exclusion confirmed by reading (scope.cpp:1215,
+  lower.cpp:3485-3495, lower.cpp:4227-4235); sweep raw data, gate
+  log, and ladder inspected; `make -C verify fast` re-run on the
+  clean tree: **919/919** (917 byte-identical; the +2 vs the 917-era
+  runs = the two P2h corpus probes now in the fast set; the 2
+  non-identical are the known case_208/209 STDERR_DIFFERS pair).
+  Binary == base by construction (no compiler change).
+- **Route decision (coordinator):** (A) — P2h-ii (scope.cpp float
+  typing: the augassign rule + float-candidate params) is the
+  enabler; route B lands after it. Route (B) (caller-side inline)
+  stays rejected (design §5). Route (C) (re-scope; accept framed
+  0.44×) is the pause alternative. **Launch is the user's call** —
+  nqueens is closed and the remaining shapes are canaries, so the
+  case for pausing is real. P2h-ii ticket drafted (PERF_PLAN §P2h-ii,
+  DRAFT).
+
 ## 2026-12-28 — P2g integrated: call-boundary cut landed; the s_call regression is a proven L1i layout artifact
 
 Integrated on `devel` (`477fc70`, merge from `p2g`): **P2g**

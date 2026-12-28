@@ -940,6 +940,94 @@ changes (report). Recursive shapes (P2g/nqueens via boundary). The
 nqueens dispatch revisit (post-ticket coordinator decision).
 `verify/**` (P3).
 
+### P2h-i closure (2026-12-28): premise falsified — route B unreachable as scoped; fifth premise correction
+
+**Verdict: NOT LANDED (refuse, I1a).** Full record:
+`notes/p2h-i-findings.md` (agent) + coordinator verification. The
+route-B mechanism presupposes a float-candidate param in a
+direct-eligible callee. Measured: there are none. A direct-eligible
+body is one `return direct_expr` with no bindings, so every named
+param stays an int local (scope.cpp C11) and is erased from
+`float_locals` (scope.cpp:1215) — the two conditions are mutually
+exclusive. Work item 1b (`direct_params_of` emits `'d'`) and 1c
+(live-double `direct_arg`) are dead code; 1a (FloatLoad in
+`direct_loud_ok`) is a measured no-op. The design note said as much
+from the start (p2h-design.md:102-108: "the `'d'` spec itself is
+unreachable by design") — the ticket contradicted its own design.
+Fifth premise correction in the chain (P1 ×2, P2e ×2, P2f ×1, P2h
+Gate 0 ×1, P2h-i ×1); each is in the record.
+
+**The measured facts (all coordinator-verified against raw data):**
+
+- Corpus sweep (A3, instrumented `direct_params_of`, entire corpus):
+  **20 body-ok functions, every param `int=1, float=0`**, specs
+  `i`/`ii` only. Zero float-candidate params anywhere.
+- Gate sweep (A7, full 1(a) implemented, two distinct binaries, md5
+  verified): **1175/1175** corpus files byte-identical
+  (`--emit-llvm -O0`, determinism-checked). Measured no-op — the
+  future FloatLoad admission is safe by construction.
+- Reconstruction cost (A5, int-arg PoC path; harness argv bug fixed;
+  N-ladder; `perf stat -e instructions` min-of-3 = PRIMARY): frameless
+  **1091** vs dbail→reenter→framed **8380** instr/raiser-call —
+  observation tax **~7289 (~7.7×)** (~424 ns/call secondary). The
+  one-time cost any future frameless-raiser landing amortizes.
+- A1: the float-arg assign shape's callee param is INT
+  (`.direct(i64)`); the call is framed (0.44×) because a live float
+  arg cannot feed an i64 `.direct` param without a lossy float→int
+  conversion (I1). The int-arg shape is frameless (1.499×) because a
+  live i64 arg feeds it directly.
+
+**Route decision (coordinator):** (A) — P2h-ii (scope.cpp float
+typing) is the enabler: a float-candidate param in a direct-eligible
+callee makes the `'d'` spec reachable, and route B (1a/1b/1c + the
+float-arg traceback PoC) lands after it. Route (B) (caller-side
+substitution inline) stays rejected (p2h-design.md:283-289: it must
+re-emit `emit_call_float_direct`'s quiet-check/framed fallback).
+Route (C) (re-scope; accept framed 0.44×) is the pause alternative.
+**Launch of P2h-ii is the user's call** — nqueens is closed and the
+remaining shapes are canaries, so the case for pausing is real.
+
+**What survived:** the reconstruction mechanism + byte-identity are
+proven on the int-arg path (route-C PoC, corpus); the observation tax
+is now measured; the gate is proven a no-op; the `'d'`-unreachability
+is localized to exactly one scope.cpp rule (the P2h-ii enabler).
+
+## P2h-ii — scope.cpp float typing (scope clarified by P2h-i; DRAFT — launch pending user decision)
+
+**Layer:** A3 (scope). **Ticket owner:** SWE-compiler. **Base:**
+`devel` @ the P2h-i merge. **May edit:** `compiler/src/scope.cpp`
+(lock). **May not edit:** `compiler/src/rt/support.cpp`,
+`verify/**`, `rebuild/**` (report).
+
+**Purpose (two rules, one lock, both surfaced by P2h/P2h-i):**
+
+1. **The augassign rule (Gate 0, P2h).** `float_locals` drops an
+   augassign target whose RHS is not `is_float`, so the
+   `s += helper(i)` shape is blocked upstream of every design gate.
+   Treat calls to registered float functions as float in the
+   augassign rule; fail closed otherwise (I1a).
+2. **Float-candidate params (the route-B enabler, P2h-i A3/A10).**
+   A direct-eligible callee's param never becomes a float candidate
+   (scope.cpp C11 + the `float_locals` int-set erasure at
+   scope.cpp:1215), so the `'d'` spec is unreachable. Letting a
+   direct-eligible callee's param be a float candidate makes `'d'`
+   reachable; route B (P2h-i 1a/1b/1c + the float-arg traceback PoC)
+   then lands as the follow-up ticket.
+
+**Baseline to sweep against (P2h-i A3):** 20 body-ok functions, every
+param `int=1, float=0`. After the typing change, re-run the sweep and
+verify EVERY body that gains a float candidate is intended and sound
+(a wrong typing is a silent-wrong-answer surface, I1).
+
+**Gates:** corpus sweep (fail-closed); `make -C verify fast`
+919/919; obs_* byte-identical; mon_events 40v38 not grown; nbody no
+regression; BAR (s_float ≥ 1.0×) on the PRIMARY (instruction) metric
+(PERF_PLAN §Measurement protocol). Program-wide typing change: own
+corpus sweep + fail-closed verification (I6 Lib/test not regressed).
+
+**Status:** DRAFT — not launched. Pending user decision (the P2h-i
+closure routes decision above).
+
 ## P3 — Measurement infrastructure and re-baseline
 
 **Layer:** A5 (verify). **Ticket owner:** verification agent per
