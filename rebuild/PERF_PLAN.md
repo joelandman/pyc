@@ -946,9 +946,34 @@ make -C compiler                          # builds compiler/tools/pyc
 
 - Oracle: `$PYC_SYSROOT/bin/python3`. Never a bare `python3`.
 - Timings: 1 warmup + 7 runs, median (`verify/perf_run.py` protocol).
-- `perf`: `kernel.perf_event_paranoid` is currently **1** for this
-  work (lowered from 4; the coordinator restores it at integration).
-  Do not restore it mid-flight. Record flat: `perf record -F 3997`.
+- `perf`: `kernel.perf_event_paranoid` is user-set on this host
+  (currently **-1**; reverts to the default on reboot — do not change
+  it, and the pre-2026-12-26 lower/restore-per-ticket convention is
+  retired). Record flat: `perf record -F 3997`; `perf stat -e
+  instructions` is available.
+- **Instruction counts are the PRIMARY regression metric on this
+  host** (added 2026-12-28, P2g — `notes/p2g-cuts.md` §cliff). The
+  canary and workload binaries sit on an L1i set-conflict cliff
+  (L1i = 32K/8-way/64 sets, sysfs-verified; the driver links
+  `-flto=thin`, so lld re-places ALL functions on any runtime-source
+  change). A pure layout shift — a +112-byte pad on pristine source —
+  reproduces a full canary regression signature: cycles +14%,
+  icache misses 15×, instructions FLAT. Therefore:
+  * For runtime (`support.cpp`/`frame.cpp`/`entry.cpp`) or codegen
+    changes that shift layout, wall/cycles are bimodal in binary
+    layout — a "regression" or an "improvement" may be layout, not
+    the change.
+  * Instruction counts (`perf stat -e instructions`; `perf_canary.py`
+    captures them per probe as `pyc_instructions`) are deterministic
+    per binary and layout-invariant: they are the PRIMARY regression
+    metric for such changes.
+  * A cycles/wall regression beyond run variance must carry a layout
+    control (pad or dead-code probe, per `notes/p2g-cuts.md`) before
+    it is attributed to the change. "No canary regresses beyond
+    variance" applies to instruction counts as primary.
+  * Recorded incident: P2g's s_call +15.9% cycles was accepted as a
+    layout artifact (instructions −4.0%) after the pad reproduction;
+    the cut itself won on all three call shapes instruction-wise.
 - Compiled binaries take their own argv (nbody takes `500000`, not
   the source path).
 - Quote ratios with the method that produced them (harness wall vs

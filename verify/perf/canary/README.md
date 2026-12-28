@@ -34,6 +34,21 @@ param typing (PERF_PLAN §P2f). `s_float.py` is the same program as
 Ratio convention (matches `notes/shape_survey.md` and the P2 bar):
 **ratio = oracle / pyc**; > 1 means pyc faster.
 
+## Regression metric: instructions are primary (2026-12-28)
+
+Wall/cycle ratios on these binaries are bimodal in code layout: they
+sit on an L1i set-conflict cliff (32K/8-way/64 sets), and the
+ThinLTO link re-places all functions on any runtime-source change —
+a pure layout shift (+112-byte pad on pristine source) reproduces a
++14% cycles "regression" at flat instruction counts
+(`notes/p2g-cuts.md` §cliff; PERF_PLAN §Measurement protocol). Each
+record therefore carries `pyc_instructions` (one extra run under
+`perf stat -e instructions`; `null` when perf is unavailable). For
+runtime/codegen changes that shift layout, `pyc_instructions` is the
+layout-invariant PRIMARY regression metric; a cycles/wall regression
+beyond run variance needs a layout control (pad or dead-code probe)
+before it is attributed to the change.
+
 Reading a canary result:
 
 - `MISMATCH` — pyc and the oracle disagree on exit or stdout. That is a

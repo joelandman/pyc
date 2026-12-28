@@ -19,6 +19,12 @@ Per probe:
     around the whole process (startup included, symmetric on both sides),
     median. Ratio = oracle / pyc (> 1 => pyc faster), the convention of
     notes/shape_survey.md and the P2 bar.
+  * INSTRUCTIONS: one extra run of the pyc binary under
+    `perf stat -e instructions` (best-effort; skipped when perf is
+    unavailable). Instruction count is the layout-invariant PRIMARY
+    regression metric for runtime/layout-changing builds — wall/cycles
+    on these binaries are bimodal in code layout (the L1i set-conflict
+    cliff, PERF_PLAN §Measurement protocol; notes/p2g-cuts.md).
   * ENGAGEMENT (P3 d2): perf-sample the pyc binary (native_engage) so a
     probe that silently stopped engaging native is visible next to its
     ratio. --no-engage skips it.
@@ -83,6 +89,29 @@ def _run(cmd, env, timeout):
 
 def _median(xs):
     return statistics.median(xs) if xs else float("nan")
+
+
+def _instructions(binary, env, timeout):
+    """Instruction count for one run of the pyc binary, via
+    `perf stat -e instructions` (CSV). Returns None when perf is
+    unavailable (paranoid too high, no perf binary, timeout) — callers
+    treat None as "not measured", never as zero."""
+    try:
+        p = subprocess.run(
+            ["perf", "stat", "-e", "instructions", "-x", ",", str(binary)],
+            capture_output=True, text=True, timeout=timeout, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    # CSV rows: "<count>,<unit>,<event>,<run>,..." on stderr. The
+    # event name is the third field; count is the first.
+    for line in p.stderr.splitlines():
+        parts = [c.strip() for c in line.split(",")]
+        if len(parts) >= 3 and parts[2] == "instructions":
+            try:
+                return int(float(parts[0]))
+            except ValueError:
+                return None
+    return None
 
 
 def main() -> int:
@@ -162,6 +191,17 @@ def main() -> int:
         print(f"   pyc {rec['pyc_median_s']:.4f}s  oracle "
               f"{rec['oracle_median_s']:.4f}s  ratio {rec['ratio']:.3f}x"
               f"  (oracle/pyc, median of {args.runs})")
+        # instructions: the layout-invariant PRIMARY regression metric
+        # for runtime/layout-changing builds (PERF_PLAN §Measurement
+        # protocol — the L1i cliff makes wall/cycles bimodal in binary
+        # layout; instructions are deterministic per binary). One extra
+        # run; best-effort (None when perf is unavailable).
+        instr = _instructions(out, env, args.run_timeout)
+        rec["pyc_instructions"] = instr
+        if instr is not None:
+            print(f"   instructions: {instr:,}  (layout-invariant)")
+        else:
+            print("   instructions: not measured (perf unavailable)")
         # engagement
         if not args.no_engage:
             notes = []
