@@ -389,3 +389,46 @@ B1 typing spot-check via PYC_DUMP_INTLOCALS (`*` = set member; intlocals
 prints every own_local, floatlocals prints set members): helper v→float, q
 i=int*/j=float, wide/mix/scale/raiser→float, mat/prod/nest i,j=int*. Matches
 the B5 predictions exactly.
+
+## B7 — work item 3: float-arg traceback PoC byte-identical; frame.cpp UNCHANGED
+
+**The corpus probes stopped covering this path.** direct_call_traceback.py and
+direct_call_tracer_arming.py both have `raiser(v): return 1.0 / v` and call it
+with INT args (`raiser(i)`, `raiser(5)`, `raiser(0)`). After work item 2, v→'d'
+(the sweep caught raiser i64→double ×2), so those INT args now FAIL direct_arg
+'d' (B2: never sitofp) and the calls go BOXED. They still pass (boxed is the
+normal path, values/tracebacks correct) but no longer exercise the frameless
+FLOAT-arg dbail→reenter route. Work item 3 needs a callsite that passes FLOAT
+args.
+
+**Scratch probe** `/tmp/opencode/p2h-ii/poc_floatarg_tb.py` (verify/** is not
+this ticket's to edit; route-C probes were promoted from /tmp by the verify
+owner — report the promotion need to the coordinator). Shape: raiser v→'d';
+`hot` carries a float local `v` (load-eligible 'd' arg via 2(c)) and calls
+`raiser(v)` in the loop, `raiser(2.0)` / `raiser(0.0)` (float consts) under a
+mid-loop `sys.settrace` arm; `raiser(0.0)` is the div-by-zero raiser.
+
+**Frameless path confirmed in IR** (not silently boxed): `raiser.direct(double
+%a0)` exists; 9 `call double @pyf2_raiser.direct` callsites; the .direct body
+emits the FloatDiv zero-check `br i1 %t…, label %dbail, label %dfdiv…`, a
+`dbail:` block, and `call i32 @pyc_rt_float_reenter(ptr %re.arg, i64 1, ptr
+%re.fr)`. So div-by-zero → dbail → reenter reconstructs → framed body re-runs
+→ raise is the live route.
+
+**Result: byte-identical to the fresh sysroot oracle.** `123.114080`;
+`n_events: 42`; `event_set: [('call', 28), ('exception', 29), ('line', 29),
+('return', 29)]` (mid-loop arming sees the raiser call/line/exception/return);
+all six `tb: ('raiser', 29, 0.0)` — co_name, raise-point line, and f_locals
+v=0.0 (the float arg boxed as a float by reenter, matching CPython; no sitofp
+divergence because the arg is a float). The `('exception', 29)` tracer event
+proves the framed re-run raised under the armed tracer.
+
+**frame.cpp: NO change needed.** The 'd' reconstruction machinery (support.cpp
+TLS `pyc_float_direct_status`/`pyc_float_direct_obj` + frame.cpp
+`pyc_rt_float_reenter`) already boxes a 'd' arg with PyFloat_FromDouble on the
+reconstruct edge — it was built for P2b/P2h-i and is float-correct by
+construction. The PoC VALIDATES existing machinery rather than adding any.
+
+**No new fire_monitor replay need** (support.cpp is the coordinator's lock):
+the event stream is byte-identical (42 events, same set), so no replay gap was
+exposed. Reported: none.
