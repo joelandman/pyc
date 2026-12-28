@@ -367,6 +367,17 @@ Per "never guess — hypothesise and test." Full data in
 
 ## 8. Follow-up ticket scope (work item DONE WHEN 7)
 
+> **UPDATE (Gate 0, measured — see `p2h-quantification.md` §5-7):** the
+> augassign canary skeleton described below is **cross-lock blocked**. The
+> float-local SET is produced by scope.cpp's `float_locals()` (locked,
+> report-only), which drops an augassign target whose RHS is not `is_float`;
+> a bare Call is not `is_float` (scope.cpp:1032-1058, drop at 1132). So
+> `s += helper(i)` never makes `s` a float local and `can_aug_float`'s own
+> precondition fails — the Gate 1 widening below cannot fire until scope.cpp
+> changes. The assign-form int-arg inline already works frameless (1.499). The
+> tasks below assume option (A) (a scope.cpp change) or (B) (re-scope to the
+> assign form); see the quantification note §7 for the options.
+
 **P2h-i — "lazy frame reconstruction: land the float-arg inline + traceback
 PoC."** Base: this branch's design + quantification. Tasks, in order:
 
