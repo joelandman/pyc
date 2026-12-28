@@ -165,9 +165,9 @@ iteration of the steady-state native path, in order:
 | bound_from_func | 1.44 | 54 | unordered_map find ×2/call (pyc_rt_call + trampoline) | YES — **cuttable** |
 | _PyFloat_ExactDealloc | 1.37 | 51 | float churn | I2 |
 | PyThreadState_Get | 1.28 | 48 | called by profile_ccall/interp_enter/fire_monitor/gil paths | mixed (mostly differential callers) |
-| _PyFrame_ClearExceptCode | 1.24 | 47 | frame-clear machinery — callers all in _PyEval_EvalFrameDefault (ceval); n2/n3 share comparison pending (§6) | pending |
+| _PyFrame_ClearExceptCode | 1.24 | 47 | **per-call frame teardown**: called by `pyc_rt_interp_leave` (frame.cpp; call site 0x57350b verified via nm). Same class as the oracle's FrameClearAndPop (2.94% of 1212.7 = 36/iter). NOT warmup-only: n2/n3/n100 shares all 1.2–2.2% (per-call, scales with calls). The earlier "callers all in ceval" read was a call-graph grep showing only top callers. | YES — irreducible (frame teardown, observation contract; frame.cpp = P2h) |
 | tuple_dealloc | 1.19 | 45 | slot_take's 2-tuple dies | YES (follows slot_take) |
-| pyc_rt_load_global_obj | 1.16 | 44 | `helper` global re-loaded EVERY iteration — no cache (support.cpp:294) | YES — **cuttable candidate** |
+| pyc_rt_load_global_obj | 1.16 | 44 | `helper` global re-loaded EVERY iteration — no cache (support.cpp:294). With its dict chain (_Py_dict_lookup 41 + unicodekeys_lookup_unicode 36 + PyDict_GetItemRef 35 + PyEval_GetGlobals 22) the global-load component is ~178/iter (4.7% of the boundary). | YES — **cuttable candidate** (version-tagged cache); soundness needs 3.14 dk_version validation (value-rebind invalidation unverified) — follow-up, not landed |
 | _Py_dict_lookup | 1.09 | 41 | global-load dict chain | YES |
 | long_dealloc | 1.07 | 40 | int churn (i's boxes dying) | I2-ish (oracle 2.44%) |
 | PyObject_Vectorcall | 1.05 | 39 | vectorcall dispatch into trampoline | YES |
@@ -177,10 +177,10 @@ iteration of the steady-state native path, in order:
 | PyTuple_New | 0.93 | 35 | slot_take tuple alloc | YES |
 | binary_op1 | 0.88 | 33 | PyNumber_InPlaceAdd machinery — **boxed s** | YES (s_float: s unboxed fslot1) |
 | PyLong_AsLongLongAndOverflow | 0.80 | 30 | unbox_int internals (callee v unbox) | YES |
-| PyObject_GC_UnTrack | 0.70 | 26 | pending caller ID | pending |
+| PyObject_GC_UnTrack | 0.70 | 26 | **caller identified: `tuple_dealloc`** (call site 0x321c2a) — the slot_take 2-tuple dying. Follows H4/tuple_alloc; the only GC-tracked hot dealloc (float/int are not GC-tracked). | YES — frame.cpp (slot_take machinery) |
 | pyc_rt_load_local | 0.69 | 26 | **boxed s load** (runtime call, slot 1) | YES |
 | float_dealloc | 0.66 | 25 | float churn | I2 |
-| PyEval_GetGlobals | 0.60 | 22 | pending caller ID | pending |
+| PyEval_GetGlobals | 0.60 | 22 | **caller identified: `pyc_rt_load_global_obj`** (0x561a0b) + the other global accessors — part of the per-iter global-load chain, not a separate component. | YES (folded into the global-load chain) |
 | tuple_alloc | 0.57 | 21 | slot_take tuple | YES |
 | float_add | 0.53 | 20 | boxed s add | YES |
 | PyNumber_InPlaceAdd | 0.51 | 19 | boxed s add | YES |
@@ -252,8 +252,64 @@ bound_from_func 54 + Vectorcall 39 + callee body 499 + ...) is a different
 machinery with a different cost structure — the decomposition below verdicts
 each piece.
 
-## 5. Component verdicts (to be filled after §4 + delta-curve resolution)
+## 5. Component verdicts
+
+Reducibility verdicts for every named component. "Landed" = shipped in
+`support.cpp` this ticket (see `notes/p2g-cuts.md`); "report" = needs a
+lock this ticket does not hold (codegen/lower/frame) or a soundness
+investigation that does not fit the ticket; "irreducible" = observation
+contract (I2) or the object ABI.
+
+| component | /iter | verdict | basis |
+|---|---|---|---|
+| C3a `pyc_warmup_dispatch` (map find + atomic per call, post-window) | ~35 | **LANDED (cut 1)** | counter dead post-window; early exit on `vectorcall == func_vectorcall`. Soundness in p2g-cuts.md. |
+| T3 qualname→UTF8, T5 vector inits, T11 defaults scan, T2 field reads | ~140 (of cut 2's 181) | **LANDED (cut 2)** | fast shape: these sections cannot fire; fast path runs the identical frame sequence. |
+| T1 `bound_from_func` (trampoline-side map find) | ~27 | report | 1-entry memo would save ~27/iter (0.7%); marginal, not landed. The warmup-side find is cut 1. |
+| Global-load chain (load_global_obj + dict + GetGlobals) | ~178 | report | cuttable via version-tagged cache, but 3.14 `dk_version` value-rebind invalidation is unverified — a stale global is a wrong value (I1). Follow-up ticket. |
+| C2/H8 arg re-box + param mirror (i boxed twice, v re-stored) | ~90 | report | codegen/typing (H1): pass the unboxed value when the callee param is typed. Not boundary machinery. |
+| C7/C8 boxed `s` (load_local + PyNumber_InPlaceAdd + store_local) | ~130 | report | shape issue: `s` is not an unbox candidate (s_float keeps it unboxed — that IS the differential). H1 typing. |
+| H4 `slot_take` (PyTuple_New(2) + clear + GC_UnTrack + tuple_dealloc) | ~133 | report | frame.cpp (P2h lock). PEP 709 slot-swap machinery; per-call tuple alloc/dealloc. Biggest single frame-side component. |
+| T7/T16 `interp_enter`/`interp_leave` (incl. ClearExceptCode 47) | ~213 | irreducible | frame lifecycle = observation contract (P2f H3). frame.cpp. Oracle pays the same class (push 2.12% + pop/clear 2.94%). |
+| T13/T15 `fire_monitor` PY_START/PY_RETURN | ~96 | irreducible | observation contract; already a no-tool fast path (pointer reads). |
+| T12 `EnterRecursiveCall`/Leave | ~20 | irreducible | RecursionError parity is observable (I2). |
+| C3c `profile_ccall`, C3d `PyObject_Vectorcall`, C3e | ~118 | irreducible | CALL-tool check must fire when armed; vectorcall is the dispatch. |
+| H1/H2/H6 loc ABI + per-unit loc fast paths | ~150 | report | codegen-side per-call fixed cost. |
+| H7 `unbox_int`, H10 `PyFloat_FromDouble` (result) | ~115 | irreducible | object ABI (boxed arg in / boxed result out). |
+| C10/H11 value churn (dealloc, _Py_NewReference) | ~300 | irreducible | I2 — oracle pays the same class (11.87% + 5.49% + 6.80%). |
+| C1 FOR_ITER + unbox, C4/C5/C6/C9 loop glue | ~350 | irreducible | loop machinery; shared with s_float's baseline. |
+
+**Landed total: ~181/iter (4.8% of the 3751.2 boundary; 6.2% of the
+2939.5 differential).** Measured: s_callint ladder 3751.4 → 3570.2
+per call (min-of-3); s_callint canary cycles −8.4%, instructions −4.2%.
+
+**Largest report-side components** (for the coordinator's next ticket):
+slot_take ~133, boxed-s ~130, loc ABI ~150, global-load ~178, arg-box
+~90. Together ~680/iter — more than the landed cut, but each needs a
+lock or soundness work this ticket does not hold.
 
 ## 6. Data quality / caveats
 
-- §0 s_callint n99→n100 discrepancy — under investigation (delta curve).
+- **§0 n99→n100 discrepancy: RESOLVED.** It is one-sided run noise on
+  large binaries (§0a); min-of-3 on the small-binary ladder is the
+  estimator. The n5→n6 "outlier" was noise (3750.5/iter, in band).
+- **Wall-clock on this host is frequency-noisy** (load ~5.4, boost
+  drifts within a session). One battery read s_i64 at −14.4% wall with
+  FLAT cycles (277.9M vs 279.5M) — pure drift. **Cycles and instruction
+  counts are the reliable metrics** (deterministic per binary, <0.1%
+  run spread); wall is used only for same-session interleaved
+  comparisons, and any wall claim is cross-checked against cycles.
+- **L1i code-layout cliff (major finding, see p2g-cuts.md §cliff).**
+  L1i is 32K/8-way/64-set. The s_call/s_callmix canary binaries sit on
+  a set-conflict cliff: ANY support.o .text growth shifts the ThinLTO
+  global layout and explodes L1-icache-load-misses ~15x (+10-15%
+  cycles), reproduced with a DEAD-CODE probe at identical instruction
+  counts. This constrains every future A2 runtime change on this host
+  (P2h's frame.cpp edits shift the frame block directly). The canary
+  gate "no canary regresses" is unsatisfiable by any support.cpp cut
+  here; p2g-cuts.md documents the landed cut's gate status honestly.
+- **mon_events 40v38 C_RETURN delta**: pre-existing, report-only,
+  unchanged by this ticket (verified byte-identical delta shape).
+- ThinLTO (`-flto=thin -fuse-ld=lld` at -O1+) makes function placement
+  a global linker decision: adding any function reshuffles the whole
+  binary. Per-binary layout sensitivity varies (s_callint improved,
+  s_call regressed, under the same cut).
