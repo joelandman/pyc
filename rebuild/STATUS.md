@@ -6,8 +6,8 @@ section is that day's measurement.
 
 | Check | Record |
 |---|---|
-| language + known-gaps + concurrency | `compiler/baseline-language.json`: **939/939** impactful, 937 byte-identical. `STDERR_DIFFERS` only on `case_208.py` and `case_209.py`. Recorded on this host at `-O0`, 32 jobs (2026-12-27 refresh — +`unpack_forward_shapes.py`, the P2e H2 tuple value-forwarding soundness probe). |
-| corpus on disk | 917 language + 12 known-gaps + 10 concurrency = **939** files. The baseline matches that set. |
+| language + known-gaps + concurrency | `compiler/baseline-language.json`: **941/941** impactful, 939 byte-identical. `STDERR_DIFFERS` only on `case_208.py` and `case_209.py`. Recorded on this host at `-O0`, 32 jobs (2026-12-28 refresh — +`direct_call_traceback.py` and +`direct_call_tracer_arming.py`, the P2h route-C PoC probes: frameless `.direct` raise-edge reconstruction + mid-loop tracer arming). |
+| corpus on disk | 919 language + 12 known-gaps + 10 concurrency = **941** files. The baseline matches that set. |
 | `Lib/test` (I6) | `compiler/baseline-libtest.json`: **376/389 (96.66%)**, `-O0`, sysroot 3.14.7, `--stdlib`, measured 2026-12-25 (refresh — count unchanged from 2026-11-07). |
 | i64 `sum` | `sum(i for i in range(...))` and an i64 constant element, no filter, `direct_native`. Once-called `-O2`, N=20_000_000: 0.63–0.66s versus CPython 1.19s. |
 | other `sum` shapes | Boxed `<sumcomp>` forced on: 3.86s versus 1.21s. Unboxing only the matmul index was about 10× slower and was reverted. Tiles and an unboxed list layout are rejected. [FUSION_RUNTIME_FINDING.md](FUSION_RUNTIME_FINDING.md). |
@@ -29,6 +29,64 @@ three-workstream plan (dispatch policy / native loop overhead /
 measurement + re-baseline): [NATIVE_PATH_FINDING.md](NATIVE_PATH_FINDING.md),
 [PERF_PLAN.md](PERF_PLAN.md). The re-baseline is P3 there; the table
 above stays the committed baseline until it lands.
+
+## 2026-12-28 — P2h integrated: lazy-frame PoC landed via the machinery-pre-existed branch; Gate 0 blocks the augassign canary
+
+Integrated on `devel` (`4a087b3`, ff from `p2h`): **P2h** (PERF_PLAN
+§P2h) — lazy frame reconstruction, the sound+fast inlining route.
+Design + quantification + the route-C PoC record. **Zero compiler
+changes on the branch** (notes only); the PoC landed via the
+"machinery pre-existed" branch.
+
+- **Route C (coordinator decision** among the three routes the agent
+  offered — A: scope.cpp augassign rule; B: assign-form re-scope +
+  live-double; C: PoC-only on the assign-form int-arg raiser**):**
+  traceback reconstruction on the frameless `.direct` path via the
+  existing `dbail` path. Both probes — raise-point frame
+  (`co_name`/line/`f_locals` at the raise, the three things a wrong
+  reconstruction gets silently wrong) and MID-LOOP tracer arming
+  (quiet-check refusal + event stream + armed raise + post-disarm
+  resume) — are **byte-identical to the oracle**, re-verified by the
+  coordinator from a clean rebuild of the committed source. 42
+  events observed; the armed call fires the raiser-frame events
+  exactly as the oracle.
+- **The reconstruction machinery pre-existed**: C12/C15's quiet-call
+  path (`dbail` → `pyc_rt_float_reenter`) already reconstructs the
+  frame on the raise edge, including the mid-loop-arming refusal. No
+  new machinery was needed for this shape. The frameless steady
+  state for the assign-form int-arg shape was already measured:
+  **1.499×, IDENTICAL** (`v_assignint`).
+- **Reconstruction cost: INCOMPLETE** — the measurement harness hit
+  an argv bug; re-measurement folds into P2h-i.
+- **Gate 0 (the agent's finding — the fourth correction in the
+  premise chain):** the augassign canary (`s += helper(i)`) is
+  blocked UPSTREAM of every gate the design named — scope.cpp's
+  float-local set drops an augassign target whose RHS is a bare Call
+  (`is_float`/`float_locals`, 1032-1058/1132/1194). The gated
+  `can_aug_float` widening prototype never fired (`floatlocal=0`)
+  and was reverted (dead code; ~30 lines re-land trivially once
+  A/B is chosen).
+- `make -C verify fast` 917/917 (zero compiler diff vs `82cffc0` —
+  re-confirms the base). Gates hold by construction + re-run.
+- **Session history:** the agent hit the output token limit three
+  times; its milestone commits preserved the state, and the
+  integration record (`notes/p2h-route-c.md`) was assembled by the
+  coordinator from the committed notes + scratch artifacts + the
+  independent re-verification above.
+- **Follow-ups:** **P2h-i** — float-arg live-double `direct_arg`
+  (lower.cpp:4227, in-lock) + the float-arg traceback PoC + the
+  reconstruction-cost measurement (support.cpp fire_monitor replay
+  only IF the float-arg path needs it — report, P2g's lock).
+  **P2h-ii** — the scope.cpp augassign rule + Gate-1 re-land: its
+  own ticket, because program-wide float typing gets its own corpus
+  sweep + fail-closed verification + Lib/test gates (P2f measured
+  that typing changes carry risk).
+- **Probes promoted** to the corpus: `direct_call_traceback.py` +
+  `direct_call_tracer_arming.py` (939 → 941 refresh, baseline
+  updated in the companion commit).
+- **nqueens unchanged:** recursion cannot be inlined (P2f); P2h's
+  route serves non-recursive small callees. nqueens still waits on
+  P2g's boundary cuts (running).
 
 ## 2026-12-27 — P2f integrated: s_call residual falsified as param typing; the call boundary IS the observation contract
 
