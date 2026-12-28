@@ -133,18 +133,101 @@ number a future float-arg landing would have to amortize. **The steady-state
 gain on the float-arg assign shape (target s_float 811.6 instr/iter) is NOT
 measurable — that shape cannot be made frameless (A3/A4).**
 
-### A6. Verdict per work item
+### A7. GATE SWEEP — measured, 1175/1175 byte-identical (2026-12-28)
 
-1. **Route-B core: NOT LANDED (refuse, I1a).** 1(a) `direct_loud_ok`+FloatLoad
-   is a provable no-op (no direct body contains a FloatLoad — A3); 1(b)/1(c)
-   are dead code (no float-candidate param exists — A3). Landing them would be
-   shipping dead code that does not make the float-arg shape frameless. The
-   route-B premise is false; a design decision is needed (A4).
+The ticket requires the sweep be run with the gate ON ("re-run the corpus with
+the gate on and confirm no existing int-direct body changes — VERIFY, do not
+assume"). Implemented the full work-item 1(a) — `Op::FloatLoad` admitted in
+`direct_loud_ok` (codegen.cpp:3015), a `FloatLoad` case in `direct_succs`
+(fast edge → target, slow edge → dbail), `direct_tail` (`fload<bi>`), and the
+`emit_direct_function` switch (state-1 guard load of `.v`, slow edge → `dbail`,
+I1: never guess). Built the gate-on compiler, stashed it, reverted the source,
+rebuilt base. (First sweep attempt failed on a harness bug: the `/tmp` binary
+copies could not resolve `pyc_parse`, which driver.cpp:584-587 finds
+exe-relative; fixed with a `pyc_parse` symlink next to the stashed binaries.
+The "determinism FAIL" was that compile failure, not real nondeterminism —
+both binaries verified deterministic after the fix.)
+
+Swept the ENTIRE corpus (1175 files: `find verify/corpus verify/perf/canary
+-name '*.py'`) with BOTH compilers at `--emit-llvm -O0`, diffed every
+(status, .ll) pair:
+
+    SWEEP DONE: total=1175 diffs=0 (status=0)
+
+**VERDICT: the gate is a measured no-op.** No existing int-direct body changes
+— exactly the design's prediction (p2h-design.md:388-389 "predict: none …
+verify, do not assume"). This confirms A3 from the codegen side: no direct body
+contains a FloatLoad, so admitting it perturbs nothing.
+
+The gate change was REVERTED (not landed): with 1(b)/1(c) unreachable (A3), 1(a)
+alone is dead machinery that enables nothing. `git status` clean; the shipped
+binary is byte-identical to base (`compiler/tools/pyc` md5 == stashed `pyc_base`).
+
+### A8. Design context — the design already knows the `'d'` spec is unreachable
+
+p2h-design.md is explicit (Gate 2, lines 102-108): "The `'d'` spec itself is
+unreachable by design: `direct_params_of` … `return false` for any non-int
+param … So the frameless body for a float-param callee does not exist yet."
+And §8's UPDATE (lines 370-379) documents the **Gate 0 cross-lock**: scope.cpp's
+`float_locals()` drops an augassign target whose RHS is not `is_float`, so Gate 1
+cannot fire until scope.cpp changes; the follow-up "assumes option (A) (a
+scope.cpp change) or (B) (re-scope to the assign form)."
+
+P2h-i took option (B) (the assign form). But the assign form STILL needs route B
+to clear Gate 2, and route B's work item 1b ("emit `'d'` for a float-candidate
+param") presupposes a float-candidate param exists. **It does not** (A3): a
+direct-eligible body is one `return direct_expr` with no bindings, so every
+named param stays an int local (scope.cpp C11) and is erased from `float_locals`
+(scope.cpp:1215). The two conditions — direct-eligible and float-candidate param
+— are mutually exclusive under the current scope.cpp. The design's route-B
+skeleton is therefore unreachable *as scoped*, independent of the locks.
+
+`direct_arg` (lower.cpp:4209-4238) confirms the rejection mechanism precisely:
+for the callee's actual `'i'` spec it accepts an int-const or a **live i64**
+(`live_i64_`); the float-local arg `x` is not a live i64 → `use_direct=false` →
+framed. The `'d'` branch accepts only a float CONSTANT (no live-double case —
+that is work item 1c, which is itself gated on a `'d'` spec that never occurs).
+
+### A9. Verdict per work item (final)
+
+1. **Route-B core: NOT LANDED (refuse, I1a).** 1(a) is a MEASURED no-op
+   (1175/1175 identical, A7); 1(b)/1(c) are unreachable (no float-candidate
+   param exists — A3/A8). Landing them ships dead code that does not make the
+   float-arg shape frameless, and lands reconstruction-unimplemented machinery
+   (BANNED: "Diverging when reconstruction is unimplemented — refuse, I1a").
+   The route-B premise is false; a design decision is needed (A4/A8).
 2. **Float-arg traceback PoC: BLOCKED.** A float-arg raiser cannot have a
    frameless `.direct` body (its param is int; no double-param `.direct`
-   exists). The int-arg route-C PoC already proves the reconstruction
+   exists, A3/A8). The int-arg route-C PoC already proves the reconstruction
    byte-identity (landed, corpus `direct_call_traceback.py`).
 3. **Reconstruction cost: MEASURED** (int-arg path, A5). Steady-state float-arg
-   gain: BLOCKED (A3/A4).
+   gain: BLOCKED (A3/A4) — the shape cannot be made frameless without a
+   scope.cpp change.
 4. **Gates:** no compiler change lands → gates are the base state
-   (devel @ dbe5020). Diag instrumentation reverted; worktree clean.
+   (devel @ dbe5020). `make -C verify fast` re-run on the clean tree:
+   **919/919 pass** (917 byte-identical, 2 volatile-text collapsed), 205s.
+   Diag + gate instrumentation reverted; worktree clean; binary == base.
+
+### A10. The decision this hands to the coordinator
+
+A frameless float-arg assign call (`s = s + helper(x)`, x float local) needs the
+callee `.direct` body to consume a double. Three routes, all outside what this
+ticket can land as scoped:
+
+- **(A) scope.cpp float-param typing (P2h-ii's domain, LOCKED).** Let a
+  direct-eligible callee's param be a float candidate → `'d'` spec becomes
+  reachable → route B (1a/1b/1c) lands and the PoC becomes testable. This is a
+  program-wide float-typing change needing its own corpus/fail-closed/Lib-test
+  gates. It is the cleanest enabler but is explicitly NOT this ticket's lock.
+- **(B) Route A (caller-side substitution inline).** Inline the pure-arithmetic
+  callee body at the call site (`helper(x)` → `x * 1.0000001`), consuming the
+  caller's double directly — no `'d'` spec, no scope.cpp change, reaches the
+  s_float shape (the 1.6× target). The design rejected it (p2h-design.md:283-289)
+  because it must RE-EMIT the per-call quiet check + framed fallback, "duplicat[ing]
+  `emit_call_float_direct` almost exactly." That is a real cost but not an
+  impossibility; it is unspeced in this ticket.
+- **(C) Re-scope.** Accept the framed 0.44× for the float-arg assign shape and
+  close P2h-i as "premise corrected; the win path requires (A) or (B)."
+
+I am NOT guessing between these. The measurable facts (A3/A5/A7/A8) are landed
+in this note; the route choice is a cross-lock / design decision.
