@@ -271,26 +271,63 @@ The predicate is a NAMED conservative predicate (not a dispatch chain on type
 or method names — I3): it classifies the callee's BODY SHAPE, which is a
 property of the lowered IR, not a runtime type test.
 
-## 5. The two gates to clear (skeleton scope) **[designed]**
+## 5. The skeleton route — converged on ONE path **[designed + measured]**
 
-From §1, the skeleton must clear:
+§1's two gates do NOT admit two independent solutions. Measured this session
+(`notes/p2h-quantification.md` §2): clearing Gate 1 alone (`can_aug_float`)
+routes the call into C12's **framed** `pyc_rt_float_enter`, which still builds
+a callee frame — it is SLOWER than the generic path (0.44 vs 0.50). The gain
+lives entirely in the **frameless** `.direct` body. And the frameless body is
+the same object for both "routes":
 
-- **Gate 1 (can_aug_float):** make the `+=`/`-=`/`*=` float shape reach the
-  inline mechanism when the RHS is a qualifying inlineable call. Two candidate
-  routes, to be chosen by experiment:
-  - (1a) Widen `can_aug_float`'s Add/Sub/Mult RHS test from `is_float_expr` to
-    `is_float_leaf` **when the gate flag is on**, so `s += helper(x)` reaches
-    `try_aug_float` → `emit_fval(Call)` → `emit_float_call`. Risk: changes a
-    default lowering decision; must be gated and must not move the corpus.
-  - (1b) Inline at the call site BEFORE the augassign test, rewriting the
-    qualifying call to its arithmetic form so the existing `is_float_expr`
-    accepts it. More surgical but touches ordering.
-- **Gate 2 (frameless float arg):** give the inlined body a frameless path that
-  consumes a float argument. Candidate: extend the direct body to load a float
-  param slot (the P2b-blocked 'd' spec), OR inline the arithmetic caller-side
-  (the arg is already a double in the caller's float fast path) so no callee
-  param slot is needed at all. The caller-side route avoids Gate 2's hard part
-  and is the preferred first cut. **[to be decided by experiment, §7]**
+- **Route A (caller-side substitution inline)** would have to RE-EMIT the
+  per-call quiet check + framed fallback that C12 already has (a runtime
+  `pyc_rt_float_quiet` branch, arg boxing for the framed edge, the deopt edge),
+  because I2 makes the quiet check mandatory (§3.2: a callee inlined WITHOUT a
+  per-call quiet check diverges on mid-loop arming). Re-implementing that
+  branch at the call site duplicates `emit_call_float_direct`
+  (codegen.cpp:3513) almost exactly.
+- **Route B (make the existing `.direct` body take a float arg)** reuses the
+  ENTIRE existing quiet-check / `.direct` / `dbail` / framed-fallback
+  machinery, whose soundness argument is already landed. It adds only the
+  float-arg capability.
+
+**Route B is the skeleton.** The work is three lowering/codegen points, all
+gated:
+
+1. `direct_params_of` (lower.cpp:3475) currently `return false` for a non-int
+   param, keeping the `'d'` spec unreachable (P2b comment, lower.cpp:3487).
+   Codegen ALREADY supports `'d'`: `emit_direct_function` emits
+   `double %a<i>` params and seeds `%fslot<i>.v` state-1 (codegen.cpp:3179,
+   3185-3196). So the entry shape exists; only lowering declines to ask for it.
+2. `direct_loud_ok` (codegen.cpp:3034) does NOT list `Op::FloatLoad` (falls to
+   `default: return false`), so a body block containing a float-param
+   `FloatLoad` is not direct-ok and `emit_direct_function` bails before it
+   (codegen.cpp:3122). This is the P2b blocker, localised precisely. The
+   `dbail` path (codegen.cpp:3403) is a SAFE fallback — it boxes the args and
+   calls `pyc_rt_float_reenter` to reconstruct the frame, then runs the framed
+   `.f64` body — so a `FloatLoad` whose deopt edge routes to `dbail` is sound;
+   in the `.direct` body the param slot is seeded state-1, so the fast edge is
+   taken and `dbail` is dead for this shape. **[the open safety question is
+   whether admitting `FloatLoad` to `direct_loud_ok` perturbs EXISTING direct
+   bodies — it is a global predicate; this must be gated and the corpus
+   re-run with the gate on.]**
+3. `direct_arg` (lower.cpp:4209) accepts only a float CONSTANT for a `'d'`
+   spec (lower.cpp:4227-4235). The s_call arg `x` is a float local, so it must
+   gain a "live double" case (FloatLoad the arg slot as a double, deopt to the
+   framed edge on a miss) — mirroring how the framed path already consumes the
+   same slot.
+
+Gate 1 (`can_aug_float`) is still required so `s += helper(x)` reaches
+`emit_fval(Call)` at all; with route B the reached `emit_float_call` then uses
+the `.direct` body. Gate 1's widening must be gated (default bit-identical).
+
+**Why not land it in P2h anyway:** point 2 is a change to a GLOBAL predicate
+(`direct_loud_ok`) that every direct body consults; admitting `FloatLoad` can
+perturb existing int-direct bodies. That needs the full gate sweep (default
+bit-identical + corpus with the gate on + obs_* + 917/917) to clear I1/I2, and
+the reconstruction PoC (§3.1) is a second, independent feature. Both are the
+follow-up ticket's first tasks (§8), not something to half-land here.
 
 ## 6. Blast radius summary (per trigger)
 
@@ -303,21 +340,66 @@ From §1, the skeleton must clear:
 | debugger step-into (§3.5) | quiet check (armed → framed) | none | none |
 | monitoring replay (§3.6) | framed path fires existing events | none if framed | **fire_monitor replay for reconstructed call — REPORT** |
 
-## 7. Open experiments (before skeleton code)
+## 7. Experiments — results (this session)
 
-Per "never guess — hypothesise and test," these are discriminated before the
-skeleton is written:
+Per "never guess — hypothesise and test." Full data in
+`notes/p2h-quantification.md`.
 
-- **E1.** Confirm Gate 1 is the only augassign blocker: does widening
-  `can_aug_float` (gated) make s_call reach `emit_float_call`? (Predicted: yes,
-  from the `=` vs `+=` experiment.) Control: the plain-assign variant already
-  reaches C12.
-- **E2.** Which Gate-2 route gives the frameless path for a float arg:
-  caller-side arithmetic inline vs direct-body float-slot load? Predicted:
-  caller-side is smaller and avoids the P2b FloatLoad-not-direct-ok problem.
-  Discriminator: instruction count of the inlined shape vs s_float's 811.6.
-- **E3.** Does the reconstructed-callee traceback match the oracle byte-for-
-  byte on a raising inlineable callee? (The PoC; predicted yes if the
-  reconstructed frame's `instr_ptr` lands on the raising unit.)
+- **E1 (Gate 1 located, IR-confirmed).** s_call / s_callint carry ZERO
+  `float_quiet`/`int_quiet`/`float_enter` refs (all calls go generic
+  `pyc_rt_call`); the identical loop with `s = s + helper(x)` carries 4. The
+  only difference is `+=` vs `=`, isolating `can_aug_float`'s Add/Sub/Mult RHS
+  test (`is_float_expr` rejects Call, lower.cpp:5357/5956). **Confirmed.**
+- **E2 (route converged — Gate 1 alone is a regression).** Wall (oracle/pyc):
+  s_call 0.50, v_assign (reaches C12 **framed**) 0.44, s_float (frameless
+  reference) 1.61. Clearing Gate 1 alone routes into the framed
+  `pyc_rt_float_enter` — SLOWER. The gain is entirely in the frameless
+  `.direct` body, so route A (caller-side inline) and route B (fix the
+  `.direct` float-arg path) converge on the same object; route B reuses the
+  landed quiet-check machinery (§5). **Decided: route B.**
+- **E3 (traceback PoC — designed, not landed).** `pyc_rt_add_traceback` →
+  `pyc_rt_traceback_here` → `PyTraceBack_Here` on `ts->current_frame`
+  (frame.cpp:1212, support.cpp:3281). For an inlined callee that frame is the
+  CALLER, so the traceback would show the caller, not the callee — divergence.
+  Reconstruction = build the callee frame + land `instr_ptr` on the raising
+  unit + `PyTraceBack_Here` it (the `pyc_rt_float_reenter` pattern,
+  support.cpp:1671). Not implemented in P2h; it is follow-up task 2 (§8).
+
+## 8. Follow-up ticket scope (work item DONE WHEN 7)
+
+**P2h-i — "lazy frame reconstruction: land the float-arg inline + traceback
+PoC."** Base: this branch's design + quantification. Tasks, in order:
+
+1. **Route B skeleton (gated, `PYC_P2H_INLINE`-style env seam, default off):**
+   - `direct_loud_ok`: admit `Op::FloatLoad` (codegen.cpp:3034). GATE + sweep:
+     it is a global predicate every direct body consults — re-run the corpus
+     with the gate on and confirm no existing int-direct body changes
+     (predict: none, because no current direct body contains a FloatLoad block
+     that survives `direct_block_ok`; verify, do not assume).
+   - `direct_params_of`: emit `'d'` for a float-candidate param
+     (lower.cpp:3475/3487), retiring the P2b deferral.
+   - `direct_arg`: add the live-double case (lower.cpp:4227) — FloatLoad the
+     arg slot as a double, deopt to the framed edge on a miss.
+   - `can_aug_float`: gated widening so `+=`/`-=`/`*=` with an inlineable Call
+     RHS reaches `emit_fval(Call)` (lower.cpp:5956).
+   - Predicate (§4) gates which callees qualify; everything else keeps the
+     existing call path (I1a refuse-not-diverge).
+2. **Traceback PoC (frame.cpp):** a raising inlineable callee reconstructs its
+   frame on the raise edge so the traceback is byte-identical to the oracle
+   (obs_traceback shape). Mid-loop arming on the PoC path fires the right
+   events via the existing quiet check; any NEW fire_monitor replay need goes
+   to support.cpp as a REPORT (P2g's lock), not an edit.
+3. **Measurement:** steady-state gain on the inlined s_call shape (target:
+   approach s_float's 811.6 instr/iter / ~1.6× wall) + one-time reconstruction
+   cost on the PoC path. Perf protocol (1 warmup + 7 runs, median, scrubbed
+   env, oracle `$PYC_SYSROOT/bin/python3`).
+4. **Gates:** default build bit-identical (canary + corpus); obs_* suite
+   byte-identical (mon_events delta not grown); `make -C verify fast` 917/917;
+   TRACING probes; nbody no regression.
+
+**Cross-lock needs for the follow-up:** support.cpp — fire_monitor replay for
+a reconstructed call IF the framed path does not already cover it (REPORT,
+P2g's lock). scope.cpp — none anticipated. verify/** — the PoC probe + the
+inline soundness probe (report to P3).
 
 Findings land in `notes/p2h-quantification.md` as they are measured.
