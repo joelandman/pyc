@@ -928,10 +928,224 @@ std::set<std::string> all_reads(const std::vector<stmt>& body);
 std::set<std::string> comp_only_locals(const std::vector<std::string>& params,
                                       const std::vector<stmt>& body);
 
+// P2h-ii work item 2(a): the float-PARAM typing rule (notes/p2h-ii-findings.md
+// B1). A parameter that is a DIRECT operand of a float op forcing it to double
+// -- an operand of `/`, or of + - * whose other operand is a const float -- is
+// typed float, not int: CPython converts the param to double at exactly those
+// operands, so the re-typing is value-preserving and the range-checked int
+// path (emit_int_name_fval) is never bypassed. Every other position -- an int
+// sub-expression, a float-local other operand, an ambiguous form -- leaves the
+// param int (fail closed, I1a).
+//
+// The scan walks the function's OWN scope only. A param read inside a nested
+// function, lambda body, class body, or comprehension is a cell and is already
+// erased from both the int and the float sets, so skipping those bodies loses
+// nothing; a nested-def decorator/annotation/default/base IS visited because
+// it evaluates in this scope. Comprehensions are skipped whole: the only
+// enclosing-scope piece (the outermost iterable, `[x for x in p/2]`) missing
+// here costs typing, never correctness -- an un-typed p takes the range-checked
+// int path exactly as today.
+namespace {
+struct ForcedFloatParams {
+    const std::vector<std::string>& params;
+    std::set<std::string> out;
+
+    static bool is_const_float(const expr& e) {
+        const Constant* c = std::get_if<Constant>(&e.v);
+        return c && std::holds_alternative<ConstFloat>(c->value.v);
+    }
+    void note(const expr& e) {
+        const Name* n = std::get_if<Name>(&e.v);
+        if (!n) return;
+        for (const std::string& p : params)
+            if (p == n->id) { out.insert(n->id); return; }
+    }
+
+    // The B1 positions, at the BinOp only. UnaryOp is deliberately absent:
+    // `-p / 2` parses as (-p)/2, and the conservative miss keeps p on the
+    // range-checked int path. Sound, just not float-typed.
+    void binop(const BinOp& b) {
+        if (!b.left || !b.right) return;
+        if (std::holds_alternative<Div>(b.op.v)) {
+            note(*b.left);
+            note(*b.right);
+        } else if (std::holds_alternative<Add>(b.op.v)
+                   || std::holds_alternative<Sub>(b.op.v)
+                   || std::holds_alternative<Mult>(b.op.v)) {
+            if (is_const_float(*b.right)) note(*b.left);
+            if (is_const_float(*b.left)) note(*b.right);
+        }
+    }
+
+    void expr_(const expr& e);
+    void anns(const arguments& a);
+    void stmt_(const stmt& s);
+};
+
+void ForcedFloatParams::expr_(const expr& e) {
+    std::visit(ov{
+        [&](const BinOp& n) {
+            binop(n);
+            if (n.left) expr_(*n.left);
+            if (n.right) expr_(*n.right);
+        },
+        // A lambda's defaults evaluate in THIS scope; its body is the lambda's.
+        [&](const Lambda& n) {
+            for (const expr& d : n.args->defaults) expr_(d);
+            for (const auto& kd : n.args->kw_defaults)
+                if (kd.has_value()) expr_(**kd);
+        },
+        // Comprehensions are skipped whole (see the comment above).
+        [&](const ListComp& n)   {(void)n;},
+        [&](const SetComp& n)    {(void)n;},
+        [&](const DictComp& n)   {(void)n;},
+        [&](const GeneratorExp& n){(void)n;},
+        [&](const BoolOp& n)   { for (const expr& v : n.values) expr_(v); },
+        [&](const UnaryOp& n)  { if (n.operand) expr_(*n.operand); },
+        [&](const Compare& n)  { if (n.left) expr_(*n.left);
+                                 for (const expr& v : n.comparators) expr_(v); },
+        [&](const Call& n)     { if (n.func) expr_(*n.func);
+                                 for (const expr& v : n.args) expr_(v);
+                                 for (const keyword& k : n.keywords)
+                                     if (k.value) expr_(*k.value); },
+        [&](const Attribute& n){ if (n.value) expr_(*n.value); },
+        [&](const Subscript& n){ if (n.value) expr_(*n.value);
+                                 if (n.slice) expr_(*n.slice); },
+        [&](const IfExp& n)    { if (n.test) expr_(*n.test);
+                                 if (n.body) expr_(*n.body);
+                                 if (n.orelse) expr_(*n.orelse); },
+        [&](const Tuple& n)    { for (const expr& v : n.elts) expr_(v); },
+        [&](const List& n)     { for (const expr& v : n.elts) expr_(v); },
+        [&](const Set& n)      { for (const expr& v : n.elts) expr_(v); },
+        [&](const Dict& n)     { for (const auto& k : n.keys)
+                                     if (k && *k) expr_(**k);
+                                 for (const expr& v : n.values) expr_(v); },
+        [&](const Starred& n)  { if (n.value) expr_(*n.value); },
+        [&](const Slice& n)    { if (n.lower && *n.lower) expr_(**n.lower);
+                                 if (n.upper && *n.upper) expr_(**n.upper);
+                                 if (n.step && *n.step) expr_(**n.step); },
+        // The walrus target binds here; it is not a float operand position,
+        // but its name may be a param being rebound -- nothing to note.
+        [&](const NamedExpr& n){ if (n.value) expr_(*n.value); },
+        [&](const Await& n)     { if (n.value) expr_(*n.value); },
+        [&](const Yield& n)     { if (n.value) expr_(**n.value); },
+        [&](const YieldFrom& n) { if (n.value) expr_(*n.value); },
+        [&](const FormattedValue& n){ if (n.value) expr_(*n.value); },
+        [&](const JoinedStr& n){ for (const expr& v : n.values) expr_(v); },
+        [&](const TemplateStr& n){ for (const expr& v : n.values) expr_(v); },
+        [&](const Interpolation& n){ if (n.value) expr_(*n.value);
+                                     if (n.format_spec) expr_(**n.format_spec); },
+        [&](const Name&){}, [&](const Constant&){},
+    }, e.v);
+}
+
+void ForcedFloatParams::anns(const arguments& a) {
+    auto arg_ann = [&](const arg& p) {
+        if (p.annotation) expr_(**p.annotation);
+    };
+    for (const arg& p : a.posonlyargs) arg_ann(p);
+    for (const arg& p : a.args) arg_ann(p);
+    for (const arg& p : a.kwonlyargs) arg_ann(p);
+    for (const expr& d : a.defaults) expr_(d);
+    for (const auto& kd : a.kw_defaults)
+        if (kd.has_value()) expr_(**kd);
+}
+
+void ForcedFloatParams::stmt_(const stmt& s) {
+    std::visit(ov{
+        // Nested scopes: decorators/annotations/defaults/bases/keywords
+        // evaluate HERE; the body belongs to the nested scope.
+        [&](const FunctionDef& n) {
+            for (const expr& d : n.decorator_list) expr_(d);
+            anns(*n.args);
+            if (n.returns) expr_(**n.returns);
+        },
+        [&](const AsyncFunctionDef& n) {
+            for (const expr& d : n.decorator_list) expr_(d);
+            anns(*n.args);
+            if (n.returns) expr_(**n.returns);
+        },
+        [&](const ClassDef& n) {
+            for (const expr& d : n.decorator_list) expr_(d);
+            for (const expr& b : n.bases) expr_(b);
+            for (const keyword& k : n.keywords)
+                if (k.value) expr_(*k.value);
+        },
+        [&](const Expr& n){ expr_(*n.value); },
+        [&](const Return& n){ if (n.value) expr_(**n.value); },
+        [&](const Assign& n){ if (n.value) expr_(*n.value);
+                              for (const expr& t : n.targets) expr_(t); },
+        [&](const AugAssign& n){ if (n.value) expr_(*n.value);
+                                 if (n.target) expr_(*n.target); },
+        [&](const AnnAssign& n){ if (n.value) expr_(**n.value);
+                                 expr_(*n.target);
+                                 expr_(*n.annotation); },
+        [&](const If& n){ if (n.test) expr_(*n.test);
+                          for (const stmt& y : n.body) stmt_(y);
+                          for (const stmt& y : n.orelse) stmt_(y); },
+        [&](const While& n){ if (n.test) expr_(*n.test);
+                             for (const stmt& y : n.body) stmt_(y);
+                             for (const stmt& y : n.orelse) stmt_(y); },
+        [&](const For& n){ if (n.iter) expr_(*n.iter);
+                           if (n.target) expr_(*n.target);
+                           for (const stmt& y : n.body) stmt_(y);
+                           for (const stmt& y : n.orelse) stmt_(y); },
+        [&](const AsyncFor& n){ if (n.iter) expr_(*n.iter);
+                                if (n.target) expr_(*n.target);
+                                for (const stmt& y : n.body) stmt_(y);
+                                for (const stmt& y : n.orelse) stmt_(y); },
+        [&](const With& n){ for (const withitem& w : n.items) {
+                                expr_(*w.context_expr);
+                                if (w.optional_vars) expr_(**w.optional_vars);
+                            }
+                            for (const stmt& y : n.body) stmt_(y); },
+        [&](const AsyncWith& n){ for (const withitem& w : n.items) {
+                                     expr_(*w.context_expr);
+                                     if (w.optional_vars) expr_(**w.optional_vars);
+                                 }
+                                 for (const stmt& y : n.body) stmt_(y); },
+        [&](const Try& n){ for (const stmt& y : n.body) stmt_(y);
+                           for (const stmt& y : n.orelse) stmt_(y);
+                           for (const stmt& y : n.finalbody) stmt_(y);
+                           for (const excepthandler& h : n.handlers) {
+                               const ExceptHandler& eh = std::get<ExceptHandler>(h.v);
+                               if (eh.type) expr_(**eh.type);
+                               for (const stmt& y : eh.body) stmt_(y);
+                           } },
+        [&](const TryStar& n){ for (const stmt& y : n.body) stmt_(y);
+                               for (const stmt& y : n.orelse) stmt_(y);
+                               for (const stmt& y : n.finalbody) stmt_(y);
+                               for (const excepthandler& h : n.handlers) {
+                                   const ExceptHandler& eh = std::get<ExceptHandler>(h.v);
+                                   if (eh.type) expr_(**eh.type);
+                                   for (const stmt& y : eh.body) stmt_(y);
+                               } },
+        [&](const Match& n){ expr_(*n.subject);
+                             for (const match_case& c : n.cases) {
+                                 if (c.guard) expr_(**c.guard);
+                                 for (const stmt& y : c.body) stmt_(y);
+                             } },
+        [&](const Raise& n){ if (n.exc) expr_(**n.exc);
+                             if (n.cause) expr_(**n.cause); },
+        [&](const Assert& n){ expr_(*n.test);
+                              if (n.msg) expr_(**n.msg); },
+        [&](const Delete& n){ for (const expr& t : n.targets) expr_(t); },
+        [&](const TypeAlias& n){ expr_(*n.value); },
+        [&](const Import&){}, [&](const ImportFrom&){}, [&](const Global&){},
+        [&](const Nonlocal&){}, [&](const Pass&){}, [&](const Break&){},
+        [&](const Continue&){},
+    }, s.v);
+}
+}  // namespace
+
 // The candidate set for one function body. A named parameter stays: the
 // argument object remains in the frame slot, and IntLoad fails closed when
 // that object is not an exact i64. *args and **kwargs are not ints. The
 // full slot list, stars included, is still what function_locals sees.
+//
+// P2h-ii 2(a): a parameter forced to double by a direct float operand (the
+// B1 rule above) is NOT an int candidate -- it becomes a float candidate
+// instead, which is what gives a direct-eligible function its 'd' spec.
 //
 // Iterated to a fixpoint because candidacy is mutually recursive -- `a = b + 1`
 // is only int if b is -- and because dropping a name can invalidate a binding
@@ -962,6 +1176,16 @@ std::set<std::string> int_locals(const std::vector<std::string>& params,
         std::set<std::string> reads = all_reads(body);
         for (const char* n : {"locals", "vars", "eval", "exec", "dir"})
             if (reads.count(n)) return {};
+    }
+    // P2h-ii 2(a): a param forced to double by a direct float operand (B1)
+    // leaves the int set BEFORE the fixpoint, so it never regains candidacy
+    // and float_locals -- which erases exactly this set -- keeps it as a
+    // float candidate. Erasure only ever removes; the float side stays
+    // fail-closed for every other param shape.
+    {
+        ForcedFloatParams ffp{params};
+        for (const stmt& s : body) ffp.stmt_(s);
+        for (const std::string& n : ffp.out) c.cand.erase(n);
     }
     do { c.changed = false; c.block(body); } while (c.changed);
     return c.cand;

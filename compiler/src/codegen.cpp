@@ -3017,6 +3017,12 @@ private:
         switch (in.op) {
             case Op::F64Const: case Op::I64Const: case Op::IntConst:
             case Op::ConstNull: case Op::IntCmp: case Op::IntLoad:
+            // P2h-ii 2(d): a 'd' param's FloatLoad. The direct prologue seeds
+            // every param slot state-1 and no whitelisted op stores a slot, so
+            // the state machine's fast path is provably the whole story -- the
+            // direct body emits the unconditional .v load (IntLoad's precedent).
+            // The pre-check in emit_direct_function keeps this to PARAM slots.
+            case Op::FloatLoad:
             case Op::FloatFromI64: case Op::FloatAdd: case Op::FloatSub:
             case Op::FloatMul: case Op::FloatNeg: case Op::FloatDiv:
             case Op::IntAddOvf: case Op::IntSubOvf: case Op::IntMulOvf:
@@ -3069,6 +3075,7 @@ private:
                 real(t->target_else);
                 break;
             case Op::IntLoad:
+            case Op::FloatLoad:
             case Op::FloatDiv:
             case Op::IntNegOvf:
                 real(t->target);
@@ -3166,6 +3173,31 @@ private:
         if (!saw_ret) return;
         for (std::size_t i = 0; i < f.params.size(); ++i)
             if (local_slot(f, f.params[i]) < 0) return;
+
+        // P2h-ii 2(d) pre-check: every FloatLoad the direct body could emit
+        // must reference a PARAM slot -- the prologue only allocas and seeds
+        // param slots, and a direct-eligible body reads only params
+        // (direct_expr), so this can never fire in practice. It is an
+        // explicit refusal (I1a) rather than a dangling reference to an
+        // unallocated %fslot if the shape ever changes.
+        {
+            std::vector<char> param_slot(f.locals.size(), 0);
+            for (const std::string& p : f.params) {
+                int s = local_slot(f, p);
+                if (s >= 0) param_slot[(std::size_t)s] = 1;
+            }
+            for (std::size_t b = 0; b < nblk; ++b) {
+                if (!reach[b]) continue;
+                for (const ir::Instr& in : f.blocks[b].instrs) {
+                    if (in.quiet_loc) continue;
+                    if (in.op != ir::Op::FloatLoad) continue;
+                    if (!in.has_imm || in.imm < 0
+                        || (std::size_t)in.imm >= param_slot.size()
+                        || !param_slot[(std::size_t)in.imm])
+                        return;
+                }
+            }
+        }
 
         auto edge = [&](std::uint32_t dst) {
             if (dst < nblk && reach[dst])
@@ -3279,6 +3311,19 @@ private:
                     case Op::IntLoad:
                         o_ << "  " << v(*in.result) << " = load i64, ptr "
                            << islot((std::uint32_t)in.imm) << ".v\n";
+                        o_ << "  br label %" << edge(in.target) << "\n";
+                        closed = true;
+                        break;
+                    case Op::FloatLoad:
+                        // P2h-ii 2(d): mirrors IntLoad. The 'd' prologue
+                        // seeded this slot state-1 with the incoming double,
+                        // and no direct-whitelisted op stores a slot, so .s
+                        // is provably 1 and the state machine collapses to
+                        // the unconditional .v load. The else edge (state
+                        // miss) is dead here by the same proof and is not
+                        // emitted -- direct_succs drops it from the CFG.
+                        o_ << "  " << v(*in.result) << " = load double, ptr "
+                           << fslot((std::uint32_t)in.imm) << ".v\n";
                         o_ << "  br label %" << edge(in.target) << "\n";
                         closed = true;
                         break;

@@ -219,3 +219,173 @@ Gate-1 frameless win. This is a DESIGN DECISION POINT for the coordinator:
 I did NOT unilaterally extend Gate 1 (out of work item 1's specified scope + the
 int/float conflict is a design call). Proceeding to work item 2 (the ticket's core,
 independent of work item 1 per the ticket).
+
+COORDINATOR DECISION (received): ROUTE C for work item 1 — do not pursue, do NOT
+extend Gate 1. The augassign shape stays generic (fail-closed refusal, DONE WHEN 1).
+Patch + wi1 binary kept in /tmp/opencode/p2h-ii/ for the record.
+
+### B5. Work item 2 design (the atomic route-B landing)
+
+Mechanism map (all verified by reading):
+
+- The float-capable `.direct` is emitted by CODEGEN `emit_direct_function`
+  (codegen.cpp:3104) re-emitting the FRAMED IR blocks, NOT by a separate builder
+  (build_int_direct/C15 is the int-only IntRecur mechanism; it bails on any param
+  not in int_locals_, lower.cpp:3512). `direct_params_of` (lower.cpp:3475) only
+  produces the spec string; codegen.cpp:409 emits `.direct` when
+  `float_direct && !is_main`. So the framed body's IR (FloatLoad/IntLoad/phi
+  machinery) IS the direct body's source — admitting FloatLoad in codegen is the
+  whole of 2(d).
+- Framed body of a float-candidate param: `emit_fval` Name+float_locals →
+  `emit_float_load_val` (lower.cpp:5370) → Op::FloatLoad{imm=slot, target=okb,
+  target_else=bad} + ok/dbl/obj phi triple. Param slot seeded by the fparam.float
+  block (lower.cpp:2864-2912, FloatUnbox → state 1/2) — EXISTS TODAY for any
+  float-candidate param (P2b), sound for any argument (state byte fails closed).
+- Direct body param seeding: codegen.cpp:3183-3197 already seeds 'd' params
+  (`%fslot<slot>.v = %a<i>`, .s=1, .b=null) — the 'd' prologue half-exists.
+- IntLoad precedent in the direct body (codegen.cpp:3279): unconditional
+  `load .v; br edge(target)`, no state guard. Proof .s==1 for the whole direct
+  body: prologue seeds every param state-1 and NO direct_loud_ok op stores a slot
+  (the whitelist is consts/loads/float+int ops/cmp/br/phi/ret/decref/gil_acquire).
+  FloatLoad mirrors it exactly (B0 decision).
+- direct_succs (codegen.cpp:3055): IntLoad adds only real(target) — the else edge
+  is framed reentry, never another unboxed block. FloatLoad mirrors (else edge is
+  dead: .s provably 1). direct_tail needs NO change (FloatLoad's br is the block's
+  last loud instr → tail "dbb<bi>" default, same as IntLoad).
+- dbail box-at-reconstruction (codegen.cpp:3411-3423): 'd' → PyFloat_FromDouble(%a<i>),
+  'i' → PyLong_FromLongLong. For a live-double arg (FloatLoad from a float slot)
+  the reconstruction boxes the SAME double the slot held — value-identical object,
+  the existing 'd' design (B2 verified this is the sound surface). Int args never
+  reach .direct (2(c) refuses them), so the B2 divergence class stays closed.
+- Callsite protocol (emit_call_float_direct, codegen.cpp:3513): float_quiet gate →
+  .direct(args) → status 1/0/-1; quiet-refusal boxes the direct args (PyFloat_FromDouble
+  for Float64-typed args, 3616-3626) → float_enter → .f64 framed re-run. A
+  Float64-typed CallFloat arg is boxed as a float on every framed edge — exactly
+  what a live-double arg needs.
+
+**2(a) rule placement — scope.cpp int_locals, NOT float_locals.** The two sets are
+kept disjoint by scope.cpp:1215 (`for ints: cand.erase`), int_locals runs FIRST
+(lower.cpp:2717→2723), and direct_params_of checks int_locals_ before float_locals_.
+So a B1 param must leave the INT set for it to enter the float set: one rule, in
+IntCandidates' input. Implementation: a use-site scan over the function's own body
+(collects params that are a direct operand of `/`, or of + − * whose other operand
+is a ConstFloat — the exact B1 rule), erasing those names from int cand BEFORE the
+fixpoint (scope.cpp int_locals, before the fixpoint at 966). The scan does NOT
+enter nested FunctionDef/AsyncFunctionDef/ClassDef/Lambda/comprehension bodies: a
+param read there is a cell and already erased from both sets (scope.cpp:956/1213),
+and a shadowing nested param belongs to that scope's own analysis. Nested-def
+decorators/annotations/defaults ARE visited (evaluated in the enclosing scope).
+float_locals then needs NO change: the B1 param is no longer in `ints`, is never
+bound (the Collector only drops on BIND), so it survives as a float candidate.
+Ambiguous / int-flow / bound-to-non-float params stay int or plain-object (fail
+closed, I1a).
+
+Corpus prediction (to verify, not assume): raiser v `1.0/v` → 'd'; helper v
+`v*1.0000001` → 'd'; scale j `0.5*(j+1.0)` → 'd'; mix i `1.0+i` → 'd'; wide i
+`i/3` → 'd'; q j `(i+j)/j` → j is a DIRECT right operand of `/` → 'd', spec
+"ii"→"id" (MIXED spec — i stays int inside i+j); mat i,j `1.0/((i+j)*...)` →
+NEITHER is a direct float operand (both inside int subexprs) → UNCHANGED "ii"
+(B1 note's "mat 1.0/j" shorthand was wrong about the real mat shape — recorded
+here; note-internal correction, NOT a sixth premise correction); prod/nest →
+unchanged; f y → check shape.
+
+**2(b)** direct_params_of: `else if (float_locals_.count(p)) *spec += 'd';`
+retiring the P2b deferral comment (3487-3495). Never "no spec": a param in
+NEITHER set still returns false (fail closed) — pre-existing shape, not a
+regression introduced here.
+
+**2(c) callsite — split emission, fail closed.** direct_arg stays const; the
+live-double case is detected in emit_float_call: a 'd' arg that is a Name in
+locals_ ∩ float_locals_ ∖ cells_ is "load-eligible" (else use_direct=false,
+boxed — unchanged). When any arg is load-eligible AND use_direct: emit a
+FloatLoad chain (one per load arg; target=next hit block, target_else=miss
+block, landing pad like emit_float_load_val). HIT path = the direct machinery
+(existing code shape, args = const-f64 / const-i64 / loaded doubles). MISS
+path(s) = the FULL boxed machinery (lower_expr every arg, CallFloat "",
+FloatHeld/FloatUnbox) — the whole call stays boxed on a miss, never sitofp (B2:
+an int arg reconstructed as float diverges on f_locals/traceback). One shared
+done block; the out FVal triple is a (3+3k)-way phi over hit+miss branches.
+Each machinery instance is a copy of the existing linear emission
+(callee lower_expr'd per instance, mark_owned/drop_args/forget pattern
+identical), so paths (a) boxed-only and (b) direct-only stay untouched code —
+zero regression risk for today's shapes. k=1 for every corpus target.
+
+**2(d)** codegen: (1) direct_loud_ok += Op::FloatLoad; (2) direct_succs +=
+FloatLoad → real(target) only; (3) emit_direct_function switch += FloatLoad case
+mirroring IntLoad (`load double, ptr fslot(imm).v; br edge(target); closed`);
+(4) PRE-CHECK in emit_direct_function: every FloatLoad in a reachable block must
+reference a PARAM slot (the prologue only allocas/seeds param slots) — else
+return (no .direct). Without it a hypothetical non-param FloatLoad would emit a
+reference to an unallocated %fslot (LLVM verifier error, fail-closed but ugly);
+the pre-check makes the refusal explicit. direct-eligible bodies only read params
+(direct_expr), so this can never fire in practice — it is insurance, I1a.
+
+**Measurement plan (B2 trade, the key new data).** v_assignint (int-arg assign,
+frameless 1.499× today via helper 'i'+live-i64): after helper goes 'd', the int
+arg i is not load-eligible (int local, not float local) → direct_arg 'd' fails →
+boxed. Measure framed-vs-frameless instr. v_assignfloat (float-arg assign, framed
+0.44× today): x is a float local → load-eligible → FloatLoad hit → .direct
+frameless. Measure frameless gain vs the s_float 811.6 instr/iter / ~1.6× target.
+Canaries s_callint/s_call/s_callmix (augassign — stay generic per route C, but
+helper's typing changes their framed helper body → measure for regression).
+s_float BAR. nbody. Corpus sweep: .direct signatures base-vs-new (ground truth
+for spec survival: `define double @pyfN_<fn>.direct(...)` per-arg types) +
+PYC_DUMP_INTLOCALS base-vs-new (every param typing diff must be a B1-intended
+change). The PYC_P2H_PARAMS instrumentation is NOT in this base (it was a
+temporary p2h-i patch); the .ll signature + dump comparison replaces it.
+
+## B6 — work item 2 IMPLEMENTED + verified (the atomic 2a–2d change)
+
+Landed as ONE commit (scope.cpp typing is worthless without the 'd' machinery
+and regresses the call canaries if split — the coupling the ticket forbids).
+
+**Code.** scope.cpp: `ForcedFloatParams` exhaustive stmt/expr walker (B1 rule),
+run inside `int_locals` BEFORE the fixpoint so a B1 param leaves the int set and
+never regains candidacy; float_locals needs no change (it erases exactly this
+set). lower.cpp `direct_params_of`: `else if (float_locals_.count(p)) *spec +=
+'d';` retires the P2b deferral. lower.cpp `emit_float_call`: the load-eligible
+split (FloatLoad chain on hit → direct machinery; miss → FULL boxed machinery,
+never sitofp; paths (a)/(b) byte-untouched). codegen.cpp: Op::FloatLoad admitted
+in direct_loud_ok + direct_succs (real(target) only) + emit_direct_function
+(mirrors IntLoad's unconditional `.v` load), plus the param-slot pre-check.
+
+**One real bug found + fixed (LLVM domination).** First build of the split
+failed to assemble v_assignfloat: `Instruction does not dominate all uses!
+%vN = load ptr, ptr %fcall.obj / pyc_rt_decref(ptr %vN)`. Cause: `owned_` is a
+flat bag; `emit_decref` does NOT remove from it (only `forget`/`release` do).
+Each machinery instance's `held2` (a FloatHeld = load of the shared
+`%fcall.obj`) was `mark_owned`'d in its `elseb2` and only `forget`'d at the
+shared `done` block — so the NEXT instance's `make_landing_pad` (which snapshots
+`owned_` at build time, lower.cpp:707) emitted a decref of held2's load from a
+pad the defining `elseb2` block does not dominate. The single-call path never
+builds a pad in that window; the per-instance split does. Fix: `forget(held2)`
+at the END of each machinery instance (the `done` phi takes the ubad2 reference
+by SSA, so the bag entry is dead there); the `p_held` vector + done-loop became
+dead and were removed. No failure path can skip the in-instance forget (every
+`return false` is before `mark_owned(held2)`).
+
+**Verification (all measured, I9).**
+- 6 canaries vs fresh sysroot oracle: v_assignfloat, v_assignint, s_callint,
+  s_call, s_callmix, s_float — ALL MATCH.
+- `.direct` signatures (base-vs-new, 1175 corpus+canary files): **0 status
+  diffs** (no new failures), **10 sig diffs — every one an i64→double B1 param**:
+  raiser×2, helper×3 (s_callint/s_call/s_callmix), scale, mix, wide, q (→"id":
+  i stays int via i+j, j is the direct `/` operand), w011 f (y+0.5), and
+  float_call_frame/float_call_loop mat (`1.0 / j`, a DIFFERENT mat shape from
+  float_call_mat.py's). prod/nest/float_call_mat.mat stay "ii" (params inside
+  int subexprs) — confirms the B1 rule is shape-driven, not name-driven.
+- Non-B1 int-direct bodies (prod, nest): instructions + `%v` operands
+  literal-identical base-vs-new; only the module-wide `%t`/block-label counter
+  shifted (q/wide/mix now emit float code earlier in the module). Semantically
+  neutral renumbering.
+- `make -C verify fast`: **919/919, pass rate 100.00%** (917 byte-identical;
+  2 STDERR_DIFFERS are volatile harness_tmpdir/heap_address, collapsed
+  identically both sides).
+- I2: obs_* suite (obs_locals/tracer/getframe/traceback/unbound) **5/5
+  byte-identical** vs fresh oracle; mon_events **total 40** (40v38 C_RETURN
+  delta NOT grown), full event stream byte-identical to the prior pyc baseline.
+
+B1 typing spot-check via PYC_DUMP_INTLOCALS (`*` = set member; intlocals
+prints every own_local, floatlocals prints set members): helper v→float, q
+i=int*/j=float, wide/mix/scale/raiser→float, mat/prod/nest i,j=int*. Matches
+the B5 predictions exactly.
