@@ -432,3 +432,81 @@ construction. The PoC VALIDATES existing machinery rather than adding any.
 **No new fire_monitor replay need** (support.cpp is the coordinator's lock):
 the event stream is byte-identical (42 events, same set), so no replay gap was
 exposed. Reported: none.
+
+## B8 — work item 4: reconstruction-cost + B2-trade measurement (instructions PRIMARY)
+
+**Method.** min-of-3 `perf stat -e instructions -x ,` per binary, -O2, env
+scrubbed (`env -u LD_LIBRARY_PATH -u PYTHONPATH`). Instructions are the PRIMARY
+metric (layout-invariant, deterministic per binary; the L1i cliff moves
+wall/cycles, not instructions — recorded, not chased). Both B2 probes run
+`for _ in range(6): r += hot(2.0)`, so a given N makes 6·N raiser calls;
+per-raiser-call = d(instr)/dN ÷ 6. This ÷6 matches P2h-i A5's quoted
+"instr/raiser-call" (their raw ladder increments were 6547/50278 = 6×1091 /
+6×8380; measure_out.txt confirms). Base = `/tmp/opencode/p2h-ii/ab/pyc_base`
+(md5 ec80642…); new = work-item-2 `./compiler/tools/pyc`.
+
+**B2 trade (the key new data; -O2, min-of-3).**
+
+| probe | base instr | new instr | delta |
+|---|---|---|---|
+| v_assignint  (`s = s + helper(i)`, INT arg)  | 1,400,645,482 | 3,782,902,867 | **+170.08%** |
+| v_assignfloat(`s = s + helper(x)`, FLOAT arg)| 3,631,848,769 | 1,373,151,467 | **-62.19%** |
+
+Internally consistent: frameless ≈ 1.4e9 (v_assignint base, v_assignfloat new),
+boxed/framed ≈ 3.6-3.8e9 (v_assignfloat base, v_assignint new). The trade is
+exactly the B2 mechanism — helper v→'d' (B1: `v * 1.0000001`, const-float other
+operand) makes the INT-arg call lose its frameless .direct(i64) (direct_arg 'd'
+never sitofps an int → boxed, +170%) and the FLOAT-arg call gain frameless
+(float local is load-eligible via 2(c) → FloatLoad hit → .direct(double),
+-62%). v_assignint's regression is the REPORTED consequence the ticket predicted.
+
+**Reconstruction cost (float-arg N-ladder vs the int-arg tax).** New probe
+poc_floatarg_{raise,noraise}.py: `raiser(0.0)` / `raiser(1.0)` (FLOAT consts →
+frameless .direct(double); the div-by-zero fires INSIDE the frameless body →
+dbail → pyc_rt_float_reenter → framed re-run → raise). Both frameless (3
+callsites + reenter path in IR), both oracle-matched.
+
+| per-raiser-call | int-arg (P2h-i A5) | float-arg (new) | delta |
+|---|---|---|---|
+| frameless steady | 1091 | **1076** | -1.4% |
+| dbail→reenter→framed→exc | 8380 | **8393** | +0.2% |
+| reconstruction tax (raise−frameless) | 7289 | **7317** | +0.4% |
+
+The reconstruction cost is ARG-TYPE-INDEPENDENT (within ~1.4%): the
+dbail→reenter→framed→exception machinery (~8.4k instr/raise) dominates and the
+arg-boxing difference (PyFloat_FromDouble vs PyLong_FromLongLong) is noise.
+Float-arg frameless (~1076/call) is the same order as the s_float BAR
+(811.6 instr/iter) — the shapes differ (v_assignfloat carries a loop body), but
+the frameless float-arg path now sits in s_float's ballpark vs the framed
+0.44×-wall it replaced.
+
+**Canary regression + BAR (-O2, min-of-3).**
+
+| canary | base | new | delta | shape |
+|---|---|---|---|---|
+| s_callint  | 3,322,752,431 | 3,575,775,458 | **+7.61%** | augassign, INT arg |
+| s_call     | 3,443,593,786 | 3,077,623,993 | **-10.63%** | augassign, FLOAT arg |
+| s_callmix  | 3,809,475,854 | 3,752,953,637 | **-1.48%** | augassign, mixed |
+| s_float    | 9,208,088,757 | 9,207,929,394 | **-0.00%** | BAR |
+| nbody 500k | 30,328,882,647| 30,329,528,764| **+0.00%** | control |
+
+All three augassign canaries keep the GENERIC call path (route C): s_callint's
+IR is byte-identical in call mechanism base-vs-new (7 generic `pyc_rt_call`,
+0 frameless — helper.direct exists but augassign never calls it). The mixed
+result tracks the B2 trade inside the augassign shapes: s_callint (int arg)
+regresses, s_call (float arg) gains, s_callmix (half int / half float) nets a
+small gain. Mechanism (IR diff): helper v→'d' switches helper's body from int
+param handling (`PyLong_FromLongLong`) to float param handling
+(`PyFloat_FromDouble` + `pyc_rt_gil_ensure`) — the per-call cost an int-arg
+caller now pays through the framed body.
+
+**GATE TENSION (report to coordinator).** s_callint regresses +7.61%, beyond
+variance, on the PRIMARY metric. s_callint's own header contract: int-arg
+callers "must not regress"; the ticket gate (DONE WHEN 5): "no canary regresses
+on the PRIMARY metric." This is NOT an unexpected regression — the ticket
+explicitly anticipated it ("helper's typing changes their framed helper body →
+measure for regression") and it is the same B2 trade the ticket accepts for
+v_assignint (+170%, "a reported consequence"). Route B's bet is exactly this:
+float-arg callers gain frameless, int-arg callers pay. s_call/s_callmix improve.
+Flagged, not fixed: avoiding it would mean renegotiating the decided B1 rule or
+route B (both locked). s_float BAR holds (-0.00%), nbody holds (+0.00%).
