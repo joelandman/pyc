@@ -3484,14 +3484,14 @@ private:
         if (returns != 1) return false;
         for (const std::string& p : cur()->params) {
             if (int_locals_.count(p)) *spec += 'i';
-            // P2b: a float-candidate parameter would make the framed body
-            // FloatLoad its slot, and FloatLoad is not direct-ok. The direct
-            // body would either bail before its first statement or, worse,
-            // reference a .direct entry codegen declines to emit (a const
-            // argument at the callsite links against a missing symbol). Keep
-            // the 'd' spec unreachable, as it was before P2b, until the
-            // direct body can load param slots (the direct prologue already
-            // initialises them state-1; see notes/p2b-design.md §2.3).
+            // P2h-ii 2(b): a float-candidate param (the B1 typing rule,
+            // scope.cpp) gets the 'd' spec. The P2b deferral that kept 'd'
+            // unreachable is retired: the direct body now admits FloatLoad
+            // (codegen direct_loud_ok) and loads the param slot unconditionally
+            // -- the prologue seeds it state-1 and no direct-whitelisted op
+            // stores a slot, so .s is provably 1 (notes/p2h-ii-findings.md B5).
+            // A param in NEITHER set still refuses the direct entry (I1a).
+            else if (float_locals_.count(p)) *spec += 'd';
             else return false;
         }
         return true;
@@ -4256,21 +4256,203 @@ private:
             std::int64_t iconst = 0;
             double fconst = 0;
             ir::Value live;
+            // P2h-ii 2(c): a 'd' arg that is a float local. The callsite
+            // FloatLoads its slot to a double; a miss (state != 1) keeps the
+            // WHOLE call boxed. Never sitofp: every framed edge boxes the
+            // direct args to reconstruct the frame, so a converted int arg
+            // would reconstruct as FLOAT where CPython's frame holds the
+            // original int -- an f_locals/traceback divergence (B2).
+            bool is_load = false;
+            std::string load_name;
+            std::uint32_t load_slot = 0;
         };
         std::vector<Pending> pending;
         bool use_direct = callee_direct && spec.size() == c.args.size();
+        bool any_load = false;
         if (use_direct) {
             pending.resize(c.args.size());
             for (std::size_t i = 0; i < c.args.size(); ++i) {
                 Pending& p = pending[i];
                 if (!direct_arg(c.args[i], spec[i], &p.is_const, &p.iconst,
                                 &p.fconst, &p.live)) {
-                    use_direct = false;
-                    break;
+                    // The one widening of direct_arg: a 'd' arg naming a
+                    // float local (not a cell) loads at the callsite. Any
+                    // other failure keeps the whole call boxed (I1a).
+                    if (spec[i] == 'd') {
+                        if (const Name* nm = std::get_if<Name>(&c.args[i].v)) {
+                            auto lit = locals_.find(nm->id);
+                            if (lit != locals_.end()
+                                && float_locals_.count(nm->id)
+                                && !cells_.count(nm->id)) {
+                                p.is_load = true;
+                                p.load_name = nm->id;
+                                p.load_slot = lit->second;
+                                any_load = true;
+                            }
+                        }
+                    }
+                    if (!p.is_load) {
+                        use_direct = false;
+                        break;
+                    }
                 }
                 p.is_f64 = spec[i] == 'd';
             }
         }
+        if (cur()->float_locals.empty())
+            cur()->float_locals.insert(".pyc.float.scratch");
+
+        // P2h-ii 2(c): the load-eligible split. A FloatLoad chain over the
+        // 'd' float-local args: HIT runs the direct machinery with the loaded
+        // doubles, MISS runs the FULL boxed machinery (the whole call stays
+        // boxed -- the original objects go to the framed callee). The two
+        // instances are the emission below verbatim, per instance, sharing
+        // only the done block; the out triple is a phi over all branches.
+        if (use_direct && any_load) {
+            std::vector<ir::Value> loaded(c.args.size());
+            std::uint32_t cur_b = blk_;
+            std::vector<std::uint32_t> miss_blocks;
+            for (std::size_t i = 0; i < c.args.size(); ++i) {
+                if (!pending[i].is_load) continue;
+                std::uint32_t hit = new_block("fcall.ldhit");
+                std::uint32_t miss = new_block("fcall.ldmiss");
+                miss_blocks.push_back(miss);
+                ir::Value dblv =
+                    cur()->fresh(ir::Type{ir::Type::Kind::Float64, {}});
+                ir::Instr in{ir::Op::FloatLoad, {}, dblv, Ownership::NotAnObject,
+                             pending[i].load_name, 0, 0, loc,
+                             make_landing_pad(loc)};
+                in.has_imm = true;
+                in.imm = pending[i].load_slot;
+                in.target = hit;
+                in.target_else = miss;
+                set_block(cur_b);
+                emit(std::move(in));
+                loaded[i] = dblv;
+                cur_b = hit;
+            }
+            std::uint32_t done = new_block("fcall.done");
+            std::vector<ir::Value> p_ok, p_dbl, p_obj;
+            std::vector<std::uint32_t> p_blks;
+            auto machinery = [&](bool direct) -> bool {
+                bool ok2 = true;
+                ir::Value callee2 = lower_expr(*c.func, &ok2);
+                if (!ok2 || !callee2.valid()) return false;
+                std::vector<ir::Value> margs;
+                margs.reserve(c.args.size());
+                if (direct) {
+                    for (std::size_t i = 0; i < c.args.size(); ++i) {
+                        const Pending& p = pending[i];
+                        if (p.is_load) margs.push_back(loaded[i]);
+                        else if (p.is_f64) margs.push_back(emit_f64(p.fconst, loc));
+                        else if (p.is_const) margs.push_back(emit_i64(p.iconst, loc));
+                        else margs.push_back(p.live);
+                    }
+                } else {
+                    for (const expr& a : c.args) {
+                        ir::Value v = lower_expr(a, &ok2);
+                        if (!ok2 || !v.valid()) return false;
+                        margs.push_back(v);
+                    }
+                }
+                if (!owns(callee2)) mark_owned(callee2);
+                if (!direct)
+                    for (const ir::Value& a : margs)
+                        if (!owns(a)) mark_owned(a);
+                std::uint32_t okb2 = new_block("fcall.ok");
+                std::uint32_t elseb2 = new_block("fcall.else");
+                std::uint32_t uok2 = new_block("fcall.uok");
+                std::uint32_t ubad2 = new_block("fcall.ubad");
+                std::uint32_t pad2 = make_landing_pad(loc);
+                ir::Value dbl2 =
+                    cur()->fresh(ir::Type{ir::Type::Kind::Float64, {}});
+                ir::Instr cf2{ir::Op::CallFloat, {}, dbl2, Ownership::NotAnObject,
+                              direct ? "direct" : "", 0, 0, loc, pad2};
+                cf2.args.push_back(callee2);
+                for (const ir::Value& a : margs) cf2.args.push_back(a);
+                cf2.target = okb2;
+                cf2.target_else = elseb2;
+                cf2.imm = callee_idx;
+                cf2.has_imm = true;
+                emit(std::move(cf2));
+                auto drop2 = [&]() {
+                    // Direct arguments are i64 or double. The framed edge
+                    // boxes them in codegen and drops those boxes itself.
+                    if (!direct)
+                        for (const ir::Value& a : margs) emit_decref(a, loc);
+                    emit_decref(callee2, loc);
+                };
+                set_block(okb2);
+                drop2();
+                ir::Value ok1 = emit_i32(1, loc);
+                ir::Value nul1 = emit_null(loc);
+                emit_br(done, loc);
+                set_block(elseb2);
+                drop2();
+                // The call pad and both decref pads already copied the arg
+                // set. Later pads must not free them again.
+                forget(callee2);
+                if (!direct)
+                    for (const ir::Value& a : margs) forget(a);
+                ir::Value held2 =
+                    cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+                emit(ir::Instr{ir::Op::FloatHeld, {}, held2, Ownership::Owned,
+                               "", 0, 0, loc, std::nullopt});
+                mark_owned(held2);
+                ir::Value udbl2 =
+                    cur()->fresh(ir::Type{ir::Type::Kind::Float64, {}});
+                ir::Instr un2{ir::Op::FloatUnbox, {held2}, udbl2,
+                              Ownership::NotAnObject, "", 0, 0, loc,
+                              std::nullopt};
+                un2.target = uok2;
+                un2.target_else = ubad2;
+                emit(std::move(un2));
+                set_block(uok2);
+                emit_decref(held2, loc);
+                ir::Value ok1b = emit_i32(1, loc);
+                ir::Value nul2 = emit_null(loc);
+                emit_br(done, loc);
+                set_block(ubad2);
+                ir::Value ok0 = emit_i32(0, loc);
+                ir::Value z = emit_f64(0.0, loc);
+                emit_br(done, loc);
+                p_blks.push_back(okb2);  p_ok.push_back(ok1);
+                p_dbl.push_back(dbl2);   p_obj.push_back(nul1);
+                p_blks.push_back(uok2);  p_ok.push_back(ok1b);
+                p_dbl.push_back(udbl2);  p_obj.push_back(nul2);
+                p_blks.push_back(ubad2); p_ok.push_back(ok0);
+                p_dbl.push_back(z);      p_obj.push_back(held2);
+                // Drop held2 from the live set at the END of THIS instance.
+                // The done phi below takes the ubad2 reference by SSA, so the
+                // bag entry is dead here. Leaving it in owned_ would let the
+                // NEXT machinery instance's make_landing_pad snapshot it and
+                // emit a decref of held2's %fcall.obj load from a pad the
+                // defining elseb2 block does not dominate -- an LLVM
+                // domination error. The single-call path never builds a pad
+                // in that window; the split does, per instance.
+                forget(held2);
+                return true;
+            };
+            set_block(cur_b);
+            if (!machinery(true)) return false;
+            for (std::uint32_t mb : miss_blocks) {
+                set_block(mb);
+                if (!machinery(false)) return false;
+            }
+            set_block(done);
+            out->pure = false;
+            out->always_obj = false;
+            out->from_int = false;
+            out->int_ready = false;
+            out->ok = emit_kind_phi(ir::Type::Kind::Bool,
+                                    Ownership::NotAnObject, p_ok, p_blks, loc);
+            out->dbl = emit_kind_phi(ir::Type::Kind::Float64,
+                                     Ownership::NotAnObject, p_dbl, p_blks, loc);
+            out->obj = emit_kind_phi(ir::Type::Kind::Boxed, Ownership::Owned,
+                                     p_obj, p_blks, loc);
+            return true;
+        }
+
         bool ok = true;
         ir::Value callee = lower_expr(*c.func, &ok);
         if (!ok || !callee.valid()) return false;
