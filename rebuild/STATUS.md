@@ -30,6 +30,58 @@ measurement + re-baseline): [NATIVE_PATH_FINDING.md](NATIVE_PATH_FINDING.md),
 [PERF_PLAN.md](PERF_PLAN.md). The re-baseline is P3 there; the table
 above stays the committed baseline until it lands.
 
+## 2026-12-28 — P2g integrated: call-boundary cut landed; the s_call regression is a proven L1i layout artifact
+
+Integrated on `devel` (`477fc70`, merge from `p2g`): **P2g**
+(PERF_PLAN §P2g) — the call-boundary decomposition and the first
+runtime cut past the compiler-side gate.
+
+- **Decomposition** (`notes/p2g-quantification.md`): every component
+  of the 3751.2/iter boundary attributed and verdicted. The three
+  pending symbols resolved — `_PyFrame_ClearExceptCode` is per-call
+  frame teardown via `pyc_rt_interp_leave` (the earlier "ceval-only"
+  read was a grep artifact), `GC_UnTrack` is `tuple_dealloc` of
+  slot_take's 2-tuple, `GetGlobals` is the global-load chain.
+  **Landed ~181/iter; report-side ~680/iter** (slot_take, boxed-`s`,
+  arg-box, loc ABI, global-load — the compiler-side needs P2f
+  named); **~1500/iter irreducible** without semantic change.
+- **The cut** (`support.cpp` +82): warmup-dispatch early exit +
+  trampoline fast path for the all-positional-bound shape.
+  Observation-sound (general path byte-identical; same frame
+  sequence, events, cleanups). s_callint ladder 3751.4 → 3570.2
+  instr/iter (**−4.8%**); canary cycles **−8.4%**, icache misses
+  down (478K→371K).
+- **The L1i cliff (the finding that matters beyond this ticket).**
+  The s_call canary regresses +15.9% cycles on the cut — but
+  instructions −4.0%. Coordinator verification: the agent's pad
+  binaries re-run show base 636M cycles / 392K misses, +16B pad
+  benign (654M / 415K), **+112B pad fatal (727M / 5.80M misses,
+  instructions flat)** — a pure layout shift on pristine source
+  reproduces the exact regression signature. L1i is 32K/8-way/64-set
+  (sysfs-verified) and the driver links `-flto=thin`, so lld
+  re-places ALL functions on any support.o change; three cut
+  formulations were tried, each sound, each tripping a different
+  binary. **The "no canary regresses" gate is unsatisfiable by ANY
+  support.cpp cut on this host.** The real cut re-verified
+  independently (bin_cut, not a stale intermediate): s_callint_n6
+  577.8M vs base 643.2M cycles (−10.2%), misses 353K vs 390K. On
+  the layout-invariant metric the cut wins on ALL THREE call shapes
+  (instructions −4.0 to −4.2%).
+- **Decision: accept the cut, artifact documented.** Holding would
+  park a real, sound win behind an open-ended layout study needed
+  anyway. Gates: obs suite **6/6 identical**, mon_events 40v38
+  unchanged (coordinator re-run with the cut runtime), s_float BAR
+  1.70×, nbody −0.12%, nqueens +0.11% (flat — nqueens' calls are a
+  small fraction of its placement work), verify fast 917/917.
+- **Follow-ups:** (1) **measurement-protocol fix** (P3 domain):
+  instruction count is the layout-invariant PRIMARY regression
+  metric for compiler/runtime changes on this host; cycles/wall are
+  secondary with the cliff caveat. (2) **layout-stability study**
+  (`-ffunction-sections`/placement policy) before the next runtime
+  ticket — P2h-i's frame.cpp edits shift the frame block directly
+  and will hit the same cliff. (3) The report-side ~680/iter feeds
+  P2h-i/P2h-ii scoping.
+
 ## 2026-12-28 — P2h integrated: lazy-frame PoC landed via the machinery-pre-existed branch; Gate 0 blocks the augassign canary
 
 Integrated on `devel` (`4a087b3`, ff from `p2h`): **P2h** (PERF_PLAN
