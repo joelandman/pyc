@@ -834,6 +834,112 @@ boundary). Compiler-side param typing (P2f, closed). The nqueens
 dispatch revisit (post-ticket coordinator/Architect decision).
 `verify/**` (P3).
 
+## P2h-i — Float-arg live-double `direct_arg` + float-arg traceback PoC + reconstruction cost
+
+**Layer:** A3/A4 + A2. **Ticket owner:** SWE-compiler.
+**Base:** `devel` @ `ff9cc9a` (post-P2g + protocol fix). **Date:**
+2026-12-28. **May edit:** `compiler/src/lower.cpp` (lock),
+`compiler/src/codegen.cpp` (lock), `compiler/src/rt/frame.cpp`
+(lock) — P2h's locks, now free.
+**May not edit:** `compiler/src/rt/support.cpp` (report — P2g's
+needs were landed; a new fire_monitor replay need goes to the
+coordinator as a report), `compiler/src/scope.cpp` (P2h-ii's
+domain — the augassign rule), `verify/**`, `rebuild/**`.
+
+**CONTRACT.** The route-B core of P2h's design (`notes/p2h-design.md`
+§5/§7/§8 — read FIRST): make the ASSIGN-form FLOAT-arg call frameless
+by completing the `.direct` machinery P2b deferred, prove the
+traceback reconstruction on a float-arg raiser, and measure the
+reconstruction cost. This is the remaining inlining win path: P2h
+measured the assign-form INT-arg shape already frameless (1.499×) and
+the FLOAT-arg shape framed at 0.44× — the live-double `direct_arg`
+is the gap. Full landing (augassign shape, closures, the dispatch
+interaction) is NOT this ticket (P2h-ii + a later ticket).
+
+**The problem (measured, P2h).** `notes/p2h-quantification.md` +
+`notes/p2h-design.md`: the assign-form float-arg call
+(`s = s + helper(x)`) is framed at 0.44×; the frameless `.direct`
+shape (s_float, 811.6 instr/iter, ~1.6×) is the target. The blocker
+(localized in the design): codegen ALREADY supports a `'d'` (double)
+`.direct` param (`emit_direct_function` seeds `%fslot` state-1,
+codegen.cpp:3179/3185-3196); only LOWERING declines to ask —
+`direct_params_of` keeps `'d'` unreachable (lower.cpp:3475/3487, the
+P2b deferral) and `direct_loud_ok` excludes `Op::FloatLoad`
+(codegen.cpp:3034), so a float-param body block is not direct-ok and
+`emit_direct_function` bails (codegen.cpp:3122). The `dbail` path is
+a SAFE fallback (boxes args, calls `pyc_rt_float_reenter` to
+reconstruct the frame). `direct_arg`'s live-double case (a float-local
+arg, lower.cpp:4227) carries a FloatLoad deopt that must route to the
+framed edge — "real work, not a one-liner" (the design).
+
+**Work items.**
+
+1. **Route-B core (default-on IF the sweep is clean, else gated —
+   refuse, I1a):**
+   - `direct_loud_ok`: admit `Op::FloatLoad` (codegen.cpp:3034).
+     GATE + SWEEP FIRST: it is a global predicate every direct body
+     consults — re-run the corpus with the gate on and confirm no
+     existing int-direct body changes (the design predicts none,
+     because no current direct body contains a FloatLoad block that
+     survives `direct_block_ok`; VERIFY, do not assume). If any
+     existing body changes, GATE the admission (default-off) and
+     report — do not ship a behavior change.
+   - `direct_params_of`: emit `'d'` for a float-candidate param
+     (lower.cpp:3475/3487), retiring the P2b deferral.
+   - `direct_arg`: add the live-double case (lower.cpp:4227) —
+     FloatLoad the arg slot as a double, deopt to the framed edge on
+     a miss.
+   - The predicate gates which callees qualify; everything else
+     keeps the existing call path (I1a refuse-not-diverge).
+2. **Float-arg traceback PoC (frame.cpp):** extend the route-C PoC
+   (`verify/corpus/language/direct_call_traceback.py` shape) to a
+   FLOAT-arg raiser: div-by-zero inside the frameless `.direct`
+   body → `dbail` → `pyc_rt_float_reenter` reconstructs the frame →
+   the framed body re-runs and raises. The raise-point frame
+   (`co_name`/line/`f_locals` at the raise) + mid-loop tracer arming
+   must be byte-identical to the oracle. Report any NEW
+   fire_monitor replay need (support.cpp — coordinator's lock).
+3. **Reconstruction-cost measurement:** fix the harness argv bug
+   (the P2h measurement passed the probe path as `N` — scratch
+   `d2.txt`) and measure the one-time reconstruction cost on the
+   PoC path (instr + wall, method quoted) + the steady-state gain on
+   the float-arg assign shape (target: approach s_float's 811.6
+   instr/iter / ~1.6× wall).
+4. **Gates per the NEW protocol** (PERF_PLAN §Measurement protocol,
+   2026-12-28): instruction counts (`pyc_instructions` from
+   `perf_canary.py`) are the PRIMARY regression metric — a
+   cycles/wall regression beyond variance needs a layout control
+   (pad/dead-code probe, `notes/p2g-cuts.md` §cliff) before
+   attribution. The L1i cliff WILL move wall/cycles on any
+   support/runtime change; do not chase it — record instructions.
+
+**INVARIANTS.** I1 (a wrong reconstruction or a bad deopt is a
+silent-wrong-answer surface — the PoC path byte-identical on every
+reachable observation; the dbail fallback is sound by construction),
+I2 (obs_* suite byte-identical; mon_events 40v38 not grown), I5, I6
+(`make -C verify fast` 917/917), I9, TRACING.md (mid-loop arming).
+
+**BANNED.** Opt-in divergence. Inlining recursive callees. Diverging
+when reconstruction is unimplemented (refuse — I1a). Fast-math.
+Touching support.cpp/scope.cpp (report). `verify/**` (report probe
+needs). Chasing the L1i cliff in wall/cycles (record instructions).
+
+**DONE WHEN.** (1) The route-B core lands (default-on if the sweep is
+clean, else gated with a written refuse); (2) the corpus sweep result
+is recorded (no existing int-direct body changes, or the gate + the
+report); (3) the float-arg traceback PoC is byte-identical to the
+oracle, including mid-loop arming; (4) the reconstruction cost + the
+steady-state gain are measured (method quoted, instructions primary);
+(5) the BAR holds (s_float ≥ 1.0×) and no canary regresses on the
+PRIMARY (instruction) metric beyond variance; (6) obs_* byte-identical;
+(7) `make -C verify fast` 917/917; (8) nbody does not regress;
+(9) a follow-up scope for the augassign shape (P2h-ii) + closures.
+
+**NOT YOURS.** The scope.cpp augassign rule (P2h-ii). support.cpp
+changes (report). Recursive shapes (P2g/nqueens via boundary). The
+nqueens dispatch revisit (post-ticket coordinator decision).
+`verify/**` (P3).
+
 ## P3 — Measurement infrastructure and re-baseline
 
 **Layer:** A5 (verify). **Ticket owner:** verification agent per
