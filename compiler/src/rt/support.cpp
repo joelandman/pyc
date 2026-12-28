@@ -1062,6 +1062,71 @@ PyObject* trampoline(PyObject* func, PyObject* const* args, Py_ssize_t npos,
                      "pyc callable lost its native implementation");
         return nullptr;
     }
+    // P2g fast path: every positional parameter bound from args, no
+    // keywords, no vararg/kwarg/kwonly/free slots. The general machinery
+    // below cannot fire on this shape: the qualname lookup feeds only
+    // error messages; the defaults/missing analysis finds every named
+    // param bound (npos == b->nargs); keyword binding has nothing to
+    // bind. What runs here is the SAME sequence the general path runs
+    // for this shape — interp_enter, TLS swap, the positional
+    // store_local bind, EnterRecursiveCall, profile_enter (PY_START),
+    // impl, profile_return (PY_RETURN), interp_leave — with the same
+    // frame, the same events, and the same cleanups on every failure
+    // (no-globals/no-code SystemError, interp_enter failure, recursion
+    // failure, monitoring failure). Skipping the general sections is
+    // instruction removal, not semantic change: every observation
+    // route (obs_* suite, TRACING probes, monitoring) sees identical
+    // state.
+    if (!kwargs && !kwnames && npos == b->nargs && b->vararg < 0 &&
+        b->kwarg < 0 && b->nkwonly == 0 && b->nfree == 0) {
+        PyObject* g = PyFunction_GET_GLOBALS(func);
+        if (!g) g = globals_dict();
+        auto* co = reinterpret_cast<PyCodeObject*>(PyFunction_GET_CODE(func));
+        if (!g || !co) {
+            PyErr_SetString(PyExc_SystemError,
+                            "pyc function has no code or globals");
+            return nullptr;
+        }
+        void* fr = pyc_rt_interp_enter(co, g, nullptr, func);
+        if (!fr) return nullptr;
+        PyObject* prev_tls = tls_frame_locals;
+        const char* const* prev_names = tls_frame_names;
+        int prev_n = tls_frame_nnames;
+        tls_frame_locals = nullptr;
+        tls_frame_names = b->argnames;
+        tls_frame_nnames = b->nlocals;
+        for (Py_ssize_t i = 0; i < npos; ++i)
+            pyc_rt_store_local(fr, static_cast<int>(i), args[i]);
+        if (Py_EnterRecursiveCall("")) {
+            tls_frame_locals = prev_tls;
+            tls_frame_names = prev_names;
+            tls_frame_nnames = prev_n;
+            pyc_rt_interp_leave(fr);
+            return nullptr;
+        }
+        // Call after a successful bind. A signature TypeError has no
+        // events — and none can occur on this shape.
+        if (pyc_rt_profile_enter(fr) < 0) {
+            Py_LeaveRecursiveCall();
+            tls_frame_locals = prev_tls;
+            tls_frame_names = prev_names;
+            tls_frame_nnames = prev_n;
+            pyc_rt_interp_leave(fr);
+            return nullptr;
+        }
+        PyObject* r = b->impl(fr);
+        // Return / unwind while this frame is still current.
+        if (pyc_rt_profile_return(fr, r) < 0) {
+            Py_XDECREF(r);
+            r = nullptr;
+        }
+        Py_LeaveRecursiveCall();
+        tls_frame_locals = prev_tls;
+        tls_frame_names = prev_names;
+        tls_frame_nnames = prev_n;
+        pyc_rt_interp_leave(fr);
+        return r;
+    }
     PyObject* defaults = PyFunction_GET_DEFAULTS(func);
     PyObject* kwdefaults = PyFunction_GET_KW_DEFAULTS(func);
     PyObject* closure = PyFunction_GET_CLOSURE(func);
@@ -1465,6 +1530,23 @@ static void pyc_warmup_dispatch(PyObject* callable) {
     // would double-count.
     if (p1_count_ceval()) return;
     if (!PyFunction_Check(callable)) return;
+    // P2g: the vectorcall pointer IS the window state. func_vectorcall
+    // means the trampoline is already installed (window closed, or
+    // direct_native from birth): counting now is dead weight — the
+    // counter is only read at == kWarmupCalls here, and the quiet/enter
+    // gates read it as "< kWarmupCalls -> refuse". A counter that stops
+    // climbing can therefore only turn a future gate into MORE framing
+    // (CPython's own semantics — the framed path is what CPython does),
+    // never into less observation. The two states where the vectorcall
+    // is func_vectorcall with the counter below kWarmupCalls
+    // (direct_native at birth; MODIFY_CODE rebinding an un-warmed
+    // function) are exactly those more-framing cases. Skipping the
+    // count removes an unordered_map lookup + an atomic RMW from every
+    // native-dispatched call. p1_count_ceval mode is unaffected: its
+    // vectorcall is p1_counting_vectorcall, not func_vectorcall.
+    if (reinterpret_cast<PyFunctionObject*>(callable)->vectorcall ==
+        func_vectorcall)
+        return;
     Bound* b = bound_from_func(callable);
     if (!b) return;
     uint32_t done = b->warmup_calls.fetch_add(1, std::memory_order_relaxed);
