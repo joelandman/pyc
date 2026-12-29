@@ -1,6 +1,6 @@
 # Packaging plan — installable .deb (Ubuntu 24.04 / 26.04)
 
-**Status: planned 2026-12-28, decisions locked, not yet implemented.**
+**Status: step 1 landed 2026-12-28 (driver patch, measured); steps 2–5 pending.**
 
 One fat `.deb` per build — compiler prefix plus the cp314 sysroot — published
 as GitHub Release assets next to the existing tarballs. Targets: Ubuntu
@@ -133,7 +133,11 @@ Clean-room per release, in Docker:
 
 ## Implementation steps
 
-1. Driver patch (`driver.cpp:697`) + `make -C verify fast`.
+1. **Done 2026-12-28** — driver patch (`driver.cpp`, link step) + measured:
+   strace shows the default resolving `clang++-22` (never the v21
+   `clang++`), `PYC_CXX` override honored, bogus `PYC_CXX` falls through,
+   no-compiler path errors cleanly (exit 2), `ld.lld` LTO fast path live,
+   `make -C verify fast` 919/919.
 2. `tools/make-deb.sh` + control template; build locally; confirm the
    `lld-22` package name exists on both series (it is a Recommends, so a
    miss degrades gracefully, but check).

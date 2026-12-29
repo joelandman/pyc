@@ -130,6 +130,21 @@ std::string exe_dir() {
 }
 
 bool is_exec(const std::string& p) { return !p.empty() && ::access(p.c_str(), X_OK) == 0; }
+// Resolve the way `command -v` does: a name containing a slash is checked
+// directly, a bare name is searched against PATH.
+bool on_path(const std::string& c) {
+    if (c.empty()) return false;
+    if (c.find('/') != std::string::npos) return is_exec(c);
+    const char* path = ::getenv("PATH");
+    if (!path) return false;
+    std::istringstream iss(path);
+    std::string dir;
+    while (std::getline(iss, dir, ':')) {
+        if (dir.empty()) dir = ".";
+        if (is_exec(dir + "/" + c)) return true;
+    }
+    return false;
+}
 bool is_dir(const std::string& p) { std::error_code ec; return fs::is_directory(p, ec); }
 bool is_file(const std::string& p) { std::error_code ec; return fs::is_regular_file(p, ec); }
 std::string abs_path(const std::string& p) {
@@ -694,7 +709,22 @@ int pyc_driver_main(int argc, char** argv) {
     // compared by the harness), so CI asserts the fast path is live instead.
     std::string lto;
     std::string lto_mode = env_get("PYC_LTO", "auto");
-    std::string cxx = env_get("PYC_CXX", "clang++");
+    // Toolchain selection mirrors tools/install-pyc.sh's pick_cxx: PYC_CXX,
+    // then clang++-22, then clang++ — first found on PATH wins. The bare
+    // clang++ can be a different LLVM major than the pinned 22 (measured
+    // 2026-12-28: /usr/bin/clang++ = 21.1.8 beside clang++-22 = 22.1.8),
+    // so the versioned name must win over the unversioned one.
+    std::string cxx;
+    for (const std::string& cand :
+         {env_get("PYC_CXX", ""), std::string("clang++-22"), std::string("clang++")}) {
+        if (!cand.empty() && on_path(cand)) { cxx = cand; break; }
+    }
+    if (cxx.empty()) {
+        std::fprintf(stderr,
+                     "pyc: no C++ compiler found: set PYC_CXX, or install "
+                     "clang++-22 (LLVM 22) or clang++ on PATH\n");
+        return 2;
+    }
     if (lto_mode == "off") lto.clear();
     else if (lto_mode == "auto") {
         if (opt != "-O0") {
