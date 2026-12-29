@@ -80,6 +80,10 @@ jobs:
           print()
           print("Ubuntu 24.04/26.04 amd64: this release also carries a .deb (compiler")
           print("+ cp314 sysroot): sudo apt install ./pyc_*_amd64.deb")
+          print()
+          print("Rocky Linux 10 amd64: this release also carries an .rpm (compiler")
+          print("+ cp314 sysroot): sudo dnf install ./pyc-*_1.el10.x86_64.rpm")
+          print("(Rocky 9 lands next — needs an el9-built sysroot; rebuild/ROCKY.md)")
           PY
           )"
           if gh release view "$tag" >/dev/null 2>&1; then

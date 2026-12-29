@@ -61,6 +61,13 @@ sudo apt install ./pyc_*_amd64.deb
 pyc hello.py -o hello && ./hello
 ```
 
+Rocky Linux 9 / 10 (amd64): a fat `.rpm` on the same release (compiler + sysroot in one package). RHEL-family AppStream carries clang 22.1.8 on both releases, so no external repository is needed (unlike Ubuntu 24.04). The Rocky 10 rpm is clean-room verified 10/10 (`tools/cleanroom-test-rpm.sh`); Rocky 9 needs an el9-built sysroot and is landing next (see `rebuild/ROCKY.md`):
+
+```bash
+sudo dnf install ./pyc-*_1.el10.x86_64.rpm   # Rocky 10
+pyc hello.py -o hello && ./hello
+```
+
 **Wheel milestone, locally (CHARTER I7).** The published sysroot carries
 numpy — the CI wheel-check recipe leaves it in the tree (measured
 2026-12-29: 990 files in the sysroot tarball and the `.deb` alike) — so

@@ -1,9 +1,10 @@
 # Rocky Linux support — .rpm releases (9 and 10)
 
-**Status: stage 1 (Rocky 10) — make-rpm.sh + clean room landed and measured
-10/10 on rockylinux:10; rpm.yml workflow + docs pending. Stage 2 (Rocky 9)
-pending. Companion to [PACKAGING.md](PACKAGING.md) (the deb plan); decisions
-there carry over.**
+**Status: stage 1 (Rocky 10) DONE — make-rpm.sh + rpm.yml landed, the
+published el10 rpm passes the clean room 10/10, docs added. Stage 2
+(Rocky 9) pending: it needs an el9-built sysroot (step 0 measures
+build-python-sysroot.sh on rockylinux:9 first). Companion to
+[PACKAGING.md](PACKAGING.md) (the deb plan); decisions there carry over.**
 
 One `.rpm` per Rocky major — compiler prefix plus a cp314 sysroot — published
 as GitHub Release assets on the **same** `pyc-linux-x86_64` release as the
