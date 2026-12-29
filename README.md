@@ -1,6 +1,6 @@
 # pyc
 
-[pyc docs](https://joelmanman.github.io/pyc) — the full pyc documentation site.
+[pyc docs](https://joelandman.github.io/pyc) — the full pyc documentation site.
 
 An AOT compiler for Python. Parses with the target CPython, lowers a generated
 typed AST to LLVM IR, and links a native executable against that CPython —

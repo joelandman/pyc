@@ -1,6 +1,6 @@
 # Build the docs site (MkDocs + Material) and publish it to GitHub Pages.
 #
-# Served at https://joelmanman.github.io/pyc/ from the `devel` branch.
+# Served at https://joelandman.github.io/pyc/ from the `devel` branch.
 #
 # Two jobs on purpose: the build job never needs Pages permissions, and the
 # deploy job runs in the `github-pages` environment so the browser-redirect
