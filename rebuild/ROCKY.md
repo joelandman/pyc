@@ -102,13 +102,33 @@ containers or against the published artifacts.
    provides `curl` (installing full `curl` conflicts), and there is no
    `gdbm-devel` (optional — the `_gdbm` module is simply absent). PGO
    build + the numpy wheel are the remaining stage-2 work.
-2. CI el9 sysroot job (extend `sysroot.yml` or a sibling workflow)
-   publishing the el9 sysroot asset (proposed: new tag
-   `sysroot-cp314-linux-x86_64-el9`, asset
-   `cp314-3.14.7-tier1-el9-x86_64.tar.xz` — naming finalized at step 2).
-   Nightly, alongside the noble sysroot.
-3. `rpm.yml` matrix gains `rockylinux:9`: compiler built on el9 + el9
-   sysroot bundled. Asset `pyc-0.YYYYMMDD-1.el9.x86_64.rpm`.
+2. **Design decision (2026-12-29): a self-contained el9 rpm job, not a
+   separate sysroot job.** The el9 sysroot has no consumer besides the el9
+   rpm until Rocky-9 tarball users get `--fetch-sysroot` el9-awareness
+   (stage 3). So instead of a sibling sysroot workflow + new release tag +
+   asset-naming decision, the el9 job in `rpm.yml` builds the compiler
+   *and* the el9 sysroot on-target in the same `rockylinux:9` container and
+   bundles it. The sysroot lands at `/opt/pyc/sysroots/cp314-3.14.7-tier1`
+   — the same path the el10 rpm uses; discovery is name-agnostic
+   (`collect_sysroot_dirs` in `driver.cpp` matches any dir starting `cp`
+   containing `-tier` and reads the version from the manifest), so no
+   driver change. No new tag, no asset name. A standalone el9 sysroot asset
+   + the Rocky-9 tarball path are deferred to stage 3.
+3. `rpm.yml` gains an `rpm-el9` job: `rockylinux:9` container, on-target
+   compiler + el9 sysroot build, `install-pyc.sh --copy-sysroot` +
+   `make-rpm.sh`. Asset `pyc-0.YYYYMMDD-1.el9.x86_64.rpm` on the same
+   `pyc-linux-x86_64` release.
+   **The sysroot must be built with the default `gcc`, NOT `CC=clang`**
+   (measured 2026-12-29): `build-python-sysroot.sh`'s Tier-1/wheel verify
+   probes re-link `libpython3.14.a` with `gcc`, and a clang thin-LTO `.a`
+   holds LLVM bitcode that el9's `gcc`+`ld` reject ("file format not
+   recognized"). The noble CI builds the sysroot with no `CC` set
+   (`setup-pyc` runs `build-python-sysroot.sh` bare), so the published
+   noble `libpython.a` is ELF relocatable objects, not bitcode (verified by
+   `ar x` + `file`). The el9 job matches that: no `CC`/`CXX` override for
+   the sysroot. (`which` is still needed — CPython's configure calls it —
+   and the el9 base image lacks it; `llvm-ar` is *not* needed, that was a
+   clang-`--with-lto`-only requirement.)
 4. Clean room on `rockylinux:9` (and re-run el10): the el9 sysroot's numpy
    wheel must import (expected fine — manylinux ≥ 2.28 vs glibc 2.34 —
    but measured, not assumed).
@@ -119,10 +139,12 @@ containers or against the published artifacts.
 
 ## Risks / open questions
 
-- **el9 nightly sysroot cost** — PGO build 20–40 min per night, doubling
-  the sysroot pipeline. Accepted pending stage 2 step 0's measurement;
-  fallback: build el9 sysroot weekly, or `--no-pgo` (measure the speed
-  delta on compiled binaries before choosing).
+- **el9 nightly job cost** — the self-contained el9 rpm job builds the
+  PGO sysroot (20–40 min) + compiler + rpm in one container, so the job is
+  ~45 min/night (vs ~5 min for el10, which downloads the published noble
+  sysroot). Accepted: nightly cadence, `timeout-minutes` sized to fit. If
+  it ever hurts, fallback: `--no-pgo` el9 sysroot (measure the speed delta
+  on compiled binaries before choosing — I9), or split the sysroot out.
 - **RHEL AppStream clang major drift** — today both releases carry 22.1.8;
   a future point release could move the major. The driver falls back to
   `clang++` (any version) — an unmeasured configuration. Same posture as
