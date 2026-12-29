@@ -1,0 +1,70 @@
+# Build the pyc .deb (compiler prefix + cp314 sysroot, one fat package —
+# rebuild/PACKAGING.md). Upload-only to the release: pack-pyc.yml owns the
+# release notes nightly and rewriting them here would oscillate between the
+# two workflows.
+#
+# Runner is ubuntu-24.04 on purpose: oldest supported glibc, so the one
+# build runs on both 24.04 and 26.04 (pyc links only libstdc++/libc —
+# measured in PACKAGING.md). Depends: clang-22 resolves from apt.llvm.org
+# on noble and the official archive on resolute; no per-series builds.
+name: deb
+
+on:
+  schedule:
+    - cron: "30 7 * * *"     # after sysroot (06:30) and pack-pyc (06:45)
+  workflow_dispatch:
+
+concurrency:
+  group: deb
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  deb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120     # cache miss rebuilds the PGO sysroot (sysroot.yml's budget)
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: devel
+          fetch-depth: 0     # git describe for lib/pyc/pyc-prefix.json, like pack-pyc
+
+      - name: Set up pyc
+        uses: ./.github/actions/setup-pyc
+        with:
+          pgo: "true"
+          wheel-check: "require"
+
+      - name: Build .deb
+        id: deb
+        run: |
+          set -euo pipefail
+          version="0.$(date -u +%Y%m%d)-1"
+          out="$RUNNER_TEMP/pyc-${version}_amd64.deb"
+          ./tools/make-deb.sh --version "$version" -o "$out"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "archive=$out" >> "$GITHUB_OUTPUT"
+          dpkg-deb --info "$out"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pyc-${{ steps.deb.outputs.version }}_amd64.deb
+          path: ${{ steps.deb.outputs.archive }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE: ${{ steps.deb.outputs.archive }}
+        run: |
+          set -euo pipefail
+          tag=pyc-linux-x86_64
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$ARCHIVE" --clobber
+          else
+            gh release create "$tag" "$ARCHIVE" --title "pyc linux x86_64" \
+              --notes "Prebuilt pyc .deb: compiler prefix + cp314 sysroot (rebuild/PACKAGING.md)."
+          fi

@@ -1,6 +1,6 @@
 # Packaging plan — installable .deb (Ubuntu 24.04 / 26.04)
 
-**Status: steps 1–2 landed 2026-12-28 (driver patch + make-deb.sh, measured); steps 3–5 pending.**
+**Status: steps 1–2 landed 2026-12-28 (driver patch + make-deb.sh, measured); step 3 added 2026-12-29 (deb.yml, dispatch verification pending); steps 4–5 pending.**
 
 One fat `.deb` per build — compiler prefix plus the cp314 sysroot — published
 as GitHub Release assets next to the existing tarballs. Targets: Ubuntu
@@ -96,7 +96,9 @@ New `.github/workflows/deb.yml`:
   `wheel-check: require` (the sysroot.yml nightly recipe; the sysroot cache
   makes this fast, cache miss rebuilds like tonight's sysroot job does) →
   `tools/make-deb.sh` (new) → upload artifact → `gh release upload
-  pyc-linux-x86_64 --clobber` + refresh release notes.
+  pyc-linux-x86_64 --clobber` — upload-only: `pack-pyc.yml` owns the
+  release notes nightly and rewriting them here would oscillate between
+  the two workflows.
 - `tools/make-deb.sh`: validate the staged prefix layout → assemble the deb
   root (`opt/pyc/...` + `usr/bin/pyc` symlink) → write control
   (`dpkg-shlibdeps` for the shlibs depends) → `dpkg-deb --build
