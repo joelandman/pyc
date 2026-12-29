@@ -1,0 +1,98 @@
+# Build the pyc .rpm (compiler prefix + cp314 sysroot, one fat package —
+# rebuild/ROCKY.md). Upload-only to the release: pack-pyc.yml owns the
+# release notes nightly and rewriting them here would oscillate.
+#
+# The build runs inside a rockylinux:10 container (docker run): the
+# compiler must be built on-target (ROCKY.md decision 3) and rpmbuild +
+# clang 22.1.8 live in RHEL AppStream. The sysroot is the published noble
+# tarball (downloaded, not rebuilt) — measured green on el10 (ROCKY.md).
+#
+# Stage 1 = el10 only. el9 needs an el9-built sysroot (stage 2: the noble
+# libpython references GLIBC_2.35/2.38, Rocky 9 has 2.34) — it joins this
+# workflow once rebuild/ROCKY.md stage 2 lands.
+name: rpm
+
+on:
+  schedule:
+    - cron: "45 7 * * *"     # after sysroot (06:30), pack-pyc (06:45), deb (07:30)
+  workflow_dispatch:
+
+concurrency:
+  group: rpm
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  rpm-el10:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: devel
+          fetch-depth: 0     # git describe for lib/pyc/pyc-prefix.json, like deb
+
+      - name: Download published sysroot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/srctree"
+          gh release download sysroot-cp314-linux-x86_64 -R "$GITHUB_REPOSITORY" \
+            -p 'cp314-3.14.7-tier1-x86_64.tar.xz' \
+            -O "$RUNNER_TEMP/srctree/sysroot.tar.xz"
+          tar -C "$RUNNER_TEMP/srctree" -xJf "$RUNNER_TEMP/srctree/sysroot.tar.xz"
+
+      - name: Build .rpm (rockylinux:10)
+        id: rpm
+        run: |
+          set -euo pipefail
+          version="0.$(date -u +%Y%m%d)"
+          name="pyc-${version}-1.el10.x86_64.rpm"
+          mkdir -p "$RUNNER_TEMP/rpm-out"
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/repo" \
+            -v "$RUNNER_TEMP/srctree:/srctree:ro" \
+            -v "$RUNNER_TEMP/rpm-out:/out" \
+            rockylinux:10 bash -c '
+              set -euo pipefail
+              dnf install -y -q rpm-build make tar xz python3 git-core clang lld
+              # The container runs as root but the mounted workspace is owned
+              # by the runner uid; without this git describe hits the dubious-
+              # ownership guard and pyc-prefix.json loses its provenance.
+              git config --global --add safe.directory /repo
+              PYC_SYSROOT=/srctree/cp314-3.14.7-tier1 \
+                /repo/tools/install-pyc.sh --prefix /stage --copy-sysroot
+              /repo/tools/make-rpm.sh --prefix /stage \
+                --version "'"$version"'" -o "/out/'"$name"'"
+            '
+          archive="$RUNNER_TEMP/rpm-out/$name"
+          [ -f "$archive" ] || { echo "no rpm at $archive"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          docker run --rm -v "$RUNNER_TEMP/rpm-out:/out:ro" rockylinux:10 \
+            rpm -qip "/out/$name"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.rpm.outputs.version }}_el10.rpm
+          path: ${{ steps.rpm.outputs.archive }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE: ${{ steps.rpm.outputs.archive }}
+          NAME: ${{ steps.rpm.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag=pyc-linux-x86_64
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$ARCHIVE" --clobber
+          else
+            gh release create "$tag" "$ARCHIVE" --title "pyc linux x86_64" \
+              --notes "Prebuilt pyc .rpm (Rocky 10): compiler prefix + cp314 sysroot (rebuild/ROCKY.md)."
+          fi
