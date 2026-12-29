@@ -1,6 +1,6 @@
 # Packaging plan — installable .deb (Ubuntu 24.04 / 26.04)
 
-**Status: step 1 landed 2026-12-28 (driver patch, measured); steps 2–5 pending.**
+**Status: steps 1–2 landed 2026-12-28 (driver patch + make-deb.sh, measured); steps 3–5 pending.**
 
 One fat `.deb` per build — compiler prefix plus the cp314 sysroot — published
 as GitHub Release assets next to the existing tarballs. Targets: Ubuntu
@@ -138,9 +138,14 @@ Clean-room per release, in Docker:
    `clang++`), `PYC_CXX` override honored, bogus `PYC_CXX` falls through,
    no-compiler path errors cleanly (exit 2), `ld.lld` LTO fast path live,
    `make -C verify fast` 919/919.
-2. `tools/make-deb.sh` + control template; build locally; confirm the
-   `lld-22` package name exists on both series (it is a Recommends, so a
-   miss degrades gracefully, but check).
+2. **Done 2026-12-28** — `tools/make-deb.sh` + control template. Measured:
+   42 MB deb with `dpkg-shlibdeps`-measured Depends; fake-root install runs
+   the installed binary with zero env (sysroot auto-discovery, `clang++-22`
+   pin), including an importing program; no libpython in the output binary.
+   `lld-22` confirmed on both series (apt.llvm.org `llvm-toolchain-noble-22`
+   suite; resolute official archive). The `__pycache__`/`*.pyc` strip matches
+   `pack-sysroot.sh` and `pack-pyc.sh` exactly, so the deb sysroot equals the
+   `--fetch-sysroot` one (bytecode regenerates from the shipped `.py` sources).
 3. `deb.yml` + release publishing.
 4. Clean-room verification on noble and resolute (above).
 5. Docs: README install section, USAGE.md, release notes.
