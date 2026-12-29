@@ -61,10 +61,11 @@ sudo apt install ./pyc_*_amd64.deb
 pyc hello.py -o hello && ./hello
 ```
 
-Rocky Linux 9 / 10 (amd64): a fat `.rpm` on the same release (compiler + sysroot in one package). RHEL-family AppStream carries clang 22.1.8 on both releases, so no external repository is needed (unlike Ubuntu 24.04). The Rocky 10 rpm is clean-room verified 10/10 (`tools/cleanroom-test-rpm.sh`); Rocky 9 needs an el9-built sysroot and is landing next (see `rebuild/ROCKY.md`):
+Rocky Linux 9 / 10 (amd64): a fat `.rpm` on the same release (compiler + sysroot in one package). RHEL-family AppStream carries clang 22.1.8 on both releases, so no external repository is needed (unlike Ubuntu 24.04). Both rpms are clean-room verified 10/10 (`tools/cleanroom-test-rpm.sh`). Each bundles a sysroot built for its target — the sysroots are not interchangeable (the noble build's libpython references GLIBC_2.35/2.38; Rocky 9 has 2.34, so Rocky 9 gets an el9-built sysroot; see `rebuild/ROCKY.md`):
 
 ```bash
 sudo dnf install ./pyc-*_1.el10.x86_64.rpm   # Rocky 10
+sudo dnf install ./pyc-*_1.el9.x86_64.rpm    # Rocky 9
 pyc hello.py -o hello && ./hello
 ```
 

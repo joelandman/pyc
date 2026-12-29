@@ -65,12 +65,15 @@ automatically — no `PYC_SYSROOT` needed (§3.2).
 One fat package — compiler + the cp314 sysroot — on the
 `pyc-linux-x86_64` release. RHEL-family AppStream carries clang 22.1.8 on
 both releases (measured 2026-12-29), so no external repository is needed
-(unlike Ubuntu 24.04). The Rocky 10 rpm is clean-room verified 10/10
-(`tools/cleanroom-test-rpm.sh`); Rocky 9 needs an el9-built sysroot and is
-landing next (rebuild/ROCKY.md):
+(unlike Ubuntu 24.04). Both rpms are clean-room verified 10/10
+(`tools/cleanroom-test-rpm.sh`). Each bundles a sysroot built for its
+target — the sysroots are not interchangeable (the noble build's libpython
+references GLIBC_2.35/2.38; Rocky 9 has 2.34, so Rocky 9 gets an el9-built
+sysroot; rebuild/ROCKY.md):
 
 ```bash
 sudo dnf install ./pyc-*_1.el10.x86_64.rpm   # Rocky 10
+sudo dnf install ./pyc-*_1.el9.x86_64.rpm    # Rocky 9
 pyc hello.py -o hello && ./hello
 ```
 

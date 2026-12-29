@@ -1,10 +1,9 @@
 # Rocky Linux support — .rpm releases (9 and 10)
 
-**Status: stage 1 (Rocky 10) DONE — published el10 rpm clean-room 10/10,
-docs added. Stage 2 (Rocky 9) in progress — step 0 measured green (el9
-sysroot builds, libpython max GLIBC 2.34); el9 sysroot CI job + el9 rpm +
-clean room remain. Companion to [PACKAGING.md](PACKAGING.md) (the deb plan);
-decisions there carry over.**
+**Status: DONE — Rocky 10 and Rocky 9 .rpms are both published on
+`pyc-linux-x86_64` and pass the clean room 10/10 on their targets (el10
+bundles the noble sysroot; el9 bundles an el9-built sysroot). Companion to
+[PACKAGING.md](PACKAGING.md) (the deb plan); decisions there carry over.**
 
 One `.rpm` per Rocky major — compiler prefix plus a cp314 sysroot — published
 as GitHub Release assets on the **same** `pyc-linux-x86_64` release as the
@@ -100,8 +99,12 @@ containers or against the published artifacts.
    `bzip2-devel sqlite-devel readline-devel ncurses-devel libuuid-devel
    tk-devel`. Two el9 quirks: the base image's `curl-minimal` already
    provides `curl` (installing full `curl` conflicts), and there is no
-   `gdbm-devel` (optional — the `_gdbm` module is simply absent). PGO
-   build + the numpy wheel are the remaining stage-2 work.
+   `gdbm-devel` (optional — the `_gdbm` module is simply absent). This
+   first measurement used clang; its PGO variant failed (clang thin-LTO
+   leaves bitcode the gcc verify probes reject), so the shipped el9
+   sysroot is gcc-built — step 3. A gcc PGO+LTO build then passes
+   end-to-end: numpy 2.6.0 imports in a Tier-1 binary with no libpython
+   dep (I7), GLIBC ceiling still 2.34.
 2. **Design decision (2026-12-29): a self-contained el9 rpm job, not a
    separate sysroot job.** The el9 sysroot has no consumer besides the el9
    rpm until Rocky-9 tarball users get `--fetch-sysroot` el9-awareness
