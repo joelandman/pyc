@@ -1,6 +1,6 @@
 # Packaging plan — installable .deb (Ubuntu 24.04 / 26.04)
 
-**Status: steps 1–3 landed 2026-12-28/29 (driver patch + make-deb.sh + deb.yml, measured; dispatch run green); steps 4–5 pending.**
+**Status: steps 1–4 landed 2026-12-29 (driver patch + make-deb.sh + deb.yml + clean-room verified 10/10 on both releases); step 5 pending.**
 
 One fat `.deb` per build — compiler prefix plus the cp314 sysroot — published
 as GitHub Release assets next to the existing tarballs. Targets: Ubuntu
@@ -64,9 +64,11 @@ Every claim below was measured on the dev box or against the live repos.
   /usr/bin/pyc -> /opt/pyc/bin/pyc        (symlink)
   ```
 
-- **Depends**: `clang-22`; `libc6`/`libstdc++6` via `dpkg-shlibdeps`.
-  **Recommends**: `lld-22` — apt installs recommends by default, and the
-  driver degrades gracefully (slower binaries, not a failure) without lld.
+- **Depends**: `clang-22`, `zlib1g-dev`, `libc6-dev` + `libc6`/`libgcc-s1`/
+  `libstdc++6` via `dpkg-shlibdeps` (the link line's `-lz`/`-lm`/… — see
+  step 4 finding (a)). **Recommends**: `lld-22` — apt installs recommends
+  by default, and the driver degrades gracefully (slower binaries, not a
+  failure) without lld.
 - On noble `clang-22` resolves from apt.llvm.org (user must add the repo —
   see bootstrap below); on resolute from the official archive. Same deb, no
   per-series variants needed.
@@ -152,20 +154,44 @@ Clean-room per release, in Docker:
    52453316604 green end-to-end: `pyc-0.20261229-1_amd64.deb` (85 MB)
    published on the `pyc-linux-x86_64` release, control measured in CI
    (`Depends: clang-22, libc6 (>= 2.38), libgcc-s1 (>= 3.0),
-   libstdc++6 (>= 13.1)`, `Recommends: lld-22`). Note: the CI sysroot
+   libstdc++6 (>= 13.1)` — superseded the same day, step 4 finding (a) —
+   `Recommends: lld-22`). Note: the CI sysroot
    carries numpy (the wheel-check recipe; 1,044 files in the deb) — the
    README's "ships without numpy" line is stale (pre-existing: the
    published sysroot tarball carries it too, `pack-sysroot.sh` strips
    only bytecode).
-4. Clean-room verification on noble and resolute (above).
-5. Docs: README install section, USAGE.md, release notes.
+4. **Done 2026-12-29** — clean-room verification of the published deb
+   (`pyc-0.20261229-1_amd64.deb`) via `tools/cleanroom-test.sh`:
+   **10/10 on ubuntu:24.04** (apt.llvm.org bootstrap) and **10/10 on
+   ubuntu:26.04** (archive `clang-22`): install, zero-env compile+run
+   (sysroot auto-discovery + `clang++-22` pin — neither container ships an
+   unversioned `clang++`, so the successful compile is itself the proof),
+   no libpython, foreign cwd, numpy import (I7 on the shipped sysroot),
+   purge. Findings:
+   - **(a) fixed in 582f714**: the link line's `-lz` needs `libz.so` from
+     `zlib1g-dev`, which nothing in the clang-22 dep chain pulls in — a
+     clean container failed `unable to find library -lz` before the fix
+     (the dev box masked it with a system-wide zlib). `zlib1g-dev` +
+     `libc6-dev` added to Depends. The same latent gap exists for
+     tarball users on clean machines (follow-up: pack-pyc release notes).
+   - **(b) documented, no action**: running pyc as root writes
+     `__pycache__` into the sysroot during parse; purge then leaves it
+     behind. Non-root users are unaffected (root-owned `/opt/pyc`,
+     CPython skips the write).
+5. Docs: README install section, USAGE.md, release notes — plus the stale
+   "ships without numpy" line flagged in step 3.
 
 ## Open items / risks
 
-- **resolute `lld-22` availability** — verify at step 2.
-- **resolute's `clang-22` build vs apt.llvm.org's** — same LLVM major, text
-  IR is stable across it; if any divergence is ever measured, pin harder
-  (measure first, per I9).
+- **resolute `lld-22`** — verified: present in the resolute archive and
+  installed by the resolute clean-room (step 4).
+- **resolute's `clang-22` build vs apt.llvm.org's** — measured: the
+  resolute clean-room (Ubuntu's own clang-22 build) compiled, ran, and
+  imported numpy (step 4). The pin stays LLVM 22 major; if a divergence
+  is ever measured, pin harder (measure first, per I9).
+- **Tarball `-lz` gap** — finding (a) applies to tarball users on clean
+  machines too; follow-up: mention `zlib1g-dev` in the pack-pyc release
+  notes / README.
 - **Fat deb ~85 MB** — fine as a release asset; README says so. A
   compiler-only split is the escape hatch if size ever hurts.
 - **Future**: arm64 (GitHub runners exist), 26.10+, PPA if apt-native install
