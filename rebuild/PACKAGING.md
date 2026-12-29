@@ -1,6 +1,6 @@
 # Packaging plan — installable .deb (Ubuntu 24.04 / 26.04)
 
-**Status: steps 1–2 landed 2026-12-28 (driver patch + make-deb.sh, measured); step 3 added 2026-12-29 (deb.yml, dispatch verification pending); steps 4–5 pending.**
+**Status: steps 1–3 landed 2026-12-28/29 (driver patch + make-deb.sh + deb.yml, measured; dispatch run green); steps 4–5 pending.**
 
 One fat `.deb` per build — compiler prefix plus the cp314 sysroot — published
 as GitHub Release assets next to the existing tarballs. Targets: Ubuntu
@@ -148,7 +148,15 @@ Clean-room per release, in Docker:
    suite; resolute official archive). The `__pycache__`/`*.pyc` strip matches
    `pack-sysroot.sh` and `pack-pyc.sh` exactly, so the deb sysroot equals the
    `--fetch-sysroot` one (bytecode regenerates from the shipped `.py` sources).
-3. `deb.yml` + release publishing.
+3. **Done 2026-12-29** — `deb.yml` + release publishing. Dispatch run
+   52453316604 green end-to-end: `pyc-0.20261229-1_amd64.deb` (85 MB)
+   published on the `pyc-linux-x86_64` release, control measured in CI
+   (`Depends: clang-22, libc6 (>= 2.38), libgcc-s1 (>= 3.0),
+   libstdc++6 (>= 13.1)`, `Recommends: lld-22`). Note: the CI sysroot
+   carries numpy (the wheel-check recipe; 1,044 files in the deb) — the
+   README's "ships without numpy" line is stale (pre-existing: the
+   published sysroot tarball carries it too, `pack-sysroot.sh` strips
+   only bytecode).
 4. Clean-room verification on noble and resolute (above).
 5. Docs: README install section, USAGE.md, release notes.
 
