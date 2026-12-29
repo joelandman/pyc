@@ -11,7 +11,12 @@
 #   /usr/bin/pyc -> /opt/pyc/bin/pyc
 #
 # Depends:    clang-22 — Ubuntu 24.04: from apt.llvm.org (llvm.sh 22);
-#             Ubuntu 26.04: official archive. Plus measured shlibs deps.
+#             Ubuntu 26.04: official archive. Plus zlib1g-dev (the link
+#             line's -lz needs libz.so; measured in a clean 24.04
+#             container 2026-12-29: "unable to find library -lz") and
+#             libc6-dev (the -lm/-lpthread/-ldl/-lutil come from it —
+#             declared explicitly, though clang-22's libstdc++ dep chain
+#             pulls it in anyway). Plus measured shlibs deps.
 # Recommends: lld-22 — without it the driver drops to a plain link
 #             (slower binaries, not a failure); both series carry lld-22.
 #
@@ -118,7 +123,7 @@ Version: $VERSION
 Architecture: amd64
 Maintainer: Joe Landman <joe.landman@gmail.com>
 Installed-Size: $INST
-Depends: clang-22, $SHLIBS
+Depends: clang-22, zlib1g-dev, libc6-dev, $SHLIBS
 Recommends: lld-22
 Section: devel
 Priority: optional
