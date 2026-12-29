@@ -74,7 +74,12 @@ jobs:
           print("  pyc --fetch-sysroot")
           print("  pyc hello.py -o hello")
           print()
-          print("Needs clang++/LLVM 22 and ld.lld on the machine that runs pyc.")
+          print("Needs clang++/LLVM 22, ld.lld (thin-LTO), zlib1g-dev and libc6-dev")
+          print("on the machine that runs pyc — the link line's -lz/-lm need their")
+          print(".so files (measured in a clean 24.04 container, 2026-12-29).")
+          print()
+          print("Ubuntu 24.04/26.04 amd64: this release also carries a .deb (compiler")
+          print("+ cp314 sysroot): sudo apt install ./pyc_*_amd64.deb")
           PY
           )"
           if gh release view "$tag" >/dev/null 2>&1; then

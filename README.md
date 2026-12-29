@@ -49,27 +49,34 @@ Two published tarballs (linux x86_64):
 | `pyc-linux-x86_64.tar.xz` | `pyc-linux-x86_64` | `pyc`, `lib/pyc` |
 | `cp314-3.14.7-tier1-x86_64.tar.xz` | `sysroot-cp314-linux-x86_64` | CPython sysroot |
 
-The machine that *runs* `pyc` still needs clang++/LLVM 22 (it links the user program). The sysroot is not inside the compiler tarball.
+The machine that *runs* `pyc` still needs clang++/LLVM 22 (it links the user program — on a clean machine also `zlib1g-dev` and `libc6-dev`, for the link line's `-lz`/`-lm`). The sysroot is not inside the compiler tarball.
 
-**Wheel milestone, locally (CHARTER I7).** The published sysroot ships
-without numpy, so the CI nightly is the standing wheel gate. To verify it
-locally, use a numpy-carrying *copy* of the sysroot (the primary stays
-pristine):
+Ubuntu 24.04 / 26.04 (amd64): a single fat `.deb` on the same release (compiler + sysroot in one package), clean-room verified on both releases — 10/10 each (`tools/cleanroom-test.sh`):
 
 ```bash
-SRC=$HOME/opt/py-sysroots/cp314-3.14.7-tier1
-DST=$SRC-numpy
-cp -a "$SRC" "$DST"
-sed -i "s|$SRC|$DST|g" "$DST/pyc-sysroot.json"   # manifest paths -> the copy
-env -u LD_LIBRARY_PATH "$DST/bin/python3.14" -m pip install numpy
-PYC_SYSROOT="$DST" pyc wheel.py -o wheel && ./wheel
+# Ubuntu 24.04: clang-22 is not in the archive — bootstrap apt.llvm.org.
+# Ubuntu 26.04: clang-22 is in the official archive; skip this line.
+wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh && sudo bash /tmp/llvm.sh 22
+sudo apt install ./pyc_*_amd64.deb
+pyc hello.py -o hello && ./hello
 ```
 
-The copied interpreter resolves its own prefix (verified), and the compiled
-binary finds numpy through the sysroot it was linked against. `env -u
-LD_LIBRARY_PATH` matters on boxes whose shell puts another libpython on the
-path: it outranks the sysroot's RUNPATH (see `rebuild/STATUS.md`,
-2026-11-07).
+**Wheel milestone, locally (CHARTER I7).** The published sysroot carries
+numpy — the CI wheel-check recipe leaves it in the tree (measured
+2026-12-29: 990 files in the sysroot tarball and the `.deb` alike) — so
+the milestone verifies directly against the fetched sysroot:
+
+```bash
+PYC_SYSROOT="$HOME/opt/py-sysroots/cp314-3.14.7-tier1" pyc wheel.py -o wheel && ./wheel
+```
+
+The compiled binary finds numpy through the sysroot it was linked
+against. `env -u LD_LIBRARY_PATH` matters on boxes whose shell puts another
+libpython on the path: it outranks the sysroot's RUNPATH (see
+`rebuild/STATUS.md`, 2026-11-07). To prove a numpy *install* without
+touching the primary: copy the tree (`cp -a`), repoint the absolute paths
+in its `pyc-sysroot.json`, then `pip install numpy` into the copy — the
+copied interpreter resolves its own prefix (verified).
 
 ```bash
 mkdir -p "$HOME/opt/pyc"

@@ -1,6 +1,6 @@
 # Packaging plan — installable .deb (Ubuntu 24.04 / 26.04)
 
-**Status: steps 1–4 landed 2026-12-29 (driver patch + make-deb.sh + deb.yml + clean-room verified 10/10 on both releases); step 5 pending.**
+**Status: steps 1–5 landed 2026-12-29 (driver patch + make-deb.sh + deb.yml + clean-room 10/10 both releases + docs). Done.**
 
 One fat `.deb` per build — compiler prefix plus the cp314 sysroot — published
 as GitHub Release assets next to the existing tarballs. Targets: Ubuntu
@@ -178,8 +178,12 @@ Clean-room per release, in Docker:
      `__pycache__` into the sysroot during parse; purge then leaves it
      behind. Non-root users are unaffected (root-owned `/opt/pyc`,
      CPython skips the write).
-5. Docs: README install section, USAGE.md, release notes — plus the stale
-   "ships without numpy" line flagged in step 3.
+5. **Done 2026-12-29** — docs: README install section (deb block + the
+   stale "ships without numpy" line replaced with the measured fact: the
+   published sysroot carries numpy, 990 files in tarball and deb alike);
+   USAGE.md §1.2 (deb) with §1.3–1.5 renumbered and cross-refs fixed;
+   pack-pyc.yml release notes now mention `zlib1g-dev`/`libc6-dev` (the
+   tarball `-lz` follow-up) and point at the deb.
 
 ## Open items / risks
 
@@ -190,8 +194,8 @@ Clean-room per release, in Docker:
   imported numpy (step 4). The pin stays LLVM 22 major; if a divergence
   is ever measured, pin harder (measure first, per I9).
 - **Tarball `-lz` gap** — finding (a) applies to tarball users on clean
-  machines too; follow-up: mention `zlib1g-dev` in the pack-pyc release
-  notes / README.
+  machines too; fixed in the docs 2026-12-29 (README requirements line +
+  pack-pyc release notes now name `zlib1g-dev`/`libc6-dev`).
 - **Fat deb ~85 MB** — fine as a release asset; README says so. A
   compiler-only split is the escape hatch if size ever hurts.
 - **Future**: arm64 (GitHub runners exist), 26.10+, PPA if apt-native install

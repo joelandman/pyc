@@ -29,16 +29,38 @@ The machine that **runs `pyc`** needs (the sysroot is a tarball, not a build):
 
 - `clang++`/LLVM **22** — it compiles the runtime objects and links your
   program. On Debian/Ubuntu: `https://apt.llvm.org` (`clang++-22`, `ld.lld`).
+  Linking also needs `zlib1g-dev` and `libc6-dev` (the link line's `-lz` /
+  `-lm`; measured in a clean 24.04 container, 2026-12-29).
 - `make`, `curl`, `tar`, `xz` — for the install scripts and `--fetch-sysroot`.
 - A glibc at least as new as the sysroot's build host (the sysroot manifest
   records it under `"glibc"`; the published one is built on ubuntu-24.04).
 
 Compiling CPython (its build deps: zlib, ssl, ffi, bzip2, lzma, sqlite3,
 readline, ncurses, uuid) is only needed if you build the sysroot yourself
-(§1.4). `./tools/build-python-sysroot.sh --check-deps` lists exactly what is
+(§1.5). `./tools/build-python-sysroot.sh --check-deps` lists exactly what is
 missing.
 
-### 1.2 From the release tarball (recommended)
+### 1.2 From the .deb (Ubuntu 24.04 / 26.04, amd64)
+
+One fat package — compiler + the cp314 sysroot — on the
+`pyc-linux-x86_64` release. Clean-room verified on both releases, 10/10
+each (`tools/cleanroom-test.sh`):
+
+```bash
+# Ubuntu 24.04: clang-22 is not in the archive — bootstrap apt.llvm.org.
+# Ubuntu 26.04: clang-22 is in the official archive; skip this line.
+wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh && sudo bash /tmp/llvm.sh 22
+
+sudo apt install ./pyc_*_amd64.deb
+pyc hello.py -o hello && ./hello
+```
+
+`Depends: clang-22, zlib1g-dev, libc6-dev, …` and `Recommends: lld-22`
+(thin-LTO fast path; without it pyc still links, just slower). Installs to
+`/opt/pyc` with `/usr/bin/pyc` on PATH; the bundled sysroot is found
+automatically — no `PYC_SYSROOT` needed (§3.2).
+
+### 1.3 From the release tarball (recommended)
 
 ```bash
 # 1. the compiler
@@ -73,7 +95,7 @@ ldd hello | grep -i libpython    # -> (nothing)
 pyc --list-python-targets        # -> the sysroots pyc can see (see §3.2)
 ```
 
-### 1.3 From a clone (developers, compiler contributors)
+### 1.4 From a clone (developers, compiler contributors)
 
 ```bash
 git clone https://github.com/joelandman/pyc && cd pyc
@@ -144,7 +166,7 @@ pyc --fetch-sysroot          # into $HOME/opt/pyc/sysroots/...
 pyc hello.py -o hello
 ```
 
-### 1.4 Building a sysroot yourself
+### 1.5 Building a sysroot yourself
 
 `build-python-sysroot.sh` is how the tarball is *produced* — use it when the
 release asset is missing, you need a different CPython, or you are changing
@@ -198,7 +220,7 @@ reason — CHARTER I1). Program output never goes to the compiler's stderr.
 | `--emit-llvm` | write the generated LLVM IR (`-o hello.ll`) instead of a binary. |
 | `--keep` | keep the scratch directory (generated IR, runtime objects) for inspection. |
 | `--trace` / `--flamegraph` | link the instrumentation cores. Dormant unless activated at run time with `PYC_TRACE` / `PYC_FLAMEGRAPH` — §7. |
-| `--fetch-sysroot` | download + install the sysroot (see §1.2), then continue or stop. |
+| `--fetch-sysroot` | download + install the sysroot (see §1.3), then continue or stop. |
 | `--list-python-targets` | print the selected target and every sysroot pyc can see. |
 
 What one compile does, end to end (one binary, no separate tools):
@@ -385,7 +407,7 @@ usually matches.
 ## 6. Targeting more than one CPython
 
 A target is a sysroot directory, not a compiler flag. Install a second
-sysroot (a tarball or §1.4) and select it:
+sysroot (a tarball or §1.5) and select it:
 
 ```bash
 ./tools/build-python-sysroot.sh --version 3.13.7        # cp313-3.13.7-tier1
@@ -535,14 +557,14 @@ it was built against.
 |---|---|---|
 | `pyc: no sysroot (need pyc-sysroot.json or bin/python3*)` + list of dirs tried | no sysroot in the §3.2 search | `pyc --fetch-sysroot`, or `export PYC_SYSROOT=...`, or `./tools/setup-machine.sh --beside`, or `--python-sysroot DIR` |
 | `pyc: PYC_SYSROOT is not a sysroot: DIR` | DIR has neither `pyc-sysroot.json` nor `bin/python3*` | point it at the sysroot **root** (the dir containing those), not a parent |
-| `pyc: no sysroot for --python=3.13` + "installed:" list | that version is not installed | install it (§1.4 / tarball), or use a version that is listed |
+| `pyc: no sysroot for --python=3.13` + "installed:" list | that version is not installed | install it (§1.5 / tarball), or use a version that is listed |
 | binary exits: CPython `Failed to import encodings module` / pyc's stdlib diagnostic | the sysroot's `lib/python3.14` moved or was deleted, and no §4 source exists | copy `lib/python3.14` next to the binary, or set `PYTHONHOME`, or reinstall the sysroot |
 | `pyc: unknown option '-g'` | only the §2 flags exist; the §5 contract lists future flags the driver does not yet accept | drop the flag |
 | CPython-side check "fails" with a version-matching interpreter | a shadowed `libpython` on `LD_LIBRARY_PATH` (conda, local) outranks the sysroot's RUNPATH | `env -u LD_LIBRARY_PATH "$SYSROOT/bin/python3.14" ...` (§5.4) |
 | compile works here, binary won't start on the target box | target glibc older than the sysroot's build host (manifest `"glibc"`) | build/run the sysroot on a newer base, or deploy where the glibc matches |
 | `pip install` inside the primary sysroot | the primary must stay pristine (it is the published/oracle sysroot) | install into a copy (§8) |
 | `install.sh --uninstall` refuses: `not a pyc install: no .../pyc-prefix.json` | the prefix was not made by `install.sh` / `install-pyc.sh` | point `--prefix` at the right directory, or `--force` |
-| `install.sh` (or `pyc --fetch-sysroot`) refuses the downloaded sysroot: `version mismatch: manifest claims X, interpreter is Y` | since 2026-11-10 the verify pins the tree's own libpython, so this is a genuinely bad asset; on pre-2026-11-10 assets the same error could also be a broken RUNPATH (the published asset) whose launcher fell back to the host's libpython | pre-fix asset: rebuild the tree (§1.4) — post-fix trees are relocatable and pass; do not work around the check |
+| `install.sh` (or `pyc --fetch-sysroot`) refuses the downloaded sysroot: `version mismatch: manifest claims X, interpreter is Y` | since 2026-11-10 the verify pins the tree's own libpython, so this is a genuinely bad asset; on pre-2026-11-10 assets the same error could also be a broken RUNPATH (the published asset) whose launcher fell back to the host's libpython | pre-fix asset: rebuild the tree (§1.5) — post-fix trees are relocatable and pass; do not work around the check |
 
 ---
 
