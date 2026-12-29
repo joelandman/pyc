@@ -1,8 +1,9 @@
 # Rocky Linux support — .rpm releases (9 and 10)
 
-**Status: stage 1 (Rocky 10) in progress; stage 2 (Rocky 9) pending.
-Companion to [PACKAGING.md](PACKAGING.md) (the deb plan); decisions there
-carry over.**
+**Status: stage 1 (Rocky 10) — make-rpm.sh + clean room landed and measured
+10/10 on rockylinux:10; rpm.yml workflow + docs pending. Stage 2 (Rocky 9)
+pending. Companion to [PACKAGING.md](PACKAGING.md) (the deb plan); decisions
+there carry over.**
 
 One `.rpm` per Rocky major — compiler prefix plus a cp314 sysroot — published
 as GitHub Release assets on the **same** `pyc-linux-x86_64` release as the
@@ -55,6 +56,10 @@ containers or against the published artifacts.
 | `-lz` link gap on RHEL | reproduces (PACKAGING finding (a)): needs `zlib-devel`; a bare container failed `unable to find library -lz` until it was installed |
 | `build-python-sysroot.sh` portability | distro-neutral — apt/dnf lines are failure hints only (the RHEL dnf command list is already in-script); CPython `configure` honors `CC`/`CXX`; `--no-pgo` ≈ 4 min vs 20–40 min with PGO |
 | `compiler/tools/pyc` prebuilt trap | the dev tree carries an untracked prebuilt binary; `make` says "pyc up to date" and skips the build. Not in git → fresh CI checkouts build for real. Local/container measurement must `make clean` first |
+| RHEL clang symlink chain | `clang++-22 -> clang++ -> clang -> clang-22` (one real binary). Hiding the unversioned name breaks the versioned symlink too — the deb's pin test doesn't transfer; the rpm clean room uses a fake-compiler search-order test instead |
+| rpm brp post-install chain | `redhat-rpm-config` (pulled by `rpm-build`) appends brp scripts to `%install`: `check-rpaths` rejects the sysroot RUNPATHs, `brp-python-bytecompile` would bytecompile 3.14 stdlib with the system python, `brp-mangle-shebangs` rewrites sysroot shebangs. All disabled via `%define __os_install_post %{nil}` → the rpm ships the staged prefix byte-identical (what `dpkg-deb` does) |
+| rpm auto-requires vs the sysroot | the bundled sysroot's ELFs generate requires dnf cannot resolve on el10: `libbz2.so.1.0` (el10 ships `libbz2.so.1` — different soname), `NCURSESW6_*`/`NCURSES6_TINFO_*` nodes (el10's ncurses-libs provides no versioned symbols), shebang interpreters under the build machine's path. The sysroot subtree is excluded from auto-requires (`__global_requires_exclude_from` / `__elf_exclude_path`); the compiler binary's own shlibs (libc/libstdc++/libgcc versioned deps) are kept — parity with the deb, where `dpkg-shlibdeps` measured exactly the compiler binary |
+| rpm build-id links | rpm's packaging adds `/usr/lib/.build-id/<xx>/<hash>` symlinks into the package (98 in the el10 build) pointing at the bundled ELFs — standard rpm mechanism, auto-removed on uninstall, not from the brp chain |
 
 ## Stage 1 — Rocky 10 (steps)
 
