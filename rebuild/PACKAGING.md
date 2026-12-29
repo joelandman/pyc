@@ -7,6 +7,10 @@ as GitHub Release assets next to the existing tarballs. Targets: Ubuntu
 24.04 LTS (noble) and 26.04 LTS (resolute), amd64. The tarballs are unchanged;
 the deb is additive.
 
+**Rocky Linux 9/10 (.rpm) support is planned in
+[ROCKY.md](ROCKY.md)** — same release, staged Rocky 10 → Rocky 9, decisions
+there carry over from this plan.
+
 ## Decisions (locked 2026-12-28)
 
 1. **Channel: GitHub Releases `.deb` assets.** No PPA. A source-build PPA is
