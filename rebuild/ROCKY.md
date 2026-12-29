@@ -132,7 +132,9 @@ containers or against the published artifacts.
 4. Clean room on `rockylinux:9` (and re-run el10): the el9 sysroot's numpy
    wheel must import (expected fine — manylinux ≥ 2.28 vs glibc 2.34 —
    but measured, not assumed).
-5. Docs: Rocky 9 section; the el9 sysroot tag documented.
+5. Docs: Rocky 9 section (README + USAGE §1.3 + pack-pyc.yml release
+   notes) — drop the "Rocky 9 landing next" caveat. No el9 sysroot tag to
+   document: approach A bundles the sysroot inside the rpm.
 
 **Stage 2 done when:** the published el9 rpm passes the clean room on
 `rockylinux:9`.

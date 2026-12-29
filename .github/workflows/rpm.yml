@@ -2,14 +2,17 @@
 # rebuild/ROCKY.md). Upload-only to the release: pack-pyc.yml owns the
 # release notes nightly and rewriting them here would oscillate.
 #
-# The build runs inside a rockylinux:10 container (docker run): the
-# compiler must be built on-target (ROCKY.md decision 3) and rpmbuild +
-# clang 22.1.8 live in RHEL AppStream. The sysroot is the published noble
-# tarball (downloaded, not rebuilt) — measured green on el10 (ROCKY.md).
-#
-# Stage 1 = el10 only. el9 needs an el9-built sysroot (stage 2: the noble
-# libpython references GLIBC_2.35/2.38, Rocky 9 has 2.34) — it joins this
-# workflow once rebuild/ROCKY.md stage 2 lands.
+# Two jobs, one per Rocky major — the sysroots are NOT interchangeable:
+#   rpm-el10 — rockylinux:10 container; compiler built on-target, sysroot
+#     is the published noble tarball (downloaded, not rebuilt). Noble's
+#     libpython runs on el10's glibc 2.39 (measured green).
+#   rpm-el9  — rockylinux:9 container; compiler AND sysroot built
+#     on-target, because the noble libpython references GLIBC_2.35/2.38 and
+#     Rocky 9 has 2.34. The el9 sysroot is gcc-built (no CC override): the
+#     sysroot's verify probes re-link libpython.a with gcc, and a clang
+#     thin-LTO .a is rejected (ROCKY.md stage 2, measured).
+# In both, the compiler must be built on-target (ROCKY.md decision 3);
+# rpmbuild + clang 22.1.8 live in RHEL AppStream.
 name: rpm
 
 on:
@@ -95,4 +98,86 @@ jobs:
           else
             gh release create "$tag" "$ARCHIVE" --title "pyc linux x86_64" \
               --notes "Prebuilt pyc .rpm (Rocky 10): compiler prefix + cp314 sysroot (rebuild/ROCKY.md)."
+          fi
+
+  rpm-el9:
+    runs-on: ubuntu-24.04
+    # The el9 sysroot is built here (not downloaded): a gcc PGO+LTO CPython
+    # build is 20-40 min (measured), plus compiler + rpm + the numpy wheel
+    # check. Sized with margin; the el10 job is far cheaper because it
+    # downloads the published noble sysroot.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: devel
+          fetch-depth: 0     # git describe for lib/pyc/pyc-prefix.json
+
+      - name: Build .rpm (rockylinux:9)
+        id: rpm
+        run: |
+          set -euo pipefail
+          version="0.$(date -u +%Y%m%d)"
+          name="pyc-${version}-1.el9.x86_64.rpm"
+          mkdir -p "$RUNNER_TEMP/rpm-out"
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/repo" \
+            -v "$RUNNER_TEMP/rpm-out:/out" \
+            rockylinux:9 bash -c '
+              set -euo pipefail
+              dnf install -y -q rpm-build make tar xz python3 git-core clang lld \
+                gcc gcc-c++ pkgconf-pkg-config zlib-devel openssl-devel \
+                libffi-devel which
+              # optional stdlib modules: best-effort (no gdbm-devel on el9)
+              for p in bzip2-devel sqlite-devel readline-devel ncurses-devel \
+                       libuuid-devel tk-devel; do
+                dnf install -y -q "$p" >/dev/null 2>&1 || echo "skip $p"
+              done
+              # The container runs as root but the mounted workspace is owned
+              # by the runner uid; without this git describe hits the
+              # dubious-ownership guard and pyc-prefix.json loses provenance.
+              git config --global --add safe.directory /repo
+              # el9 sysroot, built on-target. Default gcc (NOT CC=clang): the
+              # verify probes re-link libpython.a with gcc and reject clang
+              # thin-LTO bitcode (ROCKY.md stage 2). PGO+LTO + require-wheel
+              # match the noble sysroot (sysroot.yml); the numpy wheel is what
+              # the clean room proves (CHARTER I7).
+              /repo/tools/build-python-sysroot.sh \
+                --version 3.14.7 --tier 1 \
+                --prefix /sysroot/cp314-3.14.7-tier1 \
+                --src-root /src \
+                --require-wheel \
+                --jobs "$(nproc)"
+              PYC_SYSROOT=/sysroot/cp314-3.14.7-tier1 \
+                /repo/tools/install-pyc.sh --prefix /stage --copy-sysroot
+              /repo/tools/make-rpm.sh --prefix /stage \
+                --version "'"$version"'" -o "/out/'"$name"'"
+            '
+          archive="$RUNNER_TEMP/rpm-out/$name"
+          [ -f "$archive" ] || { echo "no rpm at $archive"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          docker run --rm -v "$RUNNER_TEMP/rpm-out:/out:ro" rockylinux:9 \
+            rpm -qip "/out/$name"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.rpm.outputs.version }}_el9.rpm
+          path: ${{ steps.rpm.outputs.archive }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE: ${{ steps.rpm.outputs.archive }}
+          NAME: ${{ steps.rpm.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag=pyc-linux-x86_64
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$ARCHIVE" --clobber
+          else
+            gh release create "$tag" "$ARCHIVE" --title "pyc linux x86_64" \
+              --notes "Prebuilt pyc .rpm (Rocky 9): compiler prefix + cp314 sysroot (rebuild/ROCKY.md)."
           fi
