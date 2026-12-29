@@ -1,10 +1,10 @@
 # Rocky Linux support — .rpm releases (9 and 10)
 
-**Status: stage 1 (Rocky 10) DONE — make-rpm.sh + rpm.yml landed, the
-published el10 rpm passes the clean room 10/10, docs added. Stage 2
-(Rocky 9) pending: it needs an el9-built sysroot (step 0 measures
-build-python-sysroot.sh on rockylinux:9 first). Companion to
-[PACKAGING.md](PACKAGING.md) (the deb plan); decisions there carry over.**
+**Status: stage 1 (Rocky 10) DONE — published el10 rpm clean-room 10/10,
+docs added. Stage 2 (Rocky 9) in progress — step 0 measured green (el9
+sysroot builds, libpython max GLIBC 2.34); el9 sysroot CI job + el9 rpm +
+clean room remain. Companion to [PACKAGING.md](PACKAGING.md) (the deb plan);
+decisions there carry over.**
 
 One `.rpm` per Rocky major — compiler prefix plus a cp314 sysroot — published
 as GitHub Release assets on the **same** `pyc-linux-x86_64` release as the
@@ -89,11 +89,19 @@ containers or against the published artifacts.
 
 ## Stage 2 — Rocky 9 (steps)
 
-1. **Step 0, the one remaining unknown: measure a full sysroot build on
-   `rockylinux:9`.** `build-python-sysroot.sh` end-to-end (deps: the
-   in-script dnf list; `CC`/`CXX` = clang 22.1.8), `--no-pgo` first for
-   speed, then with PGO. Record the exact dnf dep set the build needed and
-   the resulting libpython's max GLIBC reference (expected ≤ 2.34).
+1. **Done 2026-12-29 — step 0 measured green.** `build-python-sysroot.sh`
+   end-to-end on `rockylinux:9` (`CC`/`CXX` = clang 22.1.8, `--no-pgo`,
+   `--no-wheel-check`): exit 0, `python3.14` runs and imports
+   ssl/bz2/lzma/sqlite3, and `libpython3.14.so.1.0`'s max GLIBC reference
+   is **2.34** — the el9 ceiling (the noble build's is 2.35/2.38, which is
+   exactly why el9 needs its own sysroot). Exact dep set: required
+   `gcc gcc-c++ make pkgconf-pkg-config zlib-devel openssl-devel
+   libffi-devel clang lld python3 git patch xz`; optional (best-effort)
+   `bzip2-devel sqlite-devel readline-devel ncurses-devel libuuid-devel
+   tk-devel`. Two el9 quirks: the base image's `curl-minimal` already
+   provides `curl` (installing full `curl` conflicts), and there is no
+   `gdbm-devel` (optional — the `_gdbm` module is simply absent). PGO
+   build + the numpy wheel are the remaining stage-2 work.
 2. CI el9 sysroot job (extend `sysroot.yml` or a sibling workflow)
    publishing the el9 sysroot asset (proposed: new tag
    `sysroot-cp314-linux-x86_64-el9`, asset
