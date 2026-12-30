@@ -325,6 +325,71 @@ std::vector<std::string> collect_sysroot_dirs(const std::string& exe) {
     return out;
 }
 
+// `pyc --help` / `pyc -h`. stdout, exit 0 — help is information, not a
+// diagnostic. Descriptions are kept in step with USAGE.md §2/§5 (the
+// user guide is the reference; this is the at-a-terminal summary). The
+// full description and worked examples live in the pyc(1) man page.
+void print_help() {
+    std::fputs(
+        "usage: pyc [OPTIONS] FILE\n"
+        "       pyc --fetch-sysroot\n"
+        "       pyc --list-python-targets\n"
+        "\n"
+        "Compile a Python program to a native, self-contained executable. pyc\n"
+        "parses with the target CPython (the sysroot), lowers to LLVM IR, and\n"
+        "links against CPython's static libpython: the result is an ordinary\n"
+        "ELF binary that needs nothing from pyc at run time.\n"
+        "\n"
+        "Options:\n"
+        "  -o OUT                write the executable to OUT (default: a.out)\n"
+        "  -O0 | -O1 | -O2 | -O3\n"
+        "                        optimization for the generated code (default:\n"
+        "                        -O1; runtime objects are always -O2). -O0 has\n"
+        "                        no LTO; -O1 and up use thin LTO when ld.lld\n"
+        "                        is present.\n"
+        "  --python=X.Y          select the target Python version among the\n"
+        "                        installed sysroots (selects a target, not a\n"
+        "                        second compiler)\n"
+        "  --python-abi=ABI      require a specific target ABI (cp314, cp314t)\n"
+        "  -std=pyX.Y            language level the target parses at; must be\n"
+        "                        <= the runtime's version\n"
+        "  --sysroot DIR         use exactly this CPython sysroot\n"
+        "  --python-sysroot DIR  alias of --sysroot\n"
+        "  --fetch-sysroot       download + install the default sysroot, then\n"
+        "                        compile FILE if given, else exit\n"
+        "  --list-python-targets print the selected target and every sysroot\n"
+        "                        pyc can see\n"
+        "  --emit-llvm           write the generated LLVM IR to -o instead of\n"
+        "                        a binary\n"
+        "  --keep                keep the scratch dir (generated IR, runtime\n"
+        "                        objects) for inspection\n"
+        "  --trace               link the tracing core; activate at run time\n"
+        "                        with PYC_TRACE=FILE (Perfetto/Chrome-JSON)\n"
+        "  --flamegraph          link the sampler core; activate at run time\n"
+        "                        with PYC_FLAMEGRAPH=FILE.svg (99 Hz, SVG)\n"
+        "  --                    end of options; the next arg is the input\n"
+        "  -h, --help            print this help and exit\n"
+        "\n"
+        "Environment (compile time):\n"
+        "  PYC_SYSROOT=DIR       sysroot to use (searched after --sysroot)\n"
+        "  PYC_PYTHON=X.Y        same as --python=X.Y\n"
+        "  PYC_CXX=COMPILER      C++ compiler for the link stage (default:\n"
+        "                        first of clang++-22, clang++ on PATH; LLVM 22)\n"
+        "  PYC_LTO=auto|off      LTO policy (default auto: thin LTO when\n"
+        "                        ld.lld exists and -O is not -O0)\n"
+        "  PYC_FETCH=1           fetch the sysroot on first compile if none\n"
+        "  PYC_GITHUB_REPO, PYC_SYSROOT_TAG, PYC_SYSROOT_ASSET\n"
+        "                        override the --fetch-sysroot source\n"
+        "\n"
+        "Exit status is 0 iff an executable was produced at -o (or the\n"
+        "requested action completed); a nonzero exit leaves no output file and\n"
+        "prints diagnostics to stderr. An unsupported construct names the\n"
+        "construct, file, line, and reason.\n"
+        "\n"
+        "Full description and worked examples: the pyc(1) man page.\n",
+        stdout);
+}
+
 }  // namespace
 
 int pyc_driver_main(int argc, char** argv) {
@@ -349,6 +414,7 @@ int pyc_driver_main(int argc, char** argv) {
             if (a.rfind(k + "=", 0) == 0) return a.substr(k.size() + 1);
             return std::string();
         };
+        if (a == "--help" || a == "-h") { print_help(); return 0; }
         if (a == "-o") { if (++i < argc) out = argv[i]; }
         else if ((a == "--sysroot" || a == "--python-sysroot")) {
             std::string v = val("--sysroot"), w = val("--python-sysroot");
