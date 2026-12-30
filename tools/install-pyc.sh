@@ -10,6 +10,7 @@
 # Layout:
 #   DIR/bin/pyc
 #   DIR/lib/pyc/{pyc_parse,include,src/rt,install-sysroot.sh,pyc-prefix.json}
+#   DIR/share/man/man1/pyc.1
 #   DIR/sysroots/cp314-3.14.7-tier1/   (optional)
 #
 # After this, DIR/bin/pyc works with no PYC_SYSROOT / repo cwd.
@@ -88,6 +89,13 @@ cp -f "$REPO/tools/install-sysroot.sh" "$PREFIX/lib/pyc/install-sysroot.sh"
 chmod +x "$PREFIX/lib/pyc/install-sysroot.sh"
 find "$PREFIX/lib/pyc" -type d -name '__pycache__' -exec rm -rf {} +
 find "$PREFIX/lib/pyc" -name '*.pyc' -delete
+
+# The man page ships with the prefix (tarball users get it under their
+# prefix; the deb/rpm additionally symlink it onto the system man path so
+# `man pyc` works out of the box).
+info "man page"
+mkdir -p "$PREFIX/share/man/man1"
+cp -f "$REPO/man/pyc.1" "$PREFIX/share/man/man1/pyc.1"
 
 git_rev="$(git -C "$REPO" describe --always --dirty --tags 2>/dev/null || echo unknown)"
 python3 - "$PREFIX/lib/pyc/pyc-prefix.json" "$git_rev" "$(uname -m)" "$(uname -s)" <<'PY'

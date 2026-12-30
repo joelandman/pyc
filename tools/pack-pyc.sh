@@ -48,7 +48,7 @@ os="$(uname -s | tr '[:upper:]' '[:lower:]')"
 OUT="$(mkdir -p "$(dirname "$OUT")" && cd "$(dirname "$OUT")" && pwd)/$(basename "$OUT")"
 
 if (( DRY_RUN )); then
-  printf '  would: install-pyc.sh --prefix STAGE%s && tar -C STAGE -cJf %q bin lib sysroots\n' \
+  printf '  would: install-pyc.sh --prefix STAGE%s && tar -C STAGE -cJf %q bin lib sysroots share\n' \
     "$( (( WITH_SYSROOT )) && echo ' --copy-sysroot' || echo ' --no-sysroot' )" "$OUT"
   exit 0
 fi
@@ -73,5 +73,5 @@ mkdir -p "$(dirname "$OUT")"
 tar -C "$STAGE" -cJf "$OUT" \
   --exclude='__pycache__' \
   --exclude='*.pyc' \
-  bin lib sysroots
+  bin lib sysroots share
 info "wrote $OUT ($(wc -c < "$OUT") bytes)"

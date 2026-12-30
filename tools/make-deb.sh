@@ -7,8 +7,10 @@
 # sysroot relative to /proc/self/exe, so the /usr/bin symlink is safe):
 #   /opt/pyc/bin/pyc
 #   /opt/pyc/lib/pyc/{pyc_parse,include,src/rt,install-sysroot.sh,pyc-prefix.json}
+#   /opt/pyc/share/man/man1/pyc.1
 #   /opt/pyc/sysroots/cp314-3.14.7-tier1/
 #   /usr/bin/pyc -> /opt/pyc/bin/pyc
+#   /usr/share/man/man1/pyc.1 -> /opt/pyc/share/man/man1/pyc.1
 #
 # Depends:    clang-22 — Ubuntu 24.04: from apt.llvm.org (llvm.sh 22);
 #             Ubuntu 26.04: official archive. Plus zlib1g-dev (the link
@@ -89,11 +91,14 @@ compgen -G "$STAGE/sysroots/cp314-*/pyc-sysroot.json" >/dev/null \
   || die "staged prefix has no cp314 sysroot (the fat deb requires one)"
 
 info "assemble $ROOT"
-mkdir -p "$ROOT/opt/pyc" "$ROOT/usr/bin" "$ROOT/DEBIAN"
-cp -a "$STAGE/bin" "$STAGE/lib" "$STAGE/sysroots" "$ROOT/opt/pyc/"
+mkdir -p "$ROOT/opt/pyc" "$ROOT/usr/bin" "$ROOT/usr/share/man/man1" "$ROOT/DEBIAN"
+cp -a "$STAGE/bin" "$STAGE/lib" "$STAGE/sysroots" "$STAGE/share" "$ROOT/opt/pyc/"
 find "$ROOT" -type d -name '__pycache__' -prune -exec rm -rf {} +
 find "$ROOT" -name '*.pyc' -delete
 ln -s /opt/pyc/bin/pyc "$ROOT/usr/bin/pyc"
+# `man pyc` out of the box: the system man path points at the prefix copy
+# (same pattern as the /usr/bin/pyc symlink).
+ln -s /opt/pyc/share/man/man1/pyc.1 "$ROOT/usr/share/man/man1/pyc.1"
 
 # Measured shlibs deps for the binary as installed (dpkg-shlibdeps wants a
 # source-format control next to CWD even in -O mode; pipefail makes the

@@ -17,8 +17,10 @@
 # sysroot relative to /proc/self/exe, so the /usr/bin symlink is safe):
 #   /opt/pyc/bin/pyc
 #   /opt/pyc/lib/pyc/{pyc_parse,include,src/rt,install-sysroot.sh,pyc-prefix.json}
+#   /opt/pyc/share/man/man1/pyc.1
 #   /opt/pyc/sysroots/cp314-3.14.7-tier1/
 #   /usr/bin/pyc -> /opt/pyc/bin/pyc
+#   /usr/share/man/man1/pyc.1 -> /opt/pyc/share/man/man1/pyc.1
 #
 # Requires: clang, zlib-devel, glibc-devel, libstdc++-devel (ROCKY.md
 #           decision 6 — declared explicitly even where the clang chain
@@ -159,15 +161,20 @@ Dual-licensed like CPython 3.14+: PSF-2.0 or Zero-Clause BSD.
 
 %install
 rm -rf %{buildroot}
-mkdir -p %{buildroot}/opt/pyc %{buildroot}/usr/bin
-cp -a "$STAGE"/bin "$STAGE"/lib "$STAGE"/sysroots %{buildroot}/opt/pyc/
+mkdir -p %{buildroot}/opt/pyc %{buildroot}/usr/bin %{buildroot}/usr/share/man/man1
+cp -a "$STAGE"/bin "$STAGE"/lib "$STAGE"/sysroots "$STAGE"/share %{buildroot}/opt/pyc/
 ln -s /opt/pyc/bin/pyc %{buildroot}/usr/bin/pyc
+# `man pyc` out of the box: the system man path points at the prefix copy
+# (same pattern as the /usr/bin/pyc symlink). Uncompressed: the brp chain
+# that would gzip it is disabled above (ship the prefix byte-identical).
+ln -s /opt/pyc/share/man/man1/pyc.1 %{buildroot}/usr/share/man/man1/pyc.1
 find %{buildroot} -type d -name '__pycache__' -prune -exec rm -rf {} +
 find %{buildroot} -name '*.pyc' -delete
 
 %files
 /opt/pyc
 /usr/bin/pyc
+/usr/share/man/man1/pyc.1
 
 %changelog
 * $(date -u '+%a %b %d %Y') Joe Landman <joe.landman@gmail.com> - $VERSION-1

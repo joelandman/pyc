@@ -5,8 +5,8 @@
 # Runs INSIDE the container as root and exercises the full user contract:
 # install (dnf resolves Requires + auto shlib deps), zero-env compile+run
 # (sysroot auto-discovery + the clang++-22 pin), Tier-1 (no libpython),
-# foreign-cwd compile, numpy import (I7 wheel support), remove. Exits 0
-# iff every check passes.
+# foreign-cwd compile, numpy import (I7 wheel support), man page installed
+# (man pyc), remove. Exits 0 iff every check passes.
 #
 # Measured 2026-12-29 against the el10 build: see rebuild/ROCKY.md.
 # RHEL-family notes: AppStream carries clang 22.1.8 on both 9 and 10
@@ -36,6 +36,13 @@ dnf -q install -y "$RPM" >/dev/null 2>&1 || bad "dnf install rpm"
 rpm -q pyc >/dev/null 2>&1 && ok "rpm -q pyc" || bad "rpm -q pyc"
 [ -L /usr/bin/pyc ] && ok "symlink /usr/bin/pyc present" || bad "symlink missing"
 [ "$(readlink /usr/bin/pyc 2>/dev/null)" = "/opt/pyc/bin/pyc" ] && ok "symlink target /opt/pyc/bin/pyc" || bad "symlink target"
+# The man page ships in the prefix (guaranteed). A system symlink
+# (/usr/share/man/man1/pyc.1 -> the prefix copy) is also packaged, but the
+# rockylinux base images set dnf tsflags=nodocs, which skips files rpm
+# classifies as documentation (/usr/share/man/*). The /opt prefix copy is
+# not a doc path and always lands, so check it. (Standard Rocky installs
+# do not set nodocs, so the symlink lands there as well.)
+[ -e /opt/pyc/share/man/man1/pyc.1 ] && ok "man page installed" || bad "man page missing (/opt/pyc/share/man/man1/pyc.1)"
 
 mkdir -p /work && cd /work
 printf 'print("hello from pyc")\n' > hello.py

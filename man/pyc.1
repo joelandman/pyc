@@ -1,0 +1,303 @@
+.\" pyc(1) - the pyc compiler driver.
+.\" Source of truth for option semantics: USAGE.md section 2 (options), section 5
+.\" (environment), section 7 (trace/flamegraph), section 8 (wheels). Keep the three in
+.\" step when options change.
+.TH PYC 1 "2026-12-29" "pyc 0.20261229" "User Commands"
+.SH NAME
+pyc \- compile a Python program to a native, self\-contained executable
+.SH SYNOPSIS
+.B pyc
+[\fIOPTIONS\fR] \fIFILE\fR
+.br
+.B pyc
+\fB\-\-fetch\-sysroot\fR
+.br
+.B pyc
+\fB\-\-list\-python\-targets\fR
+.SH DESCRIPTION
+.B pyc
+is an ahead\-of\-time compiler for Python. It parses
+.IR FILE " with the target CPython (the " sysroot "), lowers the resulting
+typed AST to LLVM IR in process, and links a native executable against
+CPython's static
+.IR libpython .
+The result is an ordinary ELF executable: it carries no
+.IR libpython " to ship, bundles no runtime, and needs nothing from " pyc
+at run time - only the standard library it was compiled against.
+.PP
+Correctness is differential against the CPython oracle:
+.B pyc
+exits 0 iff an executable was produced at
+.BR \-o ;
+any nonzero exit leaves no output file and prints diagnostics to stderr.
+An unsupported construct is a compile error that names the construct, the
+file, the line, and the reason - never a wrong value.
+.PP
+The host that
+.I runs
+.B pyc
+must have clang++/LLVM 22 on PATH (or
+.BR PYC_CXX ):
+the link stage compiles the generated IR and the runtime trampoline with it.
+The sysroot is the
+.I target
+(the CPython your program embeds); it is not the compiler.
+.SH OPTIONS
+.TP
+.B \-o \fIOUT\fR
+Write the executable to
+.IR OUT .
+Default:
+.IR a.out .
+.TP
+.B \-O0  \-O1  \-O2  \-O3
+Optimization level for the generated code. Default:
+.BR \-O1 .
+The runtime objects are always built
+.BR \-O2 .
+At
+.B \-O0
+there is no link\-time optimization;
+.B \-O1
+and above enable thin LTO automatically when
+.B ld.lld
+is present (the fast path; without it
+.B pyc
+still links, just with slower binaries).
+.TP
+.B \-\-python=\fIX.Y\fR
+Select the target Python version among the installed sysroots. This
+selects a
+.I target
+(the CPython your program embeds), not a second compiler. A missing
+version is an error that lists what is installed.
+.TP
+.B \-\-python\-abi=\fIABI\fR
+Require a specific target ABI, e.g.\&
+.IR cp314 " or " cp314t " (free\-threaded). A sysroot whose ABI does not match is an error.
+.TP
+.B \-std=\fIpyX.Y\fR
+The language level the target parses at (the feature version). It must be
+less than or equal to the runtime's version.
+.TP
+.B \-\-sysroot \fIDIR\fR
+.br
+.B \-\-python\-sysroot \fIDIR\fR
+Use exactly the CPython sysroot at
+.IR DIR .
+It must contain
+.IR pyc\-sysroot.json " or " bin/python3* .
+The two spellings are aliases.
+.TP
+.B \-\-fetch\-sysroot
+Download and install the default sysroot from the project's GitHub
+releases, then compile
+.I FILE
+if one was given, otherwise exit. See
+.B \-\-fetch\-sysroot
+in the environment section for the source overrides.
+.TP
+.B \-\-list\-python\-targets
+Print the selected target and every sysroot
+.B pyc
+can see, then exit.
+.TP
+.B \-\-emit\-llvm
+Write the generated LLVM IR to the
+.B \-o
+file (e.g.\&
+.BR \-o " " hello.ll )
+instead of linking a binary. Useful for inspection.
+.TP
+.B \-\-keep
+Keep the scratch directory (generated IR, runtime objects) for inspection
+instead of removing it after the link.
+.TP
+.B \-\-trace
+Link the tracing core into the binary. It is dormant unless activated at
+run time with
+.BR PYC_TRACE =\fIFILE\fR
+(a Perfetto / Chrome\-JSON trace, one NDJSON line per event). See
+EXAMPLES below.
+.TP
+.B \-\-flamegraph
+Link the stack\-sampling core into the binary. It is dormant unless
+activated at run time with
+.BR PYC_FLAMEGRAPH =\fIFILE\fR.svg
+(99 Hz sampling by default, a self\-contained SVG written at exit).
+.TP
+.B \-\-
+End of options. The next argument is treated as the input file even if it
+begins with a hyphen.
+.TP
+.B \-h  \-\-help
+Print a usage summary to stdout and exit 0.
+.SH ENVIRONMENT
+.SS Compile time (the driver)
+.TP
+.B PYC_SYSROOT=\fIDIR\fR
+The sysroot to use; searched after
+.BR \-\-sysroot .
+The same variable serves the differential harness as its oracle, so
+subject and oracle are the same CPython by construction.
+.TP
+.B PYC_PYTHON=\fIX.Y\fR
+Same as
+.BR \-\-python=X.Y .
+.TP
+.B PYC_CXX=\fICOMPILER\fR
+The C++ compiler for the link stage. Default: the first of
+.BR clang++\-22 " or " clang++
+found on PATH. It must be LLVM 22.
+.TP
+.B PYC_LTO=\fIAUTO | off\fR
+Link\-time optimization policy. Default
+.B auto:
+thin LTO when
+.B ld.lld
+exists and the optimization level is not
+.BR \-O0 .
+.B off
+disables it.
+.TP
+.B PYC_FETCH=1
+Fetch the sysroot on the first compile when none is found (the same effect
+as running
+.B pyc \-\-fetch\-sysroot
+once).
+.TP
+.B PYC_GITHUB_REPO , PYC_SYSROOT_TAG , PYC_SYSROOT_ASSET
+Override the
+.B \-\-fetch\-sysroot
+source. Defaults:
+.IR joelandman/pyc ,
+.IR sysroot\-cp314\-linux\-x86_64 ,
+.IR cp314\-3.14.7\-tier1\-x86_64.tar.xz .
+.SS Run time (the compiled binary)
+These activate the instrumentation cores that
+.B \-\-trace
+and
+.B \-\-flamegraph
+link in. Without them an instrumented build behaves identically to an
+unflagged one.
+.TP
+.B PYC_TRACE=\fIFILE\fR
+Write a Perfetto (Chrome\-JSON) trace of the run to
+.IR FILE .
+Set
+.B PYC_TRACE_LINES=1
+to additionally emit line events (opt\-in; a per\-event cost).
+.TP
+.B PYC_FLAMEGRAPH=\fIFILE\fR.svg
+Write a self\-contained flamegraph SVG to
+.IR FILE
+at exit.
+.B PYC_FLAMEGRAPH_HZ=\fIN\fR
+sets the sample rate (default 99).
+.TP
+.B PYTHONHOME=\fIDIR\fR
+Explicit standard\-library location for the compiled binary.
+.SH EXIT STATUS
+.TP
+.B 0
+An executable was produced at
+.B \-o
+(or the requested action - help, list targets, fetch - completed).
+.TP
+nonzero
+No output file was left behind; diagnostics went to stderr. An unsupported
+construct names the construct, file, line, and reason.
+.SH EXAMPLES
+.SS Compile and run
+.nf
+pyc hello.py -o hello
+\&./hello
+.fi
+.SS Pick the optimization level
+.nf
+pyc prog.py -O2 -o prog
+.fi
+.SS Inspect the generated LLVM IR instead of linking
+.nf
+pyc prog.py -o prog.ll --emit-llvm
+.fi
+.SS See the targets (sysroots) pyc can use
+.nf
+pyc --list-python-targets
+.fi
+.SS Fetch a sysroot, then compile
+.nf
+pyc --fetch-sysroot          # download + install the default sysroot
+pyc hello.py -o hello && ./hello
+.fi
+.SS Target a specific Python version and language level
+.nf
+pyc prog.py --python=3.14 -std=py3.12 -o prog
+.fi
+.SS Trace and flamegraph a run
+Build once with the flag(s); the same binary serves clean and measured
+runs - activation is per run, via the environment:
+.nf
+pyc hot.py -o hot --trace --flamegraph
+
+\&./hot                                  # clean run: no env vars, no overhead
+PYC_TRACE=hot.ndjson ./hot             # Perfetto trace (open in ui.perfetto.dev)
+PYC_FLAMEGRAPH=hot.svg ./hot           # 99 Hz sampling -> self-contained SVG
+.fi
+.SS Use a C\-extension wheel (NumPy and friends)
+The published sysroot ships without third\-party packages, so install into
+a
+.I copy
+of it (the primary stays pristine; the binary finds packages through the
+sysroot it was linked against). Tier 1 links
+.BR \-rdynamic ,
+so
+.B dlopen
+works and a compiled binary loads prebuilt wheels exactly as CPython does:
+.nf
+SRC=$HOME/opt/py-sysroots/cp314-3.14.7-tier1
+DST=$SRC-numpy
+cp -a "$SRC" "$DST"
+sed -i "s|$SRC|$DST|g" "$DST/pyc-sysroot.json"   # manifest paths -> the copy
+env -u LD_LIBRARY_PATH "$DST/bin/python3.14" -m pip install numpy
+
+PYC_SYSROOT="$DST" pyc wheel.py -o wheel          # wheel.py: import numpy; ...
+\&./wheel
+ldd wheel | grep -i libpython                     # -> (nothing)
+.fi
+.SS Virtual environments, pip, and uv
+A CPython venv (python3.14 -m venv, uv venv) isolates a project's packages for
+the interpreter, but a venv is not a pyc sysroot. pyc links against the static
+libpython and needs the python-config beside the target interpreter; a venv
+carries neither, so pointing --sysroot at one is refused:
+.nf
+$ pyc prog.py --sysroot .venv -o prog
+pyc: no python-config next to /home/you/proj/.venv/bin/python3
+.fi
+Run and test the program with a venv the normal way; the packages a compiled
+binary sees come from the sysroot copy it was linked against, never from the
+venv. Fill that copy with pip (clear LD_LIBRARY_PATH first: a shadowing host
+libpython otherwise breaks the sysroot's C extensions), or with uv, which
+needs no pip bootstrap:
+.nf
+SRC=$HOME/opt/py-sysroots/cp314-3.14.7-tier1
+DST=$SRC-app
+cp -a "$SRC" "$DST"
+sed -i "s|$SRC|$DST|g" "$DST/pyc-sysroot.json"
+env -u LD_LIBRARY_PATH "$DST/bin/python3.14" -m pip install requests
+uv pip install --python "$DST/bin/python3.14" requests
+PYC_SYSROOT="$DST" pyc prog.py -o prog
+\&./prog
+.fi
+.SH SEE ALSO
+Full guide:
+.IR USAGE.md " (in the repository) and the docs site,"
+https://joelandman.github.io/pyc/ .
+.PP
+The repository: https://github.com/joelandman/pyc
+.SH DIAGNOSTICS
+Unsupported constructs, a missing sysroot, a missing
+.BR clang++ ,
+and a target/version mismatch are reported on stderr with the reason.
+.B pyc
+never prints program output to its own stderr.
