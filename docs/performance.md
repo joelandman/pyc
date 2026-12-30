@@ -22,12 +22,12 @@ and its speedup over CPython on that level.
 
 | workload | class | CPython (s) | O0 | O1 | O2 | O3 |
 | --- | --- | --- | --- | --- | --- | --- |
-| **pidigits** | numeric | 96 | 84s · 1.14× | 85s · 1.13× | 89s · 1.08× | 85s · 1.13× |
-| **matmul** | numeric | 127 | 114s · 1.12× | 108s · 1.11× | 105s · 1.15× | 105s · 1.13× |
-| **spectralnorm** | numeric | 92 | 82s · 1.12× | 86s · 1.06× | 86s · 1.06× | 84s · 1.10× |
-| **nqueens** | pure-python | 64 | 58s · 1.10× | 55s · 1.16× | 57s · 1.12× | 55s · 1.16× |
-| **ast_parse** | pure-python | 68 | 73s · 0.94× | 73s · 0.94× | 73s · 0.93× | 72s · 0.95× |
-| **decimal_pi** | c-bound | 141 | 141s · 1.00× | 141s · 1.00× | 141s · 1.00× | 141s · 1.00× |
+| **pidigits** | numeric | 40 | 31s · 1.29× | 31s · 1.31× | 31s · 1.32× | 31s · 1.31× |
+| **matmul** | numeric | 46 | 40s · 1.15× | 39s · 1.18× | 40s · 1.14× | 41s · 1.12× |
+| **spectralnorm** | numeric | 41 | 29s · 1.38× | 30s · 1.36× | 30s · 1.36× | 30s · 1.35× |
+| **nqueens** | pure-python | 29 | 25s · 1.18× | 25s · 1.18× | 27s · 1.11× | 25s · 1.18× |
+| **ast_parse** | pure-python | 45 | 41s · 1.10× | 40s · 1.12× | 40s · 1.12× | 40s · 1.13× |
+| **decimal_pi** | c-bound | 42 | 43s · 1.00× | 42s · 1.00× | 42s · 1.00× | 42s · 1.00× |
 
 [PERF_TABLE:END]
 
@@ -83,12 +83,14 @@ a compiler earns a wrong reputation (`CHARTER I5`, `I9`).
 
 ### Sizing
 
-Each workload is sized so that **a single CPython run lands in the ~60–180 s
-band** (target ~120 s). That is large enough that process startup is a small
-fraction of the measurement, and the per-level difference between pyc and
-CPython is well above the run-to-run noise floor. They are a separate set from
-the fast smoke/full perf sets — kept out of their baselines and variance model,
-which were characterised at one-to-two seconds.
+Each workload is sized so that **a single CPython run takes tens of seconds,
+not one or two** — large enough that process startup is a small fraction of
+the measurement, and the per-level difference between pyc and CPython is well
+above the run-to-run noise floor. (The set was originally sized against a
+~60–180 s band; the band is a property of the host, not the program — the
+same pinned workloads run 29–46 s under CPython on this machine.) They are a
+separate set from the fast smoke/full perf sets — kept out of their baselines
+and variance model, which were characterised at one-to-two seconds.
 
 ### Options and links
 
@@ -112,6 +114,6 @@ it never gates on the table, because the alerts are warnings until run-to-run
 variance is characterised. The per-workload compile/run timeouts, the oracle,
 and the artifacts directory are all explicit flags on that command.
 
-<sub>Measured against CPython 3.14.7 on this machine. Re-run
-`make -C verify perf-table` for the current numbers — the table here is spliced
-from that command's output.</sub>
+<sub>Measured against CPython 3.14.7 on host `hal9k` (git `9618e7b`,
+2026-12-30). Re-run `make -C verify perf-table` for the current numbers — the
+table here is spliced from that command's output.</sub>
