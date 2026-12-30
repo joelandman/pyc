@@ -30,6 +30,52 @@ measurement + re-baseline): [NATIVE_PATH_FINDING.md](NATIVE_PATH_FINDING.md),
 [PERF_PLAN.md](PERF_PLAN.md). The re-baseline is P3 there; the table
 above stays the committed baseline until it lands.
 
+## 2026-12-30 — optimize-sweep table re-measured on hal9k and republished: ast_parse flips to a win
+
+Re-measured the published optimize-sweep (`make -C verify perf-table`, the
+numbers behind docs/performance.md and the site) and republished it. Docs
+on `devel` (`1af557c`); the measured compiler is `9618e7b`. Run: 6 workloads
+× `-O0..-O3`, 1 warmup + 7 timed runs per side, median; 4.1 h; host hal9k
+(32 cores), oracle sysroot 3.14.7 (banner Oct 28 2026). Record:
+`verify/perf-table.json` (gitignored, as designed) — no MISMATCH, no
+DID_NOT_COMPILE; workload pins and harness unchanged since 7e4e9c8 (the
+set's introduction), so every movement is the compiler, not the setup.
+Preflight: `make -C verify fast` 919/919 (100%) immediately before the run.
+
+| workload | class | December table | this run |
+|---|---|---|---|
+| pidigits | numeric | 1.08–1.14× | **1.29–1.32×** |
+| spectralnorm | numeric | 1.06–1.12× | **1.35–1.38×** |
+| matmul | numeric | 1.11–1.15× | 1.12–1.18× |
+| nqueens | pure-python | 1.10–1.16× | 1.11–1.18× |
+| ast_parse | pure-python | 0.93–0.95× | **1.10–1.13×** |
+| decimal_pi | c-bound | 1.00× | 1.00× |
+
+- **The one sub-1× cell is now a win.** ast_parse (call-dense; every AST
+  node a constructor call) measured 0.93–0.95× in the December table —
+  "pyc does not win" — and now measures 1.10–1.13×. The numeric loops moved
+  too: pidigits +0.2, spectralnorm +0.3. decimal_pi stays at the C-bound
+  floor (1.00×), as it should.
+- **Absolute seconds are host-local, and the December record's host is not
+  preserved** (its JSON is gitignored). CPython medians run 29–46 s here on
+  the same pinned workloads the December table measured at 64–141 s. Per
+  this file's comparability rule the published quantity is the side-by-side
+  speedup ratio; the page footer now names host, git sha, and date so the
+  next re-record has something to be compared against.
+- **Docs follow the run (AGENTS.md).** The Sizing paragraph claimed a
+  ~60–180 s band; on hal9k the same pins run 29–46 s. Corrected: the band
+  is a property of the host, not the program. Spliced
+  `verify/perf-table.md` into docs/performance.md and docs/index.md between
+  the PERF_TABLE markers.
+- **The §7 shadow stays scrubbed.** The host shell's default
+  `LD_LIBRARY_PATH` (`/home/joe/local/lib`, libpython 3.14.5) is exactly
+  the source of the 2026-12-25 defect; `child_env` strips it on both sides
+  and the record's oracle banner confirms 3.14.7. The flag for manual runs
+  stands.
+- **Report-only, as ever.** The gate stays closed; `perf/baseline.json`
+  (smoke set — a different set) is untouched. Pages deployed `1af557c` and
+  the live page was verified to serve the new cells.
+
 ## 2026-12-28 — P2h-ii integrated: route B landed (float-arg frameless); the int-arg trade accepted (Option 1)
 
 Integrated on `devel` (`3e0bd62`, merge from `p2h-ii`): **P2h-ii**
