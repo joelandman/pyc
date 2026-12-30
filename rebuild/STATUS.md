@@ -30,6 +30,57 @@ measurement + re-baseline): [NATIVE_PATH_FINDING.md](NATIVE_PATH_FINDING.md),
 [PERF_PLAN.md](PERF_PLAN.md). The re-baseline is P3 there; the table
 above stays the committed baseline until it lands.
 
+## 2026-12-30 — P1/H2 engagement seam re-measured at HEAD: gates pass, blanket force-direct is a net loss on the published table
+
+The engagement re-measure (`notes/p1-h2-remeasure.md`, base `9012d1a`,
+hal9k, oracle 3.14.7). Question: P1's H2 policy (`PYC_P1_FORCE_DIRECT=1`,
+arm the native trampoline at creation for every function) failed its I1
+gate in the P1 era (913/914, silent wrong answer) and lost on nbody
+(0.58×); both stated blockers have since been fixed (C20 frame-liveness,
+P2e value-forwarding). Does it pass now, and what does it buy?
+
+**Gates: yes.** `make -C verify fast` 919/919, `verify` 941/941 ("nothing
+regressed" vs the committed baseline), the P1-era I1 cases
+(`except_exc_collect`, both weakref liveness probes) pass, canaries 10/10
+correct under both policies, all six perf workloads stdout-identical to
+the oracle under H2. One new non-impactful stderr divergence decoded:
+`float_pow.py` — pyc's native traceback printer emits the legacy caret
+style where CPython 3.14 renders fine-grained error locations
+(`~~^~` spans); stderr-only, a candidate work item for the printer, not
+an H2 blocker. spec_diff under H2 shows only the documented
+compile-time-adaptive-state shape.
+
+**Performance: no — blanket force-direct regresses 38–72% on three of
+six published workloads and gains on none.** Same-day control run
+reproduces yesterday's published −O2 cells within ±0.03 (host clean);
+H2 then measures pidigits 1.26×, matmul 0.69×, spectralnorm 0.42×,
+nqueens 0.32×, ast_parse 1.07×, decimal_pi 1.00× (vs control
+1.30/1.11/1.38/1.15/1.09/1.00). The canaries predicted the direction —
+H2 wins accumulator shapes (s_int +87%, s_unused +40%, s_float +10%,
+s_unpack +12%) and loses call-dense ones (s_call family −23…−25%, s_obj
+−18%) — but not the magnitude: at workload scale, forfeiting ceval's
+adaptive specialization while paying the trampoline tax per call costs
+recursive/call-dense shapes 3–4×. None of the six published workloads
+is an accumulator shape, so even a shape-conditional policy would not
+move the table.
+
+**Falsified expectation, recorded.** The P1-era record measured this
+same seam at nqueens 12.7× and spectralnorm 1.43× (pre-P2e/P2g/P2h-ii
+base); at HEAD it measures 0.32×/0.42×, while the s_float canary payoff
+reproduces exactly (1.74× then, 1.739× now). The seam works; the
+call-dense payoff inverted somewhere in the P1-base→HEAD window. Open
+follow-up: bisect that window (candidates: P2e, P2g, P2h frameless
+bodies, C18/C19/C20). Until then the nqueens-headroom hope is not
+evidence for this seam.
+
+Method note: the first H2 perf attempt wrote 49 GB of `--trace`
+artifacts to tmpfs `/tmp` (pidigits 26 GB, spectralnorm 23 GB), which
+contaminated its last timed cells and killed three compiles on disk
+quota. Cleaned; re-measured `--no-artifacts` (the regression reproduced
+— the contamination had not created it); attribution artifacts now go
+to `/nfs/pyc-perf-art-20261230/` (disk-backed, both policies). Do not
+run artifacted full-table perf on tmpfs again.
+
 ## 2026-12-30 — optimize-sweep table re-measured on hal9k and republished: ast_parse flips to a win
 
 Re-measured the published optimize-sweep (`make -C verify perf-table`, the

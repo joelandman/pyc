@@ -26,6 +26,11 @@ perf-full-art/
 verify/perf-table.json
 verify/perf-table.md
 verify/perf-table-artifacts/
+verify/perf-table-ctrl-default-O2.json
+verify/perf-table-h2-O2.json
+verify/perf-table-h2-O2-attempt1.json
+verify/perf-table-canary-default.json
+verify/perf-table-canary-h2.json
 
 /c.err
 /c.out
