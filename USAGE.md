@@ -571,6 +571,47 @@ it can be left out of the copy. This is the documented way to ship an app with
 third-party C-extension wheels: one self-contained binary plus the sysroot copy
 it was built against.
 
+### 8.2 Dependencies: virtual environments, pip, and uv
+
+The sysroot copy above is pyc's answer to a virtual environment. A CPython venv
+(`python3.14 -m venv`, `uv venv`) isolates a project's packages for the
+*interpreter*; pyc needs an isolated tree for the *compiler* — one carrying the
+`python-config` and the static `libpython.a` the link stage consumes. A venv
+has neither, so pyc refuses to compile against it:
+
+```console
+$ pyc prog.py --sysroot .venv -o prog
+pyc: no python-config next to /home/you/proj/.venv/bin/python3
+```
+
+A venv is still useful beside pyc — run and test the program with it the normal
+way — but the packages a *compiled* binary sees come from the sysroot copy it
+was linked against (§8.1), never from a venv.
+
+Fill that copy with either tool; both write the copy's `site-packages` and
+leave the pristine primary alone:
+
+```bash
+SRC=$HOME/opt/py-sysroots/cp314-3.14.7-tier1
+DST=$SRC-app
+cp -a "$SRC" "$DST"
+sed -i "s|$SRC|$DST|g" "$DST/pyc-sysroot.json"
+
+# pip — clear LD_LIBRARY_PATH first (§5.4): a shadowing host libpython breaks
+# the sysroot's C extensions, and pip is no exception.
+env -u LD_LIBRARY_PATH "$DST/bin/python3.14" -m pip install requests
+
+# ...or uv — no pip bootstrap, no LD_LIBRARY_PATH dance, far faster:
+uv pip install --python "$DST/bin/python3.14" requests
+
+PYC_SYSROOT="$DST" pyc prog.py -o prog
+./prog
+```
+
+`uv` is the shorter path when present; `pip` is always there (the sysroot ships
+it). If `uv` warns about hardlinking across filesystems, re-run with
+`--link-mode=copy`.
+
 ---
 
 ## 9. Troubleshooting
@@ -585,6 +626,8 @@ it was built against.
 | CPython-side check "fails" with a version-matching interpreter | a shadowed `libpython` on `LD_LIBRARY_PATH` (conda, local) outranks the sysroot's RUNPATH | `env -u LD_LIBRARY_PATH "$SYSROOT/bin/python3.14" ...` (§5.4) |
 | compile works here, binary won't start on the target box | target glibc older than the sysroot's build host (manifest `"glibc"`) | build/run the sysroot on a newer base, or deploy where the glibc matches |
 | `pip install` inside the primary sysroot | the primary must stay pristine (it is the published/oracle sysroot) | install into a copy (§8) |
+| `pyc: no python-config next to .../bin/python3` | `--sysroot`/`PYC_SYSROOT` points at a virtual environment | a venv is not a pyc sysroot (no `python-config`, no `libpython.a`); use a sysroot copy (§8.2) |
+| `pip`/`-m pip` dies: `undefined symbol: _PyType_AllocNoTrack` (or similar) from a sysroot C extension | a shadowing host `libpython` on `LD_LIBRARY_PATH` outranks the sysroot's (§5.4) | re-run with `env -u LD_LIBRARY_PATH` |
 | `install.sh --uninstall` refuses: `not a pyc install: no .../pyc-prefix.json` | the prefix was not made by `install.sh` / `install-pyc.sh` | point `--prefix` at the right directory, or `--force` |
 | `install.sh` (or `pyc --fetch-sysroot`) refuses the downloaded sysroot: `version mismatch: manifest claims X, interpreter is Y` | since 2026-11-10 the verify pins the tree's own libpython, so this is a genuinely bad asset; on pre-2026-11-10 assets the same error could also be a broken RUNPATH (the published asset) whose launcher fell back to the host's libpython | pre-fix asset: rebuild the tree (§1.6) — post-fix trees are relocatable and pass; do not work around the check |
 
