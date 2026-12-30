@@ -68,11 +68,11 @@ Six deterministic programs, one per performance class the sweep distinguishes:
 
 | Workload | Class | What it exercises |
 |---|---|---|
-| `pidigits` | numeric | Big-integer arithmetic, growing operands (the spigot produces one more digit per step). The unboxing target |
+| `pidigits` | numeric | Big-integer arithmetic, growing operands (the spigot produces one more digit per step). Not an unboxing target: the operands exceed i64 early, and the int slots deopt on overflow by design |
 | `matmul` | numeric | Type-stable float triple loop; the cost-dominating inner loop where narrowing pays |
 | `spectralnorm` | numeric | Repeated `O(N²)` float passes; the call/float loop |
 | `nqueens` | pure-python | Bitmask backtracking; call depth and combinatorial branching |
-| `ast_parse` | pure-python | `ast.parse` of generated source; every AST node is a constructor call, so native dispatch is the win |
+| `ast_parse` | pure-python | `ast.parse` of generated source. Measured on 3.14: the parse is C-internal — one `C:compile` slice holds 99.1% of the work-time and `ast.parse` fires 2 PY events — so the Python-level work here is source construction, not node construction |
 | `decimal_pi` | c-bound | `decimal` (C `_decimal`) Chudnovsky series; the honest floor pyc is compared against the C runtime |
 
 A workload is a real program with a **pinned, deterministic input** — fixed

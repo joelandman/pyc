@@ -3,8 +3,12 @@
 # Perf-table workload (optimize sweep). The source is built in memory from
 # fixed patterns (no file, no randomness, no clock), so the input is identical
 # on every run and every machine; the harness records its length as the input
-# pin. `ast.parse` is pure Python (call-dense: every node is a constructor
-# call) -- the class where native dispatch is expected to win.
+# pin. Measured on CPython 3.14 (2026-12-30): `ast.parse` is C-internal --
+# one `C:compile` slice holds 99.1% of the work-time and `ast.parse` fires
+# 2 PY events, so the Python-level work here is source construction, not
+# node construction. (An earlier revision of this header claimed "every
+# node is a constructor call" -- measured false for 3.14; corrected per
+# AGENTS.md: when a doc disagrees with a verify run, fix the doc.)
 #
 # SIZED for the ~60-180 s band. Cost scales with the source size (number of
 # generated lines), so FUNCS is large enough to dominate startup.

@@ -39,7 +39,10 @@ on `devel` (`1af557c`); the measured compiler is `9618e7b`. Run: 6 workloads
 (32 cores), oracle sysroot 3.14.7 (banner Oct 28 2026). Record:
 `verify/perf-table.json` (gitignored, as designed) — no MISMATCH, no
 DID_NOT_COMPILE; workload pins and harness unchanged since 7e4e9c8 (the
-set's introduction), so every movement is the compiler, not the setup.
+set's introduction). Attribution of the movement is unresolved (corrected
+2026-12-30 after the engagement research; see the bullet below): the
+December record's host was not preserved, and the workloads' hot paths are
+ceval/C-internal, so pyc-codegen attribution is structurally weak.
 Preflight: `make -C verify fast` 919/919 (100%) immediately before the run.
 
 | workload | class | December table | this run |
@@ -51,11 +54,19 @@ Preflight: `make -C verify fast` 919/919 (100%) immediately before the run.
 | ast_parse | pure-python | 0.93–0.95× | **1.10–1.13×** |
 | decimal_pi | c-bound | 1.00× | 1.00× |
 
-- **The one sub-1× cell is now a win.** ast_parse (call-dense; every AST
-  node a constructor call) measured 0.93–0.95× in the December table —
-  "pyc does not win" — and now measures 1.10–1.13×. The numeric loops moved
-  too: pidigits +0.2, spectralnorm +0.3. decimal_pi stays at the C-bound
-  floor (1.00×), as it should.
+- **The one sub-1× cell moved above 1.00× — attribution unresolved
+  (corrected 2026-12-30).** ast_parse measured 0.93–0.95× in the December
+  table and 1.10–1.13× in this run. The "call-dense; every AST node a
+  constructor call" description this entry originally carried is measured
+  false for 3.14 (the parse is C-internal: one `C:compile` slice holds
+  99.1% of work-time; `ast.parse` fires 2 PY events), and the numeric rows
+  are ceval/C-internal too — so the movements are NOT claimed as compiler
+  wins here: the sweep is flat across -O, the December record's host was
+  not preserved, and the measured L1i layout cliff (±14% wall at flat
+  instructions) makes host/link-state the more likely cause. decimal_pi
+  stays at the C-bound floor (1.00×), as it should. The published numbers
+  stand as a fresh same-session hal9k measurement; the engagement
+  re-measure quantifies where the time actually goes.
 - **Absolute seconds are host-local, and the December record's host is not
   preserved** (its JSON is gitignored). CPython medians run 29–46 s here on
   the same pinned workloads the December table measured at 64–141 s. Per
