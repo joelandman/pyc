@@ -156,29 +156,138 @@ static PyObject* matmul_d(PyObject* A, PyObject* B, int N) {
     return C;
 }
 
+// ---- (e): pyc-fusion-faithful per-element access ----
+// Mirrors what pyc's float fusion would emit per element, on the SAME i-j-k
+// order + scalar accumulator as (c), so (e)-(c) isolates the per-element
+// ACCESS overhead pyc pays and the probe's raw ob_item/ob_fval does not:
+//   - IntBox(k): the i64 loop var boxed to a PyLong key (PyLong_FromLongLong)
+//   - ListGet: exact-list + exact-int-key + bounds check + PyList_GET_ITEM +
+//     Py_INCREF (mirrors pyc_rt_list_get); the new ref is DECREF'd later
+//   - FloatUnbox: PyFloat_CheckExact + ob_fval (mirrors pyc_rt_unbox_float)
+// A[i] is hoisted per row (loop-invariant); j is boxed once per (i,j) (a
+// captured value in pyc, boxed at the call site); only k is boxed per iter.
+static PyObject* pyc_list_get(PyObject* obj, PyObject* key) {
+    if (!PyList_CheckExact(obj) || !PyLong_CheckExact(key)) {
+        PyErr_SetString(PyExc_TypeError, "probe-e: list_get miss");
+        return nullptr;
+    }
+    Py_ssize_t idx = PyLong_AsSsize_t(key);
+    if (idx == -1 && PyErr_Occurred()) return nullptr;
+    if (idx < 0 || idx >= PyList_GET_SIZE(obj)) {
+        PyErr_SetString(PyExc_IndexError, "probe-e: index out of range");
+        return nullptr;
+    }
+    PyObject* item = PyList_GET_ITEM(obj, idx);
+    Py_INCREF(item);
+    return item;
+}
+static double pyc_unbox_float(PyObject* o) {
+    if (!PyFloat_CheckExact(o)) {
+        PyErr_SetString(PyExc_TypeError, "probe-e: unbox_float miss");
+        return 0.0;  // error set; caller checks PyErr_Occurred
+    }
+    return PyFloat_AS_DOUBLE(o);
+}
+static PyObject* matmul_e(PyObject* A, PyObject* B, int N) {
+    PyObject* C = PyList_New(N);
+    for (int i = 0; i < N; i++) {
+        PyObject* ib = PyLong_FromLongLong(i);
+        PyObject* Ai = pyc_list_get(A, ib);          // A[i], hoisted per row
+        Py_DECREF(ib);
+        if (!Ai) { Py_DECREF(C); return nullptr; }
+        PyObject* row = PyList_New(N);
+        for (int j = 0; j < N; j++) {
+            PyObject* jb = PyLong_FromLongLong(j);   // j boxed once per (i,j)
+            double s = 0.0;
+            for (int k = 0; k < N; k++) {
+                PyObject* kb = PyLong_FromLongLong(k);   // IntBox(k) per iter
+                PyObject* a_ik = pyc_list_get(Ai, kb);   // A[i][k]
+                PyObject* Bk   = pyc_list_get(B, kb);    // B[k]
+                PyObject* b_kj = pyc_list_get(Bk, jb);   // B[k][j]
+                double da = pyc_unbox_float(a_ik);
+                double db = pyc_unbox_float(b_kj);
+                Py_DECREF(a_ik); Py_DECREF(Bk); Py_DECREF(b_kj); Py_DECREF(kb);
+                s += da * db;
+            }
+            PyList_SET_ITEM(row, j, PyFloat_FromDouble(s));  // box once
+            Py_DECREF(jb);
+        }
+        PyList_SET_ITEM(C, i, row);
+        Py_DECREF(Ai);
+    }
+    return C;
+}
+
+// ---- (f): pyc-fusion access with an i64-keyed list-get (no PyLong boxing) ----
+// Identical to (e) except the list access takes a raw Py_ssize_t index, exactly
+// as the proposed pyc_rt_list_get_i64 helper would. (e) - (f) isolates the
+// per-element key-boxing cost the helper removes; (f) - (c) is the residual
+// ListGet-check + refcount overhead that remains even with i64 keys.
+static PyObject* pyc_list_get_i64(PyObject* obj, Py_ssize_t idx) {
+    if (!PyList_CheckExact(obj)) {
+        PyErr_SetString(PyExc_TypeError, "probe-f: list_get miss");
+        return nullptr;
+    }
+    if (idx < 0 || idx >= PyList_GET_SIZE(obj)) {
+        PyErr_SetString(PyExc_IndexError, "probe-f: index out of range");
+        return nullptr;
+    }
+    PyObject* item = PyList_GET_ITEM(obj, idx);
+    Py_INCREF(item);
+    return item;
+}
+static PyObject* matmul_f(PyObject* A, PyObject* B, int N) {
+    PyObject* C = PyList_New(N);
+    for (int i = 0; i < N; i++) {
+        PyObject* Ai = pyc_list_get_i64(A, i);       // A[i], raw idx
+        if (!Ai) { Py_DECREF(C); return nullptr; }
+        PyObject* row = PyList_New(N);
+        for (int j = 0; j < N; j++) {
+            double s = 0.0;
+            for (int k = 0; k < N; k++) {
+                PyObject* a_ik = pyc_list_get_i64(Ai, k);
+                PyObject* Bk   = pyc_list_get_i64(B, k);
+                PyObject* b_kj = pyc_list_get_i64(Bk, j);
+                double da = pyc_unbox_float(a_ik);
+                double db = pyc_unbox_float(b_kj);
+                Py_DECREF(a_ik); Py_DECREF(Bk); Py_DECREF(b_kj);
+                s += da * db;
+            }
+            PyList_SET_ITEM(row, j, PyFloat_FromDouble(s));
+        }
+        PyList_SET_ITEM(C, i, row);
+        Py_DECREF(Ai);
+    }
+    return C;
+}
+
 // ---- bit-identity check: every variant vs the CPython baseline, element-wise
 static bool verify(PyObject* Ca, PyObject* Cb, PyObject* Cc, PyObject* Cd,
-                   int N, std::string& first_mismatch) {
+                   PyObject* Ce, int N, std::string& first_mismatch) {
     for (int i = 0; i < N; i++) {
         PyObject* ra = PyList_GetItem(Ca, i);
         PyObject* rb = PyList_GetItem(Cb, i);
         PyObject* rc = PyList_GetItem(Cc, i);
         PyObject* rd = Cd ? PyList_GetItem(Cd, i) : nullptr;
+        PyObject* re = Ce ? PyList_GetItem(Ce, i) : nullptr;
         for (int j = 0; j < N; j++) {
             double va = PyFloat_AsDouble(PyList_GetItem(ra, j));
             double vb = PyFloat_AsDouble(PyList_GetItem(rb, j));
             double vc = PyFloat_AsDouble(PyList_GetItem(rc, j));
             double vd = rd ? PyFloat_AsDouble(PyList_GetItem(rd, j)) : va;
+            double ve = re ? PyFloat_AsDouble(PyList_GetItem(re, j)) : va;
             // data is well-behaved positive floats (no NaN/-0), so == is a
             // valid bit-identity check; also compare raw bits for rigor.
-            uint64_t ba, bb, bc, bd;
+            uint64_t ba, bb, bc, bd, be;
             memcpy(&ba, &va, 8); memcpy(&bb, &vb, 8);
             memcpy(&bc, &vc, 8); memcpy(&bd, &vd, 8);
-            if (ba != bb || ba != bc || (rd && ba != bd)) {
+            memcpy(&be, &ve, 8);
+            if (ba != bb || ba != bc || ba != be
+                || (rd && ba != bd) || (re && ba != be)) {
                 char buf[200];
                 snprintf(buf, sizeof buf,
-                         "C[%d][%d]: oracle=%a b=%a c=%a d=%a",
-                         i, j, va, vb, vc, vd);
+                         "C[%d][%d]: oracle=%a b=%a c=%a d=%a e=%a",
+                         i, j, va, vb, vc, vd, ve);
                 first_mismatch = buf;
                 return false;
             }
@@ -271,8 +380,9 @@ int main(int argc, char** argv) {
     PyObject* code_a = Py_CompileString(expr, "<probe_a>", Py_eval_input);
     if (!code_a) { PyErr_Print(); Py_Finalize(); return 2; }
 
-    std::vector<double> ta, tb, tc, td;
-    PyObject *Ca = nullptr, *Cb = nullptr, *Cc = nullptr, *Cd = nullptr;
+    std::vector<double> ta, tb, tc, td, te, tf;
+    PyObject *Ca = nullptr, *Cb = nullptr, *Cc = nullptr, *Cd = nullptr,
+             *Ce = nullptr, *Cf = nullptr;
 
     // warmup (discarded)
     Ca = (PyObject*)PyEval_EvalCode(code_a, dict, dict);
@@ -283,6 +393,10 @@ int main(int argc, char** argv) {
     if (!Cc) { PyErr_Print(); return 2; }
     Cd = matmul_d(A, B, N);
     if (!Cd) { PyErr_Print(); return 2; }
+    Ce = matmul_e(A, B, N);
+    if (!Ce) { PyErr_Print(); return 2; }
+    Cf = matmul_f(A, B, N);
+    if (!Cf) { PyErr_Print(); return 2; }
 
     for (int r = 0; r < runs; r++) {
         auto t0 = Clock::now();
@@ -316,14 +430,42 @@ int main(int argc, char** argv) {
         td.push_back(el);
         Py_DECREF(Cd);
         Cd = cd;
+
+        t0 = Clock::now();
+        PyObject* ce = matmul_e(A, B, N);
+        el = since(t0);
+        if (!ce) { PyErr_Print(); return 2; }
+        te.push_back(el);
+        Py_DECREF(Ce);
+        Ce = ce;
+
+        t0 = Clock::now();
+        PyObject* cf = matmul_f(A, B, N);
+        el = since(t0);
+        if (!cf) { PyErr_Print(); return 2; }
+        tf.push_back(el);
+        Py_DECREF(Cf);
+        Cf = cf;
     }
 
     double ma = run_min(ta), mb = run_min(tb), mc = run_min(tc),
-           md = run_min(td);
+           md = run_min(td), me = run_min(te), mf = run_min(tf);
 
     // ---- bit-identity gate ----
     std::string mismatch;
-    bool ok = verify(Ca, Cb, Cc, Cd, N, mismatch);
+    bool ok = verify(Ca, Cb, Cc, Cd, Ce, N, mismatch);
+    // (f) does the same math as (e); verify it against the oracle directly.
+    for (int i = 0; i < N && ok; i++) {
+        PyObject* rf = PyList_GetItem(Cf, i);
+        PyObject* ra = PyList_GetItem(Ca, i);
+        for (int j = 0; j < N; j++) {
+            uint64_t bff, baa;
+            double vf = PyFloat_AsDouble(PyList_GetItem(rf, j));
+            double vaa = PyFloat_AsDouble(PyList_GetItem(ra, j));
+            memcpy(&bff, &vf, 8); memcpy(&baa, &vaa, 8);
+            if (bff != baa) { ok = false; break; }
+        }
+    }
 
     printf("\n=== results (min of %d, seconds) ===\n", runs);
     printf("  (a) CPython boxed sum()         : %8.4f   [baseline]\n", ma);
@@ -333,9 +475,19 @@ int main(int argc, char** argv) {
            mc, ma / mc);
     printf("  (d) restructured i-k-j + fval   : %8.4f   speedup vs (a): %.3fx\n",
            md, ma / md);
+    printf("  (e) pyc-fusion access (boxed)   : %8.4f   speedup vs (a): %.3fx\n",
+           me, ma / me);
+    printf("  (f) pyc-fusion access (i64 key) : %8.4f   speedup vs (a): %.3fx\n",
+           mf, ma / mf);
     printf("  (b) vs (c) [getter isolate]     : %.3fx\n", mb / mc);
     printf("  (c) vs (d) [restructure gain]   : %.3fx\n", mc / md);
-    printf("\n  bit-identity (a==b==c==d): %s\n", ok ? "PASS" : "FAIL");
+    printf("  (e) vs (c) [access overhead]    : (e) is %.3fx SLOWER than (c)\n",
+           me / mc);
+    printf("  (e) vs (f) [key-boxing cost]    : (e) is %.3fx SLOWER than (f)\n",
+           me / mf);
+    printf("  (f) vs (c) [residual access]    : (f) is %.3fx SLOWER than (c)\n",
+           mf / mc);
+    printf("\n  bit-identity (a==b==c==d==e==f): %s\n", ok ? "PASS" : "FAIL");
     if (!ok) printf("  first mismatch: %s\n", mismatch.c_str());
 
     // ---- full-workload projection: map onto matmul.py's shape.

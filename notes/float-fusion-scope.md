@@ -162,11 +162,15 @@ restructure's 3.8× on the table worth chasing. Do not bundle (d) into (c).
 2. ~~**Primitive shape**~~ — **RESOLVED**: reuse `ListGet`+`FloatUnbox` for the
    value read (no `pyc_rt_float_at`); the new piece is an **i64-keyed
    list-get** (see risk 2b). Helper-vs-IR-op shape is an implementation detail.
-2b. **Per-element key boxing (NEW, from the verify)** — `ListGet` requires a
-   boxed `PyLong` key; the i64 loop variable would be `IntBox`ed every iteration
-   (~10⁹ PyLong allocs at the pin), a cost the probe's raw-C-index does not pay.
-   The i64-keyed list-get (scope §2) is the fix; its absence would pull realized
-   (c) below the 10× ceiling. Magnitude needs the item-2 prototype to measure.
+2b. ~~**Per-element key boxing**~~ — **MEASURED 2026-12-31**:
+   `notes/float-key-boxing-cost.md`. `ListGet` requires a boxed `PyLong` key;
+   the i64 loop variable would be `IntBox`ed every iteration (~10⁹ PyLong allocs
+   at the pin). Probe decomposition at N=1000: key-boxing costs **2.30×** (e vs
+   f), the residual list+refcount **2.01×** (f vs c), total access overhead
+   **4.63×** (e vs c). The i64-keyed list-get (scope §2) recovers the 2.30×;
+   pyc-style access lands at ~5.14× (vs the 10.35× raw ceiling), so realized (c)
+   sits between 2.23× (boxed key) and 5.14× (i64 key), below the 10× ceiling but
+   far above today's matmul cell. Helper is worth building.
 3. **Gate conservatism** — the syntactic element gate must not fuse shapes
    whose fallback is untested; keep it to the matmul shape first.
 4. **Policy engagement** — the win's size under default vs H2 (the inner sum

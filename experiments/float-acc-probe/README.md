@@ -20,6 +20,8 @@ lists, and times four implementations of the `C = A@B` inner sum, gated on
 | (b) | C++ scalar-double accumulator, borrowed list access + `PyFloat_AsDouble` |
 | (c) | (b) + **direct `ob_fval` reads** after exact-type checks (the "lightweight getter") |
 | (d) | (c) + **loop restructure** to i-k-j order (row-major B access, accumulator row in L1) |
+| (e) | **pyc-fusion access, boxed key** — mirrors pyc's per-element `IntBox(k)` + `ListGet` + `FloatUnbox` + decrefs on (c)'s i-j-k order (isolates pyc's access overhead) |
+| (f) | (e) with an **i64-keyed list-get** (raw `Py_ssize_t`, no `PyLong`) — isolates the key-boxing cost the proposed helper removes |
 
 ## Build & run
 
@@ -48,6 +50,15 @@ C computation): (c) → 10.1× oracle, (d) → 34.5× oracle. N=200 sanity: (d)
 
 The three levers multiply (2.45 × 4.29 × 3.81 ≈ 39.9). The baseline (a)
 matches the oracle (~44.6 s), so the probe measures the real shape.
+
+## (e)/(f) — pyc-fusion access overhead (2026-12-31)
+
+Added to quantify what pyc's fusion actually pays per element vs the raw (c)
+ceiling. N=1000 (min of 2, `probe-n1000-boxing.log`): (e) boxed-key access
+**2.23×**, (f) i64-key access **5.14×** vs CPython. Key-boxing cost (e vs f)
+**2.30×**; residual list+refcount (f vs c) **2.01×**; total (e vs c) **4.63×**.
+Bit-identity (a==b==c==d==e==f): PASS. Full decomposition + implications in
+`notes/float-key-boxing-cost.md`.
 
 ## Caveat
 

@@ -9,6 +9,7 @@ a.out.*
 *.o
 *.ll
 *.s
+experiments/float-acc-probe/probe
 
 __pycache__/
 *.pyc

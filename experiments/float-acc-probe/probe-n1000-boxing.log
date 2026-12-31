@@ -1,0 +1,24 @@
+probe: fingerprint(sum of A) = 47999842.000000
+probe: N=1000  runs=2  sysroot=/home/joe/opt/py-sysroots/cp314-3.14.7-tier1
+
+=== results (min of 2, seconds) ===
+  (a) CPython boxed sum()         :  44.4608   [baseline]
+  (b) scalar-acc + AsDouble       :  18.6933   speedup vs (a): 2.378x
+  (c) scalar-acc + direct fval    :   4.2975   speedup vs (a): 10.346x
+  (d) restructured i-k-j + fval   :   1.1051   speedup vs (a): 40.232x
+  (e) pyc-fusion access (boxed)   :  19.9119   speedup vs (a): 2.233x
+  (f) pyc-fusion access (i64 key) :   8.6545   speedup vs (a): 5.137x
+  (b) vs (c) [getter isolate]     : 4.350x
+  (c) vs (d) [restructure gain]   : 3.889x
+  (e) vs (c) [access overhead]    : (e) is 4.633x SLOWER than (c)
+  (e) vs (f) [key-boxing cost]    : (e) is 2.301x SLOWER than (f)
+  (f) vs (c) [residual access]    : (f) is 2.014x SLOWER than (c)
+
+  bit-identity (a==b==c==d==e==f): PASS
+
+=== full-workload projection (shared build = 0.167s) ===
+  oracle-shaped full (build + C_a)      =  44.628s
+  (c) full (build + C_c)                =   4.465s  -> 9.996x vs oracle
+  (d) full (build + C_d)                =   1.272s  -> 35.076x vs oracle
+
+VERDICT: design WINS (headroom confirmed)
