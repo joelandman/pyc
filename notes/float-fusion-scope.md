@@ -63,28 +63,50 @@ The float fusion reuses the skeleton (gate → dispatch → synthetic `<sumcomp>
 
 ### 2. `compiler/src/rt/support.cpp` — the fast-access primitive
 
-A runtime helper (LTO-inlined into generated code, since the runtime is
-LTO-inlined) doing the gated direct read, e.g.
+**Resolved by `notes/float64-accumulator-verify.md`: the value-read primitive
+already exists — do NOT add `pyc_rt_float_at`.** The gated direct read is the
+composition of two existing runtime helpers, which *are* the probe's (c) design:
+
+- `pyc_rt_list_get` (support.cpp:2374): exact-list + bounds check → direct
+  `PyList_GET_ITEM` (no protocol call); subclass/negative/out-of-range is a miss
+  (rc=0) → codegen runs the `PyObject_GetItem` protocol.
+- `pyc_rt_unbox_float` (support.cpp:2349): `PyFloat_CheckExact` → direct
+  `PyFloat_AS_DOUBLE`; non-exact → 0 (deopt edge).
+
+`ListGet` + `FloatUnbox` are IR ops with fast/deopt edges, so the I2-required
+gated read + boxed fallback is expressible by composing them.
+
+**The one new piece the verify surfaced — an i64-keyed list-get.** `ListGet`
+takes a *boxed* key and `pyc_rt_list_get` requires `PyLong_CheckExact(key)`;
+there is no i64-keyed variant. The fusion's loop variable `k` is an i64 SSA
+value, so subscripting would `IntBox` it (a `PyLong_FromLongLong` allocation)
+*every iteration* — ~N³ = 10⁹ times for the pin, a cost the probe's raw-C-index
+(c) does not pay and which would pull realized (c) below its 10× ceiling. To
+approach the ceiling, add a small helper, e.g.
 
 ```
-bool pyc_rt_float_at(PyObject* obj, Py_ssize_t idx, double* out);
-// exact-list check + bounds check + exact-float check on obj[idx];
-// on success writes ((PyFloatObject*)item)->ob_fval to *out and returns true;
-// on any failure returns false (caller takes the boxed fallback).
+int pyc_rt_list_get_i64(PyObject* obj, Py_ssize_t idx, PyObject** out);
+// same exact-list + bounds check as pyc_rt_list_get, but takes the raw index
+// (no PyLong key); returns 1 + *out on hit, 0 on miss (caller falls back).
 ```
 
-Shape is TBD: this could be a plain helper, or a new IR op with a
-success/failure edge (mirroring `RangeGuard`'s native/boxed branch) so codegen
-can emit the branch. **Open question:** whether to add an IR op or call the
-helper — decide at implementation; the helper is the lower-risk first cut.
+squarely within I2 (the check + boxed-miss fallback are unchanged). Shape
+(plain helper vs IR op with a fallback edge, mirroring `RangeGuard`) is a
+implementation detail; the helper is the lower-risk first cut.
 
 ### 3. `compiler/src/codegen.cpp` — lower the float load + accumulator
 
 Emit the fast-load op/helper call, the scalar-double accumulator arithmetic
-(`add double`), and the fallback branch. **Open question:** confirm the IR has
-a scalar-`double` (Float64) *local* type for `.accf` — P2h-ii added float-param
-typing ('d' direct machinery), but a scalar-double accumulator local may need
-to be added or confirmed. This is the main unknown; verify before estimating.
+(`fadd double`), and the fallback branch. **Resolved by
+`notes/float64-accumulator-verify.md`: no codegen change is needed for the
+accumulator.** `Float64` is a first-class IR type (`ir.hpp:29`); the accumulator
+is an SSA value carried by the *same* type-generic `Phi` op the i64 fusion uses
+(`codegen.cpp:1613` switches `Float64→"double"`), and `FloatAdd/Sub/Mul` already
+emit `fadd/fsub/fmul` (`codegen.cpp:1809`). Measured on the current compiler:
+the i64 fusion emits a loop-carried `phi i64` + `sadd.with.overflow` accumulator,
+and a float program emits 27 `phi double` + `fadd/fmul/fdiv double` — so a
+`Float64` loop accumulator emits `phi double` + `fadd double` with no new
+mechanism. (codegen work remains only for the i64-keyed list-get, if added.)
 
 ## Goal (d): loop restructure — a different, harder mechanism
 
@@ -134,22 +156,37 @@ restructure's 3.8× on the table worth chasing. Do not bundle (d) into (c).
 
 ## Risks / open questions
 
-1. **Float64 accumulator local** — does the IR/codegen support a scalar-double
-   local, or must it be added? (Main unknown; verify first.)
-2. **Primitive shape** — runtime helper vs new IR op with a fallback edge.
+1. ~~**Float64 accumulator local**~~ — **RESOLVED** by
+   `notes/float64-accumulator-verify.md`: supported today (SSA value + the
+   type-generic `Phi` op + `fadd`); no new mechanism. Not a blocker.
+2. ~~**Primitive shape**~~ — **RESOLVED**: reuse `ListGet`+`FloatUnbox` for the
+   value read (no `pyc_rt_float_at`); the new piece is an **i64-keyed
+   list-get** (see risk 2b). Helper-vs-IR-op shape is an implementation detail.
+2b. **Per-element key boxing (NEW, from the verify)** — `ListGet` requires a
+   boxed `PyLong` key; the i64 loop variable would be `IntBox`ed every iteration
+   (~10⁹ PyLong allocs at the pin), a cost the probe's raw-C-index does not pay.
+   The i64-keyed list-get (scope §2) is the fix; its absence would pull realized
+   (c) below the 10× ceiling. Magnitude needs the item-2 prototype to measure.
 3. **Gate conservatism** — the syntactic element gate must not fuse shapes
    whose fallback is untested; keep it to the matmul shape first.
 4. **Policy engagement** — the win's size under default vs H2 (the inner sum
    is called many times, so warmup arming governs default).
-5. **Realized-vs-ceiling gap** — pyc's guards/dispatch will eat into the
-   probe's 10×/40×; measure early with a minimal (c) before investing in (d).
+5. **Realized-vs-ceiling gap** — pyc's guards/dispatch (and now the key-boxing
+   cost, risk 2b) will eat into the probe's 10×/40×; measure early with a
+   minimal (c) before investing in (d).
+6. **Lowering composition (the real remaining risk)** — the verify covered
+   *expressibility*; the item-2 work is the gate + `build_float_sumcomp`
+   lowering + boxed fallback + dominance/ownership of the new blocks. That is
+   where bugs would live, not in IR/codegen capability.
 
 ## Staging
 
-1. Verify the Float64-local question (read codegen/IR; smallest possible
-   experiment).
-2. Land (c): gate + builder + primitive + fallback, gated on the full
-   correctness battery, measured on matmul.
+1. ~~Verify the Float64-local question~~ — **DONE 2026-12-31**:
+   `notes/float64-accumulator-verify.md`. Answer: supported today, no new
+   mechanism; surfaced the i64-keyed-list-get need (risk 2b). The main unknown
+   gating the (c) estimate is cleared.
+2. Land (c): gate + builder + i64-keyed list-get + fallback, gated on the full
+   correctness battery, measured on matmul. *(Needs approval — not started.)*
 3. Measure realized gain; decide whether (d)'s 3.8× is worth a separate
    project.
 4. (d), if greenlit, scoped and built on its own.
