@@ -252,6 +252,34 @@ path and is preserved. `default/matmul.flame.svg` (genexpr frames,
 2655 samples) is the shipped-policy attribution: the hot loop runs
 unfused.
 
+**Resolved (2026-12-30) — the anomaly was a policy-env bug, not
+nondeterminism.** The six "unfused H2" runs were never H2:
+`/tmp/opencode/artifact-pass.py` builds the H2 env dict (`pol_env`)
+but never merges it into the child env (`env = scrub({envvar: str(out)})`),
+so every "h2" artifact run ran the DEFAULT policy — and its log shows
+`matmul/spectralnorm/nqueens h2 trace: TIMEOUT`, exactly the default
+behavior (a genuine H2 matmul trace completes in ~67 s fused). The
+`PYTHONHASHSEED=0` retest likewise did not set the H2 var, so it ruled
+out hash-seed but said nothing about policy. Attempt-1, by contrast,
+was launched with `PYC_P1_FORCE_DIRECT=1` exported inline (child_env
+inherits os.environ), so its trace was genuinely H2. Decisive test:
+the md5-identical binary (`/tmp/opencode/mm-A`, `56d5ccea…`) re-run
+under a REAL H2 env + `PYC_TRACE` reproduced the fused path exactly —
+2,000,002 `<sumcomp>`, 0 `<genexpr>`, 2,000,000 `C:float`, 1000
+`C:sum`; 531,455,278 B vs attempt-1's 531,455,289 B (event
+composition and counts identical; the first byte-level divergence is
+the pid field, and the 11-byte size delta sits in run-specific
+serialized timestamps/durations). Preserved as
+`/nfs/pyc-perf-art-20261230/h2/matmul-trace-fusion-check.ndjson`
+(md5 `a9dd9890…`). Fusion is policy-gated and reproducible across
+identical binaries, exactly as `rebuild/FUSION_RUNTIME_FINDING.md`
+predicts (a fused `<sumcomp>` executes only when the enclosing
+function goes native). The residual factors listed above (cwd, child_env
+extras, trace fs) are moot — the discriminator was the policy env. No
+I9 exposure. The "under both policies" claim in this paragraph was
+wrong about what the runs executed; the runs themselves were valid
+default-policy records.
+
 ## 4. Phase-0 attribution artifacts (where the time goes)
 
 Pre-existing from this morning's research session (all under
@@ -299,11 +327,17 @@ only executor of those code objects).
 - [x] restore `perf_event_paranoid=4`
 - [x] /nfs artifact pass (complete; 3 of 6 raw traces missing under
       per-step tracing — §3; fusion anomaly logged as follow-up)
-- [ ] open follow-up: bisect the P1-base→HEAD window for the inverted
-      call-dense payoff (nqueens 12.7× → 0.32× under the same seam)
-- [ ] open follow-up: the fused-`<sumcomp>` matmul path reproduced
+- [x] ~~open follow-up: bisect the P1-base→HEAD window for the inverted
+      call-dense payoff (nqueens 12.7× → 0.32× under the same seam)~~
+      → root-caused 2026-12-30: the P2g `pyc_warmup_dispatch`
+      vectorcall skip freezes the direct-ABI warmup gate under H2;
+      single-hunk revert restores 16× — `notes/p2g-warmup-skip-rootcause.md`
+- [x] ~~open follow-up: the fused-`<sumcomp>` matmul path reproduced
       once (attempt-1 trace) and not in six runs of the md5-identical
-      binary (§3 "Anomaly") — reproducibility question
+      binary (§3 "Anomaly") — reproducibility question~~ → resolved
+      2026-12-30: the "unfused H2" runs were default-policy runs
+      (artifact-pass.py never applied its H2 env); genuine H2
+      reproduces the fused trace exactly (§3 "Resolved")
 
 ## 7. Bottom line
 
@@ -322,3 +356,17 @@ decision (P1's actual open question) therefore narrows to: arm
 accumulator/i64 shapes only, or keep the status quo — the published
 table is unmoved either way until the workloads' hot paths engage some
 native body, which is a compiler-policy question, not a flag.
+
+**Postscript (2026-12-30, same day).** The nqueens H2 cell above
+(0.32×) is not a measurement of forced-native engagement — it is the
+P2g warmup-skip bug: the direct-ABI warmup gate freezes under H2 and
+every int-arg call falls to the trampoline general path (see
+`notes/p2g-warmup-skip-rootcause.md`; a single-hunk revert restores
+~16× on the identical tree). The "38–72% net regression" therefore
+overstates H2's true cost on call-dense workloads, and "the P1-era
+hope ... is falsified for this seam at HEAD" holds only for the buggy
+HEAD build — the P1-era headroom (nqueens ~13–17×) is real and
+reproduces at the P1/P2e commits. spectralnorm (0.69×) and ast_parse
+(1.07×) are not yet re-attributed. The engagement-policy question
+stands, but its measurement baseline must be re-cut after the gate
+fix.
