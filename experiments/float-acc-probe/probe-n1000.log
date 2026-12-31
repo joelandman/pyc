@@ -1,0 +1,12 @@
+probe: fingerprint(sum of A) = 47999842.000000
+probe: N=1000  runs=3  sysroot=/home/joe/opt/py-sysroots/cp314-3.14.7-tier1
+
+=== results (min of 3, seconds) ===
+  (a) CPython boxed sum()      :  44.3552   [baseline]
+  (b) scalar-acc + AsDouble    :  19.7310   speedup vs (a): 2.248x
+  (c) scalar-acc + direct fval :   4.2658   speedup vs (a): 10.398x
+  (b) vs (c) [getter isolate]  : 4.625x
+
+  bit-identity (a==b==c): PASS
+
+VERDICT: design WINS (headroom confirmed)

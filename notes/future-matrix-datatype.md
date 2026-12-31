@@ -7,9 +7,11 @@ collides with the project's load-bearing invariants; it is not a proposal to
 proceed.
 
 **Date:** 2026-12-31
-**Trigger:** the scalar-accumulator probe (`/tmp/opencode/float-acc-probe/`,
-2026-12-31), which measured how much of matmul's cost is boxed-list memory
-layout, and the November tiled/unboxed-layout discussion it revived.
+**Trigger:** the scalar-accumulator probe
+(`experiments/float-acc-probe/`, 2026-12-31; results in
+`notes/float-acc-probe-results.md`), which measured how much of matmul's cost
+is boxed-list memory layout, and the November tiled/unboxed-layout discussion
+it revived.
 **Related:** `rebuild/FUSION_RUNTIME_FINDING.md` §"Closed" (the tiled /
 unboxed-array directions it rejected on 2026-12-01).
 
@@ -35,7 +37,7 @@ does, and why NumPy is fast.
   scalar-accumulator + direct-getter + loop-restructured form is **39.9×
   faster than CPython's boxed `sum()` on the C computation and 34.5× on the
   full-workload projection, bit-identical** (N=200 sanity: 78×). Probe:
-  `/tmp/opencode/float-acc-probe/`, log `probe-n1000-v2.log`.
+  `experiments/float-acc-probe/`, log `probe-n1000-v2.log`.
 - One object amortizes allocation and drops per-element refcounts.
 - It is the *right* data structure for dense numeric linear algebra.
 
@@ -152,4 +154,5 @@ tiled/unboxed-layout rejection.
 - Do not implement, prototype, or spec without an explicit Architect decision
   acknowledging W1–W6.
 - The within-I2 alternative (scalar accumulator + direct getter + restructure)
-  is the sanctioned direction; see the probe and its follow-on notes.
+  is the sanctioned direction: `notes/float-acc-probe-results.md` (the
+  measurement) and `notes/float-fusion-scope.md` (the compiler wiring).

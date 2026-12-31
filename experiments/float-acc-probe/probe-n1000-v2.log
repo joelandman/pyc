@@ -1,0 +1,19 @@
+probe: fingerprint(sum of A) = 47999842.000000
+probe: N=1000  runs=3  sysroot=/home/joe/opt/py-sysroots/cp314-3.14.7-tier1
+
+=== results (min of 3, seconds) ===
+  (a) CPython boxed sum()         :  44.9080   [baseline]
+  (b) scalar-acc + AsDouble       :  18.3644   speedup vs (a): 2.445x
+  (c) scalar-acc + direct fval    :   4.2853   speedup vs (a): 10.480x
+  (d) restructured i-k-j + fval   :   1.1263   speedup vs (a): 39.871x
+  (b) vs (c) [getter isolate]     : 4.285x
+  (c) vs (d) [restructure gain]   : 3.805x
+
+  bit-identity (a==b==c==d): PASS
+
+=== full-workload projection (shared build = 0.182s) ===
+  oracle-shaped full (build + C_a)      =  45.090s
+  (c) full (build + C_c)                =   4.468s  -> 10.093x vs oracle
+  (d) full (build + C_d)                =   1.309s  -> 34.454x vs oracle
+
+VERDICT: design WINS (headroom confirmed)
