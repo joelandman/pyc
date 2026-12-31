@@ -77,9 +77,15 @@ Method note: the first H2 perf attempt wrote 49 GB of `--trace`
 artifacts to tmpfs `/tmp` (pidigits 26 GB, spectralnorm 23 GB), which
 contaminated its last timed cells and killed three compiles on disk
 quota. Cleaned; re-measured `--no-artifacts` (the regression reproduced
-— the contamination had not created it); attribution artifacts now go
-to `/nfs/pyc-perf-art-20261230/` (disk-backed, both policies). Do not
-run artifacted full-table perf on tmpfs again.
+— the contamination had not created it); attribution artifacts went to
+`/nfs/pyc-perf-art-20261230/` (disk-backed, both policies): complete
+for pidigits/ast_parse/decimal_pi (traces) and all 12 flamegraphs; the
+matmul/spectralnorm/nqueens raw traces do not complete under per-step
+tracing (300 s timeout), and the attempt-1 matmul trace preserved the
+one complete run of the fused `<sumcomp>` path — which then did not
+reproduce in six runs of the md5-identical binary (open follow-up,
+`notes/p1-h2-remeasure.md` §3). Do not run artifacted full-table perf
+on tmpfs again.
 
 ## 2026-12-30 — optimize-sweep table re-measured on hal9k and republished: ast_parse flips to a win
 

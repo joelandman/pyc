@@ -219,17 +219,38 @@ native frames). A bisect over that window would answer it; until then,
 the P1-era nqueens-headroom hope is **not** evidence for this seam at
 HEAD.
 
-### Artifacts
+### Artifacts (final state)
 
-The first attempt's traces (26 GB pidigits, 23 GB spectralnorm, 0.5 GB
-matmul) went to tmpfs and contaminated that run — deleted except the
-matmul trace (`/tmp/opencode/perf-h2-art/matmul/`). The clean
-attribution set is being produced to **/nfs** (disk-backed, 650 MB/s
-probed) by `/tmp/opencode/artifact-pass.py`: one `--trace --flamegraph`
-compile per workload, then trace + flamegraph runs under both policies
-(H2 is a runtime env, so one binary serves both), in
-`/nfs/pyc-perf-art-20261230/{default,h2}/`. Nothing in the timed
-records depends on it.
+`/nfs/pyc-perf-art-20261230/{default,h2}/` (disk-backed; the tmpfs
+run that contaminated §3's first attempt is gone except the matmul
+trace). Complete: **pidigits** (26.9 GB trace ×2), **ast_parse**
+(0.39 GB ×2), **decimal_pi** (0.4 MB ×2) traces, and all 12
+flamegraphs. Missing: **matmul/spectralnorm/nqueens raw traces, both
+policies** — under the shipped policy their traced runs record the hot
+loop per step (10⁹-scale genexpr events for matmul) and do not finish
+inside the 300 s workload timeout (35–75 GB partials, deleted). The
+flamegraphs for those three are complete and valid (40 s sampling
+windows).
+
+**Anomaly — the fused path did not reproduce (open follow-up).** The
+first attempt's H2 matmul trace (`h2/matmul-trace-complete-attempt1.ndjson`,
+531 MB) is a complete 66.6 s run of the FUSED `<sumcomp>` path:
+2,000,002 sumcomp events (= 1 M fused drains × B/E, exactly the cell
+count), 2 M C:float (build), zero genexpr events. Six later traced
+runs of the md5-identical binary (`56d5ccea…`, four independent
+compiles incl. both harness flag orders hash the same) ran UNFUSED:
+per-step `<genexpr>` events, 35–75 GB in 300 s, never completing —
+under both policies, and under `PYTHONHASHSEED=0` (ruled out: rc=124,
+36 GB, genexpr events). The attempt-1 matmul flamegraph is also
+degenerate (19 ms window, 2 samples, "all: 0 samples") where the
+artifact-pass flamegraphs sampled full windows. Untested residual
+differences: cwd, exact `child_env` extras, trace destination fs.
+Either runtime fusion is not reproducible across identical binaries
+(an I9-relevant finding) or the discriminator is one of the residual
+factors. The attempt-1 trace is the only record of the fused matmul
+path and is preserved. `default/matmul.flame.svg` (genexpr frames,
+2655 samples) is the shipped-policy attribution: the hot loop runs
+unfused.
 
 ## 4. Phase-0 attribution artifacts (where the time goes)
 
@@ -248,11 +269,10 @@ Pre-existing from this morning's research session (all under
   bitcode (the thin-LTO lever is untested, not half-done).
 
 The full trace/flamegraph attribution set (both policies, all six
-workloads) is being produced to `/nfs/pyc-perf-art-20261230/` by
-`/tmp/opencode/artifact-pass.py` — see §3 "Artifacts". Yesterday's
-published run was not artifacted (`verify/perf-table.json`
-`artifacts_dir: null`); the first H2 attempt's tmpfs artifacts are
-gone except the 0.5 GB matmul trace.
+workloads) is at `/nfs/pyc-perf-art-20261230/` — see §3 "Artifacts"
+for what completed, what is missing, and the fusion anomaly.
+Yesterday's published run was not artifacted (`verify/perf-table.json`
+`artifacts_dir: null`).
 
 ## 5. spec_diff under H2 (s_float probe)
 
@@ -277,9 +297,13 @@ only executor of those code objects).
       attempt contaminated by 49 GB of tmpfs trace artifacts — §3;
       clean run reproduces the regression and adds the missing cells)
 - [x] restore `perf_event_paranoid=4`
-- [ ] /nfs artifact pass (running; `/nfs/pyc-perf-art-20261230/`)
+- [x] /nfs artifact pass (complete; 3 of 6 raw traces missing under
+      per-step tracing — §3; fusion anomaly logged as follow-up)
 - [ ] open follow-up: bisect the P1-base→HEAD window for the inverted
       call-dense payoff (nqueens 12.7× → 0.32× under the same seam)
+- [ ] open follow-up: the fused-`<sumcomp>` matmul path reproduced
+      once (attempt-1 trace) and not in six runs of the md5-identical
+      binary (§3 "Anomaly") — reproducibility question
 
 ## 7. Bottom line
 
