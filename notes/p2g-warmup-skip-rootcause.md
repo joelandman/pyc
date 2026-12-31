@@ -169,15 +169,19 @@ c. Alternatively: make the direct gates accept on `b->direct_native`
 Whichever lands: correct the skip comment's cost claim (§4), and note
 that H2's published-table regression is smaller than measured — the
 nqueens cell (0.32×) is this bug, not intrinsic to forced-native.
+Measured sizes and the revert battery: §8.
 
 ## 6. Open items
 
-- What does the skip actually save? Its motivation (removing a map
-  lookup + RMW per native dispatch) was never quantified in the P2g
-  record. Measure before choosing (a) vs (b).
-- spectralnorm (0.69×) and ast_parse (1.07×) H2 cells are NOT yet
-  re-attributed; only nqueens is proven. The same gate-counter check
-  (`int_quiet`/`float_quiet` accept/refuse) applies to each.
+- ~~What does the skip actually save?~~ **Answered (§8.2): 30.6
+  instr/native-call (~0.8% on the call ladder; +0.7% whole-program on
+  call-dense canaries).** Its motivation (removing a map lookup + RMW
+  per native dispatch) was never quantified in the P2g record.
+- matmul (0.69×) and spectralnorm (0.42×) H2 cells are NOT yet
+  re-attributed; only nqueens is proven. Their hot work is
+  sumcomp-fused, so the gate freeze may not be their mechanism — the
+  same gate-counter check (`int_quiet`/`float_quiet` accept/refuse)
+  applies to each. (ast_parse 1.07× is ~neutral.)
 - The float-gate freeze is untested at workload scale (no float-arg
   call-dense workload in the published set).
 - attempt-1's degenerate matmul flamegraph (19 ms window, 2 samples)
@@ -196,3 +200,132 @@ nqueens cell (0.32×) is this bug, not intrinsic to forced-native.
   p2e,p2g,p2hii,diag}` (throwaway; removed after recording).
 - Every run printed 73712; harness verified stdout identical across
   sides (JSON records).
+
+## 8. Cut decomposition and the revert battery (2026-12-30, decision data)
+
+Data collection for the remove/skip decision, run the same day after
+the root cause was recorded. No compiler change was landed; the
+landing candidate is HEAD minus the Cut 1 hunk.
+
+### 8.1 What P2g was
+
+A pure performance ticket (`notes/p2g-report.md`: "decompose the
+~2940/iter call-boundary cost on s_callint into named components with
+reducibility verdicts; land ≥1 sound cut") — no correctness work; the
+era's correctness items were C20 and P2e. Two cuts in support.cpp
+(+82): **Cut 1** = the `pyc_warmup_dispatch` early exit (~30B .text),
+**Cut 2** = the trampoline fast path (~400B). The recorded win is
+bundled across both (−181.2 instr/iter, s_callint −8.4% cycles); the
+per-cut shares were never measured in the record.
+
+The soundness argument (`notes/p2g-cuts.md` §Cut 1 item 2) enumerated
+every reader of `warmup_calls` and even named both frozen states
+(`direct_native` at birth; MODIFY_CODE rebinding an un-warmed function)
+— but priced refusal as "framed = CPython behavior". For a born-native
+function, refusal executes the trampoline general path (§3–§4), not
+framed ceval. The audit was complete on readers; one outcome was
+mispriced. Why the gates stayed green: the battery runs default-policy
+only, where the frozen states are rare and call-sparse (their own note:
+the affected shapes "call once"); the canaries are call-sparse by
+construction; nqueens' gate check ran default, where the gate is never
+consulted (rec runs framed); and no H2 battery existed until 12-30.
+
+### 8.2 Cut decomposition (instruction ladder, P2f/P2g protocol)
+
+Ladder: `s_callint_nN` (N=2..6) = the canary with the outer
+`range(6)` varied (call-count scaling; calls 1–2 are the ceval warmup
+window, 3..N native; increment = mean of the four n2→n3..n5→n6
+instruction deltas / 200000; min-of-3 `perf stat -e instructions`
+runs; `perf_event_paranoid=-1`). Compiler variants at the P2g base
+(frontend-identical): base `a0e3913`, +Cut 1 only, +Cut 2 only,
+`477fc70` (both). Reconstruction validated against the record: base
+3751.5 ∈ [3750.5, 3752.5]; both 3570.7 ≈ 3570.2; combined 180.8 ≈
+181.2. Stdout identical across all four compilers for every N (I1
+clean). Harness: `/tmp/opencode/cut-decomp-ladder.py`; record
+`/tmp/opencode/cutdecomp/decomp.json`.
+
+| variant            | instr/native-call | Δ vs base | share of P2g's win |
+|--------------------|-------------------|-----------|--------------------|
+| base (no cuts)     | 3751.5            | —         | —                  |
+| Cut 1 only (skip)  | 3720.9            | −30.6     | 17%                |
+| Cut 2 only (fast)  | 3601.8            | −149.7    | 83%                |
+| both               | 3570.7            | −180.8    | 100%               |
+
+The cuts are additive (30.6 + 149.7 = 180.3 ≈ 180.8). **The skip that
+caused the inversion buys ~0.8% of per-native-call instructions; the
+fast path — which never fires for closures (`nfree > 0`, §2) — buys
+the other 83%.**
+
+### 8.3 Revert battery (landing candidate = HEAD − Cut 1)
+
+`wt-revert` = HEAD's support.cpp minus the Cut 1 hunk — byte-identical
+to Cut-2-only (support.cpp unchanged since P2g, verified).
+
+Correctness:
+
+- `make -C verify fast`: **919/919, 100.00%** (917 byte-identical;
+  volatile-text collapses: harness_tmpdir 12, heap_address 1 — the
+  P2g record's pattern).
+- Canary battery (`perf_canary.py`, -O2, 7-run medians, oracle-compared,
+  engagement-sampled): **10/10 correct** on all three variants (HEAD,
+  477fc70, revert); stdout identical to the oracle everywhere.
+- H1 sanity (`PYC_P1_COUNT_CEVAL=1`, nqueens): 73712 ✓ — the skip sat
+  after H1's early return, so H1 is unaffected, as the record claimed.
+- obs_* suite: **unavailable** — never committed; the prior sessions'
+  scratch copies are gone. Coverage gap noted; the revert touches no
+  frame-observation path (it restores counting behavior).
+
+Performance, same session, HEAD vs revert (instructions = the
+layout-invariant primary metric; ratios = oracle/pyc, median of 7):
+
+| canary      | HEAD instr     | revert instr   | Δ instr  | HEAD ratio | revert ratio |
+|-------------|----------------|----------------|----------|------------|--------------|
+| s_float     | 9,206,948,592  | 9,208,043,663  | +0.01%   | 1.558×     | 1.656×       |
+| s_int       | 3,698,527,662  | 3,699,126,275  | +0.02%   | 2.222×     | 2.592×       |
+| s_unused    | 3,668,743,453  | 3,668,887,756  | +0.00%   | 2.241×     | 2.277×       |
+| s_obj       | 2,296,109,343  | 2,296,249,072  | +0.01%   | 0.873×     | 0.847×       |
+| s_unpack    | 8,419,527,479  | 8,419,320,230  | −0.00%   | 1.675×     | 1.689×       |
+| s_call      | 3,077,749,873  | 3,102,455,123  | **+0.80%** | 0.610×   | 0.630×       |
+| s_callint   | 3,576,310,480  | 3,600,956,558  | **+0.69%** | 0.468×   | 0.470×       |
+| s_callmix   | 3,752,859,759  | 3,777,704,057  | **+0.66%** | 0.476×   | 0.463×       |
+| s_i64       | 1,818,819,481  | 1,818,587,780  | −0.01%   | 6.732×     | 6.778×       |
+| i64_module  | 1,818,664,266  | 1,818,707,477  | +0.00%   | 6.151×     | 6.895×       |
+
+- The call-dense canaries pay **+24.6–24.8M instructions each
+  (+0.66–0.80%)** — the dispatch path counting again. The delta is
+  consistent across the three s_call-family canaries (same call
+  structure, different arg types) and consistent with the ladder:
+  30.6 instr/call × ~807K dispatch calls ≈ 24.7M.
+- Non-call-dense canaries: |Δ| ≤ 0.02% — deterministic-counter jitter
+  from layout/codegen, not semantics.
+- Wall ratios swing in both directions at near-identical instruction
+  counts (i64_module 6.15→6.90, s_obj 0.87→0.85, s_float 1.56→1.66) —
+  the documented L1i layout bimodality (P2g §3), not a revert effect.
+- nqueens on the landing candidate: H2 0.0535 s = **15.55× oracle**
+  (HEAD: 0.33×), default 0.7250 s = 1.15× (unchanged), stdout
+  identical across sides (`/tmp/opencode/nq-revert-smoke.json`).
+
+The 477fc70 control battery (run for the ladder cross-check) shows the
+cumulative P2g→HEAD drift (s_i64 5.56× at 477fc70 vs 6.73× at HEAD —
+P2h-ii; s_call 0.50× vs 0.61× — layout) and its perf-stat instruction
+counts failed systematically (all None; engagement sampling worked) —
+a flake, not re-run; the HEAD-vs-revert comparison above is the valid
+one (same frontend).
+
+### 8.4 Decision data (not a decision)
+
+- Cost of removing Cut 1: **+0.7% instructions on dispatch-heavy
+  paths** (ceiling; wall is layout noise). That is the entire measured
+  benefit of the skip.
+- Benefit: nqueens H2 0.33× → **15.55×**; the inversion is fully
+  repaired; default policy unchanged (1.15×).
+- Option (a) (revert — verified here end-to-end) vs option (b) (keep
+  the skip + initialise `warmup_calls = kWarmupCalls` when arming
+  `direct_native`): (b) preserves the 0.7% and opens the gate from
+  birth, but is new arming semantics needing its own battery plus the
+  MODIFY_CODE audit. Given the measured size of Cut 1's benefit, (a)
+  is the pragmatic choice; (b) only if that 0.7% is ever worth
+  carrying.
+- Still open: the matmul (0.69×) / spectralnorm (0.42×) H2 cells
+  (§6) — their hot work is sumcomp-fused, so the gate freeze may not
+  be their mechanism.
