@@ -1530,23 +1530,18 @@ static void pyc_warmup_dispatch(PyObject* callable) {
     // would double-count.
     if (p1_count_ceval()) return;
     if (!PyFunction_Check(callable)) return;
-    // P2g: the vectorcall pointer IS the window state. func_vectorcall
-    // means the trampoline is already installed (window closed, or
-    // direct_native from birth): counting now is dead weight — the
-    // counter is only read at == kWarmupCalls here, and the quiet/enter
-    // gates read it as "< kWarmupCalls -> refuse". A counter that stops
-    // climbing can therefore only turn a future gate into MORE framing
-    // (CPython's own semantics — the framed path is what CPython does),
-    // never into less observation. The two states where the vectorcall
-    // is func_vectorcall with the counter below kWarmupCalls
-    // (direct_native at birth; MODIFY_CODE rebinding an un-warmed
-    // function) are exactly those more-framing cases. Skipping the
-    // count removes an unordered_map lookup + an atomic RMW from every
-    // native-dispatched call. p1_count_ceval mode is unaffected: its
-    // vectorcall is p1_counting_vectorcall, not func_vectorcall.
-    if (reinterpret_cast<PyFunctionObject*>(callable)->vectorcall ==
-        func_vectorcall)
-        return;
+    // P2g's early exit ("skip the count when the vectorcall is already
+    // func_vectorcall") was REVERTED 2026-12-30. Under H2 every function
+    // is direct_native from birth, so the skip froze warmup_calls at 0
+    // and starved the int/float quiet gates (< kWarmupCalls -> refuse):
+    // every int-arg call fell to the trampoline general path instead of
+    // the i64 direct gate (nqueens 0.33x oracle; the revert restores
+    // 15.55x, and the skip saved only 30.6 instr/native-call). The gates
+    // bootstrap through THIS function: the first kWarmupCalls refusals
+    // route through pyc_rt_call and land here — for a born-native
+    // function this is the only counter advancer. Do not re-add the skip
+    // without giving the gates another way to open. See
+    // notes/p2g-warmup-skip-rootcause.md.
     Bound* b = bound_from_func(callable);
     if (!b) return;
     uint32_t done = b->warmup_calls.fetch_add(1, std::memory_order_relaxed);
