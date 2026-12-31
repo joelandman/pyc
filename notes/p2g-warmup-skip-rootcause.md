@@ -24,6 +24,9 @@ never touches this path (unarmed functions run framed ceval), which is
 why default never regressed and the bug hid behind a policy-gated arm.
 Reverting the single skip hunk restores 0.05 s on the identical tree.
 
+**Decision (2026-12-30):** option (a) — revert Cut 1 — landed the same
+day (§5, §8.4); Cut 2 stands.
+
 ## 1. Bisect — one pin, one protocol
 
 Protocol (`/tmp/opencode/timeit2.py`, P1-era timeit.py hardened):
@@ -151,25 +154,33 @@ artifact". That is a different phenomenon (icache misses, identical
 instruction counts). The nqueens mechanism is semantic: a frozen gate,
 not icache. Do not conflate them when sizing a fix.
 
-## 5. Fix options (not applied — investigation-only)
+## 5. Fix options — (a) LANDED 2026-12-30
 
 a. **Revert the skip hunk.** Verified: 0.05 s, correct answer, on both
    477fc70 and HEAD trees. Cost: restores the unordered-map lookup +
    atomic RMW per native-dispatched call that P2g meant to remove.
-b. **Recommended candidate:** when `pyc_func_watch` arms
-   `direct_native` (CREATE path, `support.cpp`), initialise
-   `warmup_calls = kWarmupCalls` instead of 0. The window is
+   **LANDED** as the revert commit immediately preceding this note
+   update: HEAD's support.cpp minus the Cut 1 hunk plus a
+   regression-guard comment (IR-identical to the bare revert —
+   verified by `--emit-llvm` diff; no `__LINE__`/`__FILE__` in the
+   runtime). Gates on the final tree: `verify fast` 919/919, full
+   `verify` green, canary spot-checks match the battery (§8.3),
+   nqueens H2 15.70× / default 1.17×, stdout identical.
+b. **Not taken** (would preserve the skip's measured 0.7%): when
+   `pyc_func_watch` arms `direct_native` (CREATE path, `support.cpp`),
+   initialise `warmup_calls = kWarmupCalls` instead of 0. The window is
    intentionally closed for a born-native function; the gate then opens
    from birth, the skip's optimization survives, and the bootstrapping
    circularity disappears for armed functions. The MODIFY_CODE re-arm
-   path needs the same audit.
+   path needs the same audit. Revisit only if the 0.7% ever matters.
 c. Alternatively: make the direct gates accept on `b->direct_native`
    without consulting the counter.
 
-Whichever lands: correct the skip comment's cost claim (§4), and note
-that H2's published-table regression is smaller than measured — the
-nqueens cell (0.32×) is this bug, not intrinsic to forced-native.
-Measured sizes and the revert battery: §8.
+The skip comment's cost claim (§4) is corrected by the regression-guard
+comment at the deletion site and the banner on `notes/p2g-cuts.md`;
+H2's published-table regression is smaller than measured — the nqueens
+cell (0.32×) is this bug, not intrinsic to forced-native. Measured
+sizes and the revert battery: §8.
 
 ## 6. Open items
 
@@ -312,7 +323,7 @@ counts failed systematically (all None; engagement sampling worked) —
 a flake, not re-run; the HEAD-vs-revert comparison above is the valid
 one (same frontend).
 
-### 8.4 Decision data (not a decision)
+### 8.4 Decision data — and the decision
 
 - Cost of removing Cut 1: **+0.7% instructions on dispatch-heavy
   paths** (ceiling; wall is layout noise). That is the entire measured
@@ -326,6 +337,13 @@ one (same frontend).
   MODIFY_CODE audit. Given the measured size of Cut 1's benefit, (a)
   is the pragmatic choice; (b) only if that 0.7% is ever worth
   carrying.
+- **Decision (2026-12-30): (a) landed.** HEAD's support.cpp minus the
+  Cut 1 hunk plus a regression-guard comment (IR-identical to the bare
+  revert, verified by `--emit-llvm` diff; no `__LINE__`/`__FILE__` in
+  the runtime). Final-tree gates: `verify fast` 919/919; full `verify`
+  green (see the revert commit); canary spot-checks s_float 1.659× /
+  s_callint correct, matching the battery; nqueens H2 15.70×, default
+  1.17×, stdout identical.
 - Still open: the matmul (0.69×) / spectralnorm (0.42×) H2 cells
   (§6) — their hot work is sumcomp-fused, so the gate freeze may not
   be their mechanism.

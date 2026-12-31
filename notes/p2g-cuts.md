@@ -1,5 +1,15 @@
 # P2g work item 2 — the cuts: design, soundness, measurement
 
+> **Correction (2026-12-30, after the fact):** Cut 1's soundness claim
+> below is FALSIFIED under H2. "A stopped counter can only move a gate
+> toward MORE framing (CPython semantics)" is wrong for `direct_native`
+> functions: their refuse path is the trampoline GENERAL path (installed
+> from birth), not framed ceval — and the frozen counter starves the
+> int/float quiet gates entirely (nqueens 0.33× oracle; every int-arg
+> call fell to the general path). Cut 1 was reverted; Cut 2 stands and
+> carries 83% of the ticket's win. Full root cause, decomposition, and
+> revert battery: `notes/p2g-warmup-skip-rootcause.md`.
+
 Lock: `compiler/src/rt/support.cpp` (P2g). Nothing else touched.
 Compiler-side / frame.cpp needs are REPORTED here, not edited.
 
