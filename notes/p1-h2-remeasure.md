@@ -219,6 +219,12 @@ native frames). A bisect over that window would answer it; until then,
 the P1-era nqueens-headroom hope is **not** evidence for this seam at
 HEAD.
 
+  *(Resolved 2026-12-30, later same day: the bisect found a single
+  flip — P2g's `pyc_warmup_dispatch` skip, `477fc70`; root cause and
+  revert in `notes/p2g-warmup-skip-rootcause.md`. The spectralnorm
+  cell was the same bug and is repaired post-revert — §7 postscript
+  update; §6.)*
+
 ### Artifacts (final state)
 
 `/nfs/pyc-perf-art-20261230/{default,h2}/` (disk-backed; the tmpfs
@@ -366,7 +372,14 @@ every int-arg call falls to the trampoline general path (see
 overstates H2's true cost on call-dense workloads, and "the P1-era
 hope ... is falsified for this seam at HEAD" holds only for the buggy
 HEAD build — the P1-era headroom (nqueens ~13–17×) is real and
-reproduces at the P1/P2e commits. spectralnorm (0.69×) and ast_parse
-(1.07×) are not yet re-attributed. The engagement-policy question
-stands, but its measurement baseline must be re-cut after the gate
-fix.
+reproduces at the P1/P2e commits. ~~spectralnorm (0.69×) and ast_parse
+(1.07×) are not yet re-attributed~~ **Update (post-landing screen,
+`notes/p2g-warmup-skip-rootcause.md` §9): the revert landed
+(`66163eb`); spectralnorm — the 0.42× cell — was the same freeze
+(its 12.5 M `mat` calls, as §3's mechanistic reading predicted) and
+now measures 1.52× oracle; matmul (0.69×) is NOT a window regression
+(0.68× at the P1 base) — H2 forces the boxed-sumcomp drain that
+`rebuild/FUSION_RUNTIME_FINDING.md` measured and closed; ast_parse
+(1.07×) remains ~neutral. The engagement-policy question stands, and
+the H2 table re-cut is now unblocked (spectralnorm's cell is ~3.4×
+stale; matmul's is correctly bad).**

@@ -188,13 +188,19 @@ sizes and the revert battery: §8.
   instr/native-call (~0.8% on the call ladder; +0.7% whole-program on
   call-dense canaries).** Its motivation (removing a map lookup + RMW
   per native dispatch) was never quantified in the P2g record.
-- matmul (0.69×) and spectralnorm (0.42×) H2 cells are NOT yet
-  re-attributed; only nqueens is proven. Their hot work is
-  sumcomp-fused, so the gate freeze may not be their mechanism — the
-  same gate-counter check (`int_quiet`/`float_quiet` accept/refuse)
-  applies to each. (ast_parse 1.07× is ~neutral.)
-- The float-gate freeze is untested at workload scale (no float-arg
-  call-dense workload in the published set).
+- ~~matmul (0.69×) and spectralnorm (0.42×) H2 cells are NOT yet
+  re-attributed~~ **Resolved (§9, 2026-12-30 post-landing screen):
+  spectralnorm was this bug too — revert took it 0.42× → 1.52×.
+  matmul is NOT a window regression: 0.68× at the P1 base vs 0.69×
+  at HEAD; H2 forces the boxed-sumcomp drain that
+  `rebuild/FUSION_RUNTIME_FINDING.md` measured as a loss and closed.
+  Its hot work (fused sumcomp, zero calls) was never gate-governed,
+  as §8.4 suspected. (ast_parse 1.07× is ~neutral.)**
+- ~~The float-gate freeze is untested at workload scale~~ **Mechanism
+  removed by the revert; spectralnorm (hundreds of millions of gated
+  `mat(i, j)` int-arg calls) exercised the same
+  `warmup_calls`-starvation family at workload scale (§9). A dedicated
+  float-ARG call-dense probe remains optional.**
 - attempt-1's degenerate matmul flamegraph (19 ms window, 2 samples)
   remains unexplained — item-2 residue; the fusion anomaly itself is
   resolved (`notes/p1-h2-remeasure.md` §3).
@@ -344,6 +350,49 @@ one (same frontend).
   green (see the revert commit); canary spot-checks s_float 1.659× /
   s_callint correct, matching the battery; nqueens H2 15.70×, default
   1.17×, stdout identical.
-- Still open: the matmul (0.69×) / spectralnorm (0.42×) H2 cells
-  (§6) — their hot work is sumcomp-fused, so the gate freeze may not
-  be their mechanism.
+- ~~Still open: the matmul (0.69×) / spectralnorm (0.42×) H2 cells
+  (§6)~~ **Resolved post-landing (§9): spectralnorm repaired by the
+  revert (0.42× → 1.52×); matmul confirmed structural (0.68× at the
+  P1 base — pre-window, the closed boxed-drain path).**
+
+## 9. Post-landing screen of the remaining H2 cells (2026-12-30)
+
+Same-pin discipline (both pins md5-identical across `65d5341..HEAD`,
+verified), 3-run medians via `/tmp/opencode/timeit2.py`, post-revert
+HEAD = `70547d4`. Recorded reference cells are the b489689 7-run
+table (`verify/perf-table-h2-O2.json`); the screen uses a different
+protocol, so comparison is magnitude-level, not decimal-level.
+
+| workload      | oracle | default (screen) | H2 screen | H2 recorded (pre-revert) | verdict |
+|---------------|--------|------------------|-----------|--------------------------|---------|
+| spectralnorm  | 43.0 s | 30.8 s (1.40×)   | **28.3 s = 1.52×** | 97.2 s = 0.42× | **repaired by the revert** |
+| matmul        | 44.6 s | 40.1 s (1.11×)   | 64.2 s = 0.69×     | 64.2 s = 0.69× | unchanged — structural |
+
+**spectralnorm** — the freeze mechanism was its story too: `mul`/`at`
+call `mat(i, j)` (int args) per element of two O(N²) passes × 10 outer
+iterations — hundreds of millions of gated calls, all refused under
+the frozen counter. Reverting Cut 1 took H2 from 0.42× to 1.52×
+oracle (faster than default's 1.40×) on the identical pin. No further
+diagnosis needed: the before/after on one pin is the measurement.
+
+**matmul** — zero calls in the hot path (fused sumcomp, per-element
+float products), so the gates never governed it. P1-base measurement
+(`65d5341`, worktree build, same harness): oracle 44.8 s, default
+40.7 s (1.10×), **H2 66.3 s = 0.68×** — statistically the same cell
+as HEAD's 0.69×. There is no in-window regression to bisect; the
+bisect would have found no flip. The inversion is H2 × this workload
+shape by construction: `PYC_P1_FORCE_DIRECT=1` forces the boxed
+`<sumcomp>` drain that `rebuild/FUSION_RUNTIME_FINDING.md` measured
+on 2026-11-30 (3.86 s vs CPython 1.21 s on the 20M probe; index-only
+unboxing ~10× loss, reverted) and closed ("is not the path"; "Do not
+reopen this section unless a new measurement was asked for"). The
+matmul element (product of subscripts) is not the landed i64 shape
+and still warms up; under H2 it warms up *into* the boxed body.
+
+Disposition: matmul H2 is a policy-fit limitation, not a bug. The
+published H2 table's matmul/spectralnorm cells are stale in opposite
+directions (spectralnorm ~3.4× understated post-revert; matmul is
+correctly bad) — the table re-cut (already flagged in the landing
+report) will show both. Records: `/tmp/opencode/{sn-head-3r,
+mm-head-3r,mm-p1base}.json`; worktree `wt-p1base` removed after
+recording.
