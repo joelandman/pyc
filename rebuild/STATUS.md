@@ -368,6 +368,24 @@ vs C.
   Decision: accept the delta; linking shared libpython would break the
   self-contained design for one niche remote-debugging test. Child-process
   `remote_exec` tests pass (the child is the sysroot CPython).
+- 2026-11-03: `test_external_inspection.py` `test_self_trace` is the same
+  limit. `RemoteUnwinder` searches `/proc/<pid>/maps` for a path containing
+  `python` before it will open that file's `.PyRuntime` section. The
+  compiled program's path has no `python`, so self-inspection fails even
+  though `readelf` shows the section. The other eight methods pass: they
+  spawn `sys.executable`, which `entry.cpp` points at the sysroot
+  interpreter. Decision: accept this one method. Do not switch to a shared
+  libpython to clear it. The file stays `EXIT_DIFFERS`.
+- 2026-11-03: `test_signal.py` is not a compiler miss. Run alone, both
+  sides run 57 tests, skip 4, and exit 0 (oracle 66.5s, compiled 67.1s).
+  The 30s budget plus one 60s retry recorded that as `TIMEOUT`. It is
+  now in `verify/longrunning.py` (600s). The same-day full metric
+  finished it and scored `ORACLE_UNSTABLE`: the two CPython runs
+  disagree on `detected median itimer() resolution`. It still counts
+  against I6. The baseline was not replaced: that metric also marked
+  `test_xpickle.py` `EXIT_DIFFERS` because `python3.11` is on this
+  machine's `PATH` (the nightly job removes those interpreters first),
+  and `test_logging.py` flipped the other way. Rate stayed 375/389.
 - 2026-10-31: debugger line-jump redirects (a trace callback sets
   `frame.f_lineno`). A per-function jump table lands on the reported
   line's block; target selection is the exact all-or-nothing test (a use

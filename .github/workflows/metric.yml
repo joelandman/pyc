@@ -95,7 +95,7 @@ jobs:
           if [ -n "${{ inputs.libtest_limit }}" ]; then
             LIMIT="--libtest-limit ${{ inputs.libtest_limit }}"
           fi
-          # The 11 files in verify/longrunning.py stay in the I6 denominator.
+          # The files in verify/longrunning.py stay in the I6 denominator.
           # Default longrunning workers are one per core. On this 4-core
           # runner that starts test_zipfile64 beside three other 600s
           # files; every scheduled run since 2026-09-25 has died with

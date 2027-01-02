@@ -175,10 +175,48 @@ compare **equal** — the instrument certifying a wrong answer, an I1 violation
 introduced by fixing this one. Its oracle reproduces exactly, so it is compared
 byte-for-byte and its arithmetic stays checked.
 
-What is **not** collapsed, though it also varies: pids, ports, temp paths and
-unseeded `random`. Those are the program choosing to print a coin flip rather
-than an artefact of when the measurement ran. They are reported as
-`ORACLE_UNSTABLE` — counted against the rate, never silently dropped.
+Collapsed as a shape, because the OS assigns the value and two runs cannot
+print the same bytes: a pid other than the hang sentinel `0` (`child (N)`
+and `Child (N)`), a temporary file, directory or socket name, an IMAP tag,
+a thread-sleep duration, and an itimer resolution. The sentence around the
+value stays. A line that reports an error on one side and success on the
+other still differs.
+
+A measured time is a shape, on stdout and on stderr. A thread-progress
+line is the same timing. The phrases are rewritten to one shape and sorted,
+so finish order is not a difference. A finish glued to a count or a
+name (`3  done`, `done  done`, `3done`, `taskdone`) is one finish per
+word. A thread that does not
+report that it finished leaves that sorted list short, and that still
+differs. `N tasks are running` is the scheduler's progress counter, so it
+is not a difference, including when another print is torn into the phrase
+(`3 tasktasks are running`). The main thread's own sentences (`waiting for
+all tasks to complete`, `all tasks done`) are sorted with those finishes.
+A missing sentence still leaves the list short. A client thread and a
+server thread share stdout, and one write is not ordered ahead of the
+other. `TLS:` lines from that handshake are kept and sorted; a missing
+line still differs. The imap server thread's `SENT:` and `GOT:` lines and
+the main thread's `waiting for server` (and `done`) are the same kind of
+trace: kept, pulled back out when one write lands inside the other, and
+sorted. A missing line still differs. The harness gives each run its own
+working directory (`oracle`, `subject`, `oracle-again`); a test that
+prints that path is printing the harness, so the directory name is a
+shape and the rest of the path stays. The
+multi-threaded `os.fork` warning is present only while the other thread is
+still in that sleep, so
+it is removed too. A unittest ticker of only dots is removed with it,
+because `fork` and stdio buffering change the dot count; `Ran N tests`
+stays, and a ticker that contains `F` or `E` stays.
+
+Sleep durations and itimer resolutions are shapes until a 2-sigma median
+comparison exists. That comparison is planned and not implemented
+(`verify/README.md`).
+
+`test_sort.py` `Complains.__lt__` selects its branch with `random.random()`.
+That branch is not an oracle value. The complaint line and the follow-up
+`checking exception during sort` line are removed. A line that reports
+`error in` stays. The harness does not seed `random` for this comparison:
+identical values would require the same sequence on every run.
 
 **Timeouts are a limit, not a verdict.** A run that exceeds its budget is
 retried once at double it. Only if that also expires is the case a timeout, on

@@ -35,6 +35,175 @@ from pathlib import Path
 
 SCHEMA = 4
 
+# The suite measures one CPython. A second interpreter on PATH is not a
+# second opinion: test_xpickle spawns every `pythonX.Y` it can find, and a
+# `python3` earlier on PATH is a different build even when the version
+# string matches. 3.14.7 is the primary target (CHARTER §6).
+ORACLE_VERSION = "3.14.7"
+_PYTHON_NAME = re.compile(r"^python(\d+(?:\.\d+){0,2})?$")
+_ORACLE_PATH: str | None = None
+_ORACLE_REAL: Path | None = None
+
+
+class OracleEnvError(Exception):
+    """The process about to run is not the one CPython this suite checks."""
+
+
+def _python_version(binary: Path) -> str:
+    """X.Y.Z from `binary`, or '' when it cannot be run."""
+    env = dict(os.environ)
+    env.pop("LD_LIBRARY_PATH", None)
+    try:
+        r = subprocess.run(
+            [str(binary), "-c", "import platform; print(platform.python_version())"],
+            capture_output=True, text=True, timeout=30, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if r.returncode != 0:
+        return ""
+    return (r.stdout or "").strip().splitlines()[0].strip() if r.stdout else ""
+
+
+def _pythons_in(directory: Path) -> list[tuple[str, Path]]:
+    """Executable `python*` names in one PATH entry, as (name, real path)."""
+    if not directory.is_dir():
+        return []
+    found: list[tuple[str, Path]] = []
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return []
+    for name in names:
+        if _PYTHON_NAME.match(name) is None:
+            continue
+        entry = directory / name
+        if not (entry.is_symlink() or entry.is_file()):
+            continue
+        if not os.access(entry, os.X_OK):
+            continue
+        try:
+            found.append((name, entry.resolve()))
+        except OSError:
+            continue
+    return found
+
+
+def _shadow_dir(src: Path, dest: Path, oracle: Path) -> None:
+    """A copy of `src` with every interpreter other than `oracle` removed."""
+    dest.mkdir()
+    try:
+        names = os.listdir(src)
+    except OSError as e:
+        raise OracleEnvError(
+            f"cannot read PATH entry {src}: {e}") from e
+    for name in names:
+        entry = src / name
+        if _PYTHON_NAME.match(name) is not None:
+            try:
+                if entry.resolve() != oracle:
+                    continue
+            except OSError:
+                continue
+        try:
+            os.symlink(entry, dest / name)
+        except OSError:
+            continue
+
+
+def prepare_oracle(oracle: Path, *, expected: str = ORACLE_VERSION) -> tuple[Path, list[str]]:
+    """Pin the test PATH to one interpreter: `oracle`, which must be `expected`.
+
+    Scans PATH. When another `python*` would be found, its directory is
+    reordered behind a front directory of symlinks to `oracle`, and the
+    foreign names are left out of the test PATH. The caller's own PATH is
+    not modified. Raises OracleEnvError naming the binary and the version
+    when the oracle is not the interpreter this suite checks.
+    """
+    global _ORACLE_PATH, _ORACLE_REAL
+    if not oracle.is_file() or not os.access(oracle, os.X_OK):
+        raise OracleEnvError(
+            f"oracle is not an executable file: {oracle}. "
+            f"Pass the sysroot interpreter (bin/python3.14), "
+            f"not a python from PATH.")
+    oracle = oracle.resolve()
+    got = _python_version(oracle)
+    if got != expected:
+        reported = got or "nothing (the binary did not run)"
+        raise OracleEnvError(
+            f"oracle {oracle} reports Python {reported}, not Python {expected}. "
+            f"This run checks {expected}. Refusing to measure against a "
+            f"different interpreter.")
+
+    notes = [f"oracle interpreter: {oracle} (Python {got})"]
+    front = Path(tempfile.mkdtemp(prefix="pyc-oracle-path-"))
+    bindir = front / "bin"
+    bindir.mkdir()
+    for name in ("python", "python3", "python3.14"):
+        os.symlink(oracle, bindir / name)
+
+    parts: list[str] = [str(bindir)]
+    seen: set[Path] = set()
+    foreign: list[str] = []
+    raw = os.environ.get("PATH", "")
+    for piece in raw.split(":"):
+        if not piece:
+            continue
+        directory = Path(piece)
+        try:
+            key = directory.resolve()
+        except OSError:
+            key = directory
+        if key in seen:
+            continue
+        seen.add(key)
+        pys = _pythons_in(directory)
+        others = [(name, path) for name, path in pys if path != oracle]
+        if not others:
+            parts.append(str(directory))
+            continue
+        shadow = front / f"d{len(foreign)}"
+        _shadow_dir(directory, shadow, oracle)
+        parts.append(str(shadow))
+        for name, path in others:
+            ver = _python_version(path)
+            label = f"Python {ver}" if ver else "unreadable version"
+            foreign.append(f"  {directory / name} -> {path} ({label}) hidden")
+
+    if foreign:
+        notes.append(
+            "PATH scan: another Python is on PATH. "
+            "The test PATH puts the oracle first and hides these:")
+        notes.extend(foreign)
+    else:
+        notes.append(
+            "PATH scan: no other Python interpreter is on PATH. "
+            "The test PATH still starts at the oracle.")
+
+    prepared = ":".join(parts)
+    # Postcondition: every python* a child can exec is this one binary.
+    leftovers: list[str] = []
+    for piece in parts:
+        for name, path in _pythons_in(Path(piece)):
+            if path != oracle:
+                leftovers.append(f"{Path(piece) / name} -> {path}")
+    if leftovers:
+        raise OracleEnvError(
+            "after reordering PATH, another Python is still visible: "
+            + "; ".join(leftovers)
+            + f". Tests that spawn pythonX.Y would run that binary "
+            f"instead of {oracle} (Python {expected}).")
+    for name in ("python", "python3", "python3.14"):
+        found = shutil.which(name, path=prepared)
+        if found is None or Path(found).resolve() != oracle:
+            raise OracleEnvError(
+                f"after reordering PATH, `{name}` resolves to "
+                f"{found or 'nothing'}, not the oracle {oracle}.")
+
+    _ORACLE_PATH = prepared
+    _ORACLE_REAL = oracle
+    notes.append(f"test PATH starts at: {bindir}")
+    return oracle, notes
+
 
 # --------------------------------------------------------------------------
 # Volatile text
@@ -63,10 +232,39 @@ SCHEMA = 4
 # fail the build, and it is why nothing gets added to this list without a
 # measured case that needs it.
 #
-# What is NOT normalised, though it also varies: pids, ephemeral ports, temp
-# directory names, and anything from an unseeded `random`. Those stay visible
-# as ORACLE_UNSTABLE -- they are the program choosing to print a coin flip, not
-# an artefact of when the measurement happened to run.
+# A pid, a temporary name, a thread-sleep duration and an itimer resolution
+# are the same kind of value: the OS assigns them, and two runs must not be
+# asked to print the same bytes. Each rule keeps the surrounding sentence
+# and replaces the value with a placeholder. A line that says "error" on
+# one side and "ok" on the other still differs. pid 0 is left alone: in
+# this suite it is the hang sentinel ("got pid 0"), not an assigned id.
+# "Child (N)" is the same shape as "child (N)".
+#
+# Thread-progress lines are a scheduling trace. The duration is a shape.
+# The task id and the order are which thread the CPU ran, including when
+# two prints land in one line. The phrases are rewritten to one shape and
+# sorted, so the order is not a difference. A missing "done" or "finished"
+# line changes the sorted list, and that still differs. A line that is only
+# the torn count from "N tasks are running" is not a finish report.
+#
+# The multi-threaded fork DeprecationWarning is present only while the other
+# thread is still inside its sleep, so one run has it and the next does not.
+# The unittest success ticker (a line of only dots, directly above the
+# 70-dash separator) moves with that warning and with stdio buffering across
+# fork. "Ran N tests" stays, and a ticker that contains F or E stays.
+#
+# Sleep durations and itimer resolutions are shapes for now. A later
+# measurement can compare their medians at 2 sigma; that is not implemented.
+# See verify/README.md, "Planned duration statistics".
+#
+# test_sort.Complains.__lt__ draws random.random() and sometimes raises.
+# That branch is not an oracle value: the complaint line names whichever
+# pair lost the draw, and the follow-up "checking exception during sort"
+# line exists only when the draw fired, which shifts every later line.
+# Both lines are removed. "error in ..." from a failed check is not that
+# branch and stays. Seeding is not used. Identical complaint pairs would
+# require the same random sequence on every run, which this comparison
+# does not assume.
 # --------------------------------------------------------------------------
 
 _MONTH = "Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec"
@@ -100,6 +298,13 @@ VOLATILE: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("heap_address", re.compile(r"(?<= at )0x[0-9a-fA-F]+"), "0xADDR"),
     # tempfile.TemporaryDirectory(prefix="pyc-measure-") / mkdtemp 8-char suffix.
     ("harness_tmpdir", re.compile(r"pyc-measure-[a-z0-9_]{8}"), "pyc-measure-<TMP>"),
+    # Each run has its own working directory under that temp
+    # (oracle, subject, oracle-again). A test that prints the directory
+    # is printing the harness, so the name is a shape and the rest of the
+    # path stays.
+    ("harness_rundir",
+     re.compile(r"(pyc-measure-<TMP>/)(?:oracle-again|oracle|subject)(?=/)"),
+     r"\1<RUN>"),
     ("stdlib_tmpdir", re.compile(r"/tmp/tmp[a-z0-9_]{8}"), "/tmp/tmp<TMP>"),
     ("ephem_ipv4", re.compile(r"\('127\.0\.0\.1', \d+\)(?::\d+)?"),
      "('127.0.0.1', <PORT>)"),
@@ -129,6 +334,66 @@ VOLATILE: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("ssl_server_log", re.compile(r"^[ \t]*server:.*\n?", re.M), ""),
     ("ssl_server_reset",
      re.compile(r"^[ \t]*Connection reset by peer: .*\n?", re.M), ""),
+    # Assigned process ids. The sentence stays; the number does not. pid 0
+    # is not assigned — it is the "got pid 0" hang sentinel — so it stays.
+    # "child (N)" and "Child (N)". pid 0 stays (the hang sentinel).
+    ("pid_child", re.compile(r"((?i:child) \()(?!0\))[0-9]+(\))"), r"\1<PID>\2"),
+    ("pid_label", re.compile(r"(\b(?:pid|PID)=)(?!0\b)[0-9]+\b"), r"\1<PID>"),
+    ("pid_word", re.compile(r"(\b(?:pid|PID|process|Process) )(?!0\b)[0-9]+\b"),
+     r"\1<PID>"),
+    # tempfile's 8-character name, wherever it sits in a path. The /tmp/tmp
+    # form above is the same generator at the front of a path.
+    ("tempfile_name",
+     re.compile(r"(?<![A-Za-z0-9_])tmp[a-z0-9_]{8}(?![A-Za-z0-9_])"),
+     "tmp<TMP>"),
+    # test.support.socket_helper: tempfile.mktemp(prefix="test_python_", suffix=".sock")
+    ("unix_sock_name",
+     re.compile(r"test_python_[A-Za-z0-9_]+\.sock"),
+     "test_python_<SOCK>.sock"),
+    # imaplib.Int2AP(random.randint(4096, 65535)) plus the command counter:
+    # four letters from A-P, then digits. "HLCA0" and "ENHD0" are one shape.
+    ("imap_tag", re.compile(r"\b[A-P]{4}[0-9]+\b"), "<IMAP_TAG>"),
+    # "task N will run for 85us" / "for 98.7 usec". The task id stays.
+    # A 2-sigma comparison of this number is planned, not implemented.
+    ("thread_sleep",
+     re.compile(r"(will run for )[0-9]+(?:\.[0-9]+)?( ?us(?:ec)?)"),
+     r"\1<DURATION>\2"),
+    # "detected median itimer() resolution: 0.000013 s."
+    # Same plan as thread_sleep: shape now, 2-sigma median later.
+    ("itimer_resolution",
+     re.compile(
+         r"((?:itimer\(\) resolution: |itimer resolution \())"
+         r"[0-9]+(?:\.[0-9]+)( s\.?)"),
+     r"\1<DURATION>\2"),
+    # http.server and the ssl tests: "[04/Nov/2026 19:20:31]". A measured
+    # clock reading, not a date the program computed. case_509 prints
+    # "2024-03-25" and "2024-03-15 09:30:45", which this pattern does not match.
+    ("log_timestamp",
+     re.compile(rf"\[\d{{2}}/(?:{_MONTH})/\d{{4}} \d{{2}}:\d{{2}}:\d{{2}}\]"),
+     "[<TIME>]"),
+    # Present only while another thread is still in its sleep at os.fork().
+    # pid_label has already turned the pid into <PID>. The following source
+    # line is the warning's own context, not the test's output.
+    ("fork_multithread_warning",
+     re.compile(
+         r"(?m)^[^\n]*DeprecationWarning: This process \(pid=<PID>\) is "
+         r"multi-threaded, use of fork\(\) may lead to deadlocks in the "
+         r"child\.\n  pid = os\.fork\(\)\n"),
+     ""),
+    # Unittest's success ticker. Fork plus block-buffered stderr changes how
+    # many dots land in the line. A ticker with F or E does not match.
+    # "Ran N tests" on the next lines still carries the count.
+    ("unittest_ticker",
+     re.compile(r"(?m)^\.{1,}\n(?=-{70}\n)"),
+     "<TICKER>\n"),
+    # Complains.__lt__ takes the raise branch when random.random() < 0.001.
+    # The pair it prints, and whether the follow-up check line exists, are
+    # that draw. A failed check prints "error in ...", which does not match.
+    ("sort_random_branch",
+     re.compile(
+         r"(?m)^[ \t]*(?:complaining at Complains\(\d+\) Complains\(\d+\)"
+         r"|checking exception during sort left some permutation)\n"),
+     ""),
     # time.asctime / ctime: "Wed Aug 26 13:14:57 2026"
     ("asctime", re.compile(
         rf"\b(?:{_DAY}) (?:{_MONTH}) [ \d]\d \d{{2}}:\d{{2}}:\d{{2}} \d{{4}}\b"),
@@ -143,14 +408,347 @@ VOLATILE: tuple[tuple[str, re.Pattern[str], str], ...] = (
 
 
 UNCONDITIONAL = frozenset({
-    "elapsed", "heap_address", "harness_tmpdir", "stdlib_tmpdir",
+    "elapsed", "heap_address", "harness_tmpdir", "harness_rundir", "stdlib_tmpdir",
     "ephem_ipv4", "ephem_hostport", "ephem_ipv4_colon",
     "ssl_optional_raddr", "ssl_socket_fd", "ssl_channel_binding",
     "ssl_handshake_count_complete", "ssl_handshake_count_do_handshake",
     "ssl_connection_timeout", "ssl_client_log", "ssl_server_log",
     "ssl_server_reset",
+    "pid_child", "pid_label", "pid_word",
+    "tempfile_name", "unix_sock_name", "imap_tag",
+    "thread_sleep", "itimer_resolution", "log_timestamp",
+    "fork_multithread_warning", "unittest_ticker", "thread_progress",
+    "tls_trace", "imap_trace", "sort_random_branch",
 })
 ON_DEMAND = frozenset({"asctime", "iso_datetime", "clock_time", "iso_date"})
+
+# Verbose thread traces. thread_sleep has already turned the duration into
+# <DURATION>. Prints are not atomic across threads, so one line can hold
+# pieces of several prints ("3  done", "done  done"). Each finish word is
+# one shape and the shapes are sorted, so finish order is not a difference.
+# A thread that never prints "done" or "is finished" leaves the list short.
+# "N tasks are running" is the scheduler's progress counter: the count is
+# not a finish report, and a torn copy of it is not one either.
+# The group sentences below are the main thread's own report. They are
+# sorted with the per-thread finishes, so their position is not a
+# difference. A missing "all tasks done" still leaves the list short, and
+# their "done" is not counted again as a per-thread finish.
+_STABLE_PROGRESS: tuple[str, ...] = (
+    "waiting for tasks to complete...",
+    "waiting for all tasks to complete",
+    "waiting for tasks to end",
+    "all tasks done",
+    "tasks done",
+)
+_PROGRESS_SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"creating task [0-9]+"), "creating task <TASK>"),
+    (re.compile(r"task <thread [0-9]+> will run for <DURATION> usec"),
+     "task <THREAD> will run for <DURATION> usec"),
+    (re.compile(r"task [0-9]+ will run for <DURATION>us"),
+     "task <TASK> will run for <DURATION>us"),
+    (re.compile(r"task [0-9]+ entering [0-9]+"), "task <TASK> entering <STEP>"),
+    (re.compile(r"task [0-9]+ leaving barrier"), "task <TASK> leaving barrier"),
+    (re.compile(r"will run for <DURATION> usec"),
+     "task <THREAD> will run for <DURATION> usec"),
+    (re.compile(r"will run for <DURATION>us"),
+     "task <TASK> will run for <DURATION>us"),
+    (re.compile(r"<DURATION> usec"),
+     "task <THREAD> will run for <DURATION> usec"),
+    (re.compile(r"<DURATION>us"),
+     "task <TASK> will run for <DURATION>us"),
+)
+# "3 tasks are running", and the same phrase with another print glued
+# into it ("3 tasktasks are running"). The count is not a finish report.
+# The substring is removed; a leftover "3 task" is debris, below.
+_RUNNING_COUNT = re.compile(r"tasks are running")
+_IS_FINISHED = re.compile(r"\bis finished\b")
+# A name or count left behind when the rest of the phrase was torn off.
+_PROGRESS_DEBRIS = re.compile(
+    r"task <thread [0-9]+>|<thread [0-9]+>|task [0-9]+|will run for|usec"
+)
+
+
+def _line_is_debris(line: str) -> bool:
+    """True when a line is only torn progress tokens.
+
+    This used to be one regular expression. Nested `[ \\t]*` alternatives
+    made a failing line of a few dozen spaces or numbers take forever, and
+    one such line stalled the whole Lib/test run. The scan is the same
+    language: whitespace, `task`, `<thread N>`, a number, `will run for`,
+    `usec`, `us`, and `.`.
+    """
+    i = 0
+    n = len(line)
+    while i < n:
+        c = line[i]
+        if c in " \t" or c == ".":
+            i += 1
+            continue
+        if c.isdigit():
+            i += 1
+            while i < n and line[i].isdigit():
+                i += 1
+            continue
+        if line.startswith("<thread", i):
+            j = i + len("<thread")
+            while j < n and line[j] in " \t":
+                j += 1
+            k = j
+            while k < n and line[k].isdigit():
+                k += 1
+            if k == j or k >= n or line[k] != ">":
+                return False
+            i = k + 1
+            continue
+        if line.startswith("will run for", i):
+            i += len("will run for")
+            continue
+        if line.startswith("usec", i):
+            i += 4
+            continue
+        if line.startswith("task", i):
+            i += 4
+            continue
+        if line.startswith("us", i):
+            i += 2
+            continue
+        return False
+    return True
+
+
+def _take_longest(line: str, specs: tuple[tuple[re.Pattern[str], str], ...]
+                  ) -> tuple[str, list[str]]:
+    """Remove leftmost, longest matches. Return the leftover and the shapes."""
+    found: list[str] = []
+    while True:
+        best: tuple[int, int, str] | None = None
+        for cre, shape in specs:
+            m = cre.search(line)
+            if m is None:
+                continue
+            if best is None or m.start() < best[0] or (
+                    m.start() == best[0] and m.end() > best[1]):
+                best = (m.start(), m.end(), shape)
+        if best is None:
+            break
+        a, b, shape = best
+        found.append(shape)
+        line = line[:a] + line[b:]
+    return line, found
+
+
+def _take_stable(line: str) -> tuple[str, list[str]]:
+    """Lift the main thread's own sentences out of a torn line."""
+    found: list[str] = []
+    specs = tuple(sorted(_STABLE_PROGRESS, key=len, reverse=True))
+    while True:
+        best: tuple[int, int, str] | None = None
+        for phrase in specs:
+            i = line.find(phrase)
+            if i < 0:
+                continue
+            if best is None or i < best[0] or (
+                    i == best[0] and len(phrase) > best[1] - best[0]):
+                best = (i, i + len(phrase), phrase)
+        if best is None:
+            break
+        a, b, phrase = best
+        found.append(phrase)
+        line = line[:a] + line[b:]
+    return line, found
+
+
+def _canonicalize_thread_progress(text: str) -> tuple[str, int]:
+    """Sort thread-progress phrases. Keep one shape per finish report."""
+    phrases: list[str] = []
+    body: list[str] = []
+    saw = False
+    for raw in text.splitlines():
+        line, stables = _take_stable(raw)
+        if stables:
+            saw = True
+            # Same list as the per-thread finishes: order is the scheduler,
+            # and a missing sentence still leaves the list short.
+            phrases.extend(stables)
+        line, shapes = _take_longest(line, _PROGRESS_SHAPES)
+        if shapes:
+            saw = True
+            phrases.extend(shapes)
+        line, n_running = _RUNNING_COUNT.subn("", line)
+        if n_running:
+            saw = True
+        finished = _IS_FINISHED.findall(line)
+        if finished:
+            saw = True
+            phrases.extend("<THREAD> is finished" for _ in finished)
+            line = _IS_FINISHED.sub("", line)
+        # A finish word glued to a count or a name ("3done", "done3",
+        # "taskdone", "3  done", "done  done") is one shape per "done".
+        # A sentence that still says something after those words is kept
+        # ("not done yet"), so the word there is not a finish report.
+        if "done" in line:
+            leftover = line.replace("done", "")
+            if _line_is_debris(leftover) or not leftover.strip():
+                saw = True
+                phrases.extend("task <THREAD> done"
+                               for _ in range(line.count("done")))
+                continue
+        if _line_is_debris(line):
+            if line.strip():
+                saw = True
+            continue
+        stripped = _PROGRESS_DEBRIS.sub("", line)
+        if stripped.strip():
+            body.append(stripped.strip())
+        elif line.strip():
+            saw = True
+    if not saw:
+        return text, 0
+    phrases.sort()
+    out = "\n".join(body)
+    if out:
+        out += "\n"
+    if phrases:
+        out += "\n".join(phrases) + "\n"
+    return out, len(phrases) or 1
+
+
+# test_ssl msg_cb writes one "TLS: ..." line per alert, from whichever
+# thread is inside the handshake. The client thread and the server thread
+# share stdout. Nothing orders those writes, so the lines are sorted.
+# A missing line still leaves the list short.
+_TLS_LINE = re.compile(r"^[ \t]*TLS: ")
+
+
+# The imap tests' server thread writes "SENT:" / "GOT:" while the main
+# thread writes "waiting for server" and "done". Those writes share
+# stdout, so the lines are not ordered, and one phrase can land in the
+# middle of the other. Each phrase is kept. A missing one still differs.
+_IMAP_STATUS: tuple[str, ...] = (
+    "waiting for server",
+    "creating server",
+    "server created",
+    "server running",
+)
+
+
+def _imap_marker_at(line: str, i: int) -> tuple[str, str] | None:
+    """A protocol or status phrase starting at i. ('proto'|'status', text)."""
+    if line.startswith("SENT:", i) or line.startswith("GOT:", i):
+        return "proto", line[i:i + 4]
+    best: str | None = None
+    for phrase in _IMAP_STATUS:
+        if line.startswith(phrase, i) and (best is None or len(phrase) > len(best)):
+            best = phrase
+    if best is None:
+        return None
+    return "status", best
+
+
+def _next_imap_marker(line: str, start: int) -> int:
+    n = len(line)
+    best = n
+    i = start
+    while i < n:
+        hit = _imap_marker_at(line, i)
+        if hit is not None:
+            return i
+        i += 1
+    return best
+
+
+def _split_imap_line(line: str) -> list[tuple[str, str]] | None:
+    """Pull protocol and status phrases out of one line.
+
+    None when the line has neither, so unrelated text is not scanned
+    character by character.
+    """
+    if ("SENT:" not in line and "GOT:" not in line
+            and not any(phrase in line for phrase in _IMAP_STATUS)):
+        return None
+    pieces: list[tuple[str, str]] = []
+    buf: list[str] = []
+
+    def flush() -> None:
+        text = "".join(buf).strip()
+        buf.clear()
+        if text:
+            pieces.append(("keep", text))
+
+    i = 0
+    n = len(line)
+    while i < n:
+        hit = _imap_marker_at(line, i)
+        if hit is None:
+            buf.append(line[i])
+            i += 1
+            continue
+        flush()
+        kind, marker = hit
+        if kind == "proto":
+            j = _next_imap_marker(line, i + len(marker))
+            piece = line[i:j].strip()
+            # "done" printed by the reaper can land on the end of this write.
+            if len(piece) > 4 and piece.endswith("done") and not (
+                    piece[-5].isalnum() or piece[-5] == "_"):
+                pieces.append(("proto", piece[:-4].strip()))
+                pieces.append(("status", "done"))
+            else:
+                pieces.append(("proto", piece))
+            i = j
+            continue
+        pieces.append(("status", marker))
+        i += len(marker)
+    flush()
+    return pieces
+
+
+def _canonicalize_imap_trace(text: str) -> tuple[str, int]:
+    """Sort the imap client/server transcript. Keep one entry per write."""
+    if "SENT:" not in text and "GOT:" not in text and "waiting for server" not in text:
+        return text, 0
+    transcript: list[str] = []
+    body: list[str] = []
+    for raw in text.splitlines():
+        if raw.strip() == "done":
+            transcript.append("done")
+            continue
+        parts = _split_imap_line(raw)
+        if parts is None:
+            body.append(raw)
+            continue
+        for kind, piece in parts:
+            if kind == "keep":
+                body.append(piece)
+            else:
+                transcript.append(piece)
+    if not transcript:
+        return text, 0
+    transcript.sort()
+    out = "\n".join(body)
+    if out:
+        out += "\n"
+    out += "\n".join(transcript) + "\n"
+    return out, len(transcript)
+
+
+def _canonicalize_tls_trace(text: str) -> tuple[str, int]:
+    """Sort TLS callback lines. Keep one entry per write."""
+    traces: list[str] = []
+    body: list[str] = []
+    for line in text.splitlines():
+        if _TLS_LINE.match(line):
+            traces.append(line.strip())
+        else:
+            body.append(line)
+    if not traces:
+        return text, 0
+    traces.sort()
+    out = "\n".join(body)
+    if out:
+        out += "\n"
+    out += "\n".join(traces) + "\n"
+    return out, len(traces)
 
 
 def normalize(text: str, rules: frozenset[str] = UNCONDITIONAL
@@ -168,6 +766,21 @@ def normalize(text: str, rules: frozenset[str] = UNCONDITIONAL
         text, n = pattern.subn(replacement, text)
         if n:
             applied.append(name)
+    # imap before thread progress: a bare "done" from the imap reaper is
+    # one status line. Thread progress would otherwise count that same
+    # word as a thread finish.
+    if "imap_trace" in rules:
+        text, n = _canonicalize_imap_trace(text)
+        if n:
+            applied.append("imap_trace")
+    if "thread_progress" in rules:
+        text, n = _canonicalize_thread_progress(text)
+        if n:
+            applied.append("thread_progress")
+    if "tls_trace" in rules:
+        text, n = _canonicalize_tls_trace(text)
+        if n:
+            applied.append("tls_trace")
     return text, applied
 
 
@@ -223,6 +836,9 @@ class Case:
     stdin: str = ""
     name: str = ""
     run_timeout: float | None = None
+    # When set, the two CPython runs use this limit and the compiled run
+    # keeps run_timeout.
+    oracle_timeout: float | None = None
     run_retries: int | None = None
 
     def __post_init__(self) -> None:
@@ -333,6 +949,8 @@ def child_env() -> dict[str, str]:
     """
     env = dict(os.environ)
     env.pop("LD_LIBRARY_PATH", None)
+    if _ORACLE_PATH is not None:
+        env["PATH"] = _ORACLE_PATH
     env["PYTHONHASHSEED"] = "0"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHON_COLORS"] = "0"
@@ -376,34 +994,71 @@ class Measurer:
     def _case_retries(self, case: Case) -> int:
         return 1 if case.run_retries is None else case.run_retries
 
+    def _oracle_timeout(self, case: Case) -> float:
+        if case.oracle_timeout is not None:
+            return case.oracle_timeout
+        return self._case_timeout(case)
+
+    def _oracle_cmd(self, case: Case) -> list[str]:
+        """How to launch this file under CPython.
+
+        `python Lib/test/test_*.py` puts `Lib/test` on `sys.path`. That
+        directory contains `__main__.py`, which is the regression suite.
+        `runpy.run_path` on a directory with no `__main__.py` keeps
+        searching `sys.path` and executes that suite, which runs this file
+        again. `-P` does not prepend the script directory, so the file
+        behaves the same way it does as `python -m test.<name>` and the
+        same way a compiled binary does (its own directory is not
+        `Lib/test`).
+        """
+        cmd = [str(self.oracle)]
+        if (case.path.parent / "__main__.py").is_file():
+            cmd.append("-P")
+        cmd.append(str(case.path))
+        cmd.extend(case.argv)
+        return cmd
+
     def _run_oracle(self, case: Case, cwd: Path) -> Run:
-        return _exec([str(self.oracle), str(case.path), *case.argv],
-                     cwd=cwd, stdin=case.stdin, timeout=self._case_timeout(case),
+        return _exec(self._oracle_cmd(case),
+                     cwd=cwd, stdin=case.stdin, timeout=self._oracle_timeout(case),
                      env=sandbox_env(cwd), retries=self._case_retries(case))
+
+    def _run_dir(self, root: Path, case: Case) -> tuple[Path, Case]:
+        """A private directory for one run.
+
+        stdout and stderr are already captured per process. Files the test
+        creates, such as test_logging.py's `test.log`, follow the working
+        directory. Each of the two oracle runs and the compiled run gets its
+        own directory, so one run cannot create, delete, or read a file
+        another run is using. TMPDIR points at that same directory.
+        """
+        root.mkdir(parents=True)
+        # Lib/test is a package. Copying test___all__.py into /tmp/pyc-measure-XXXX
+        # makes dirname(dirname(__file__)) == /tmp, so the test walks every
+        # concurrent job's temp dir as a module named that random suffix.
+        # Run packaged tests from the original path (repeatable names). The
+        # working directory is still this run's own directory.
+        if (case.path.parent / "__init__.py").is_file():
+            return root, case
+        src = root / case.path.name
+        shutil.copy2(case.path, src)
+        for sib in case.path.parent.glob("*.py"):
+            if sib != case.path and not (root / sib.name).exists():
+                shutil.copy2(sib, root / sib.name)
+        return root, dataclasses.replace(case, path=src)
 
     def measure(self, case: Case) -> Measurement:
         m = Measurement(case=case)
         with tempfile.TemporaryDirectory(prefix="pyc-measure-") as td:
-            cwd = Path(td)
-            # Lib/test is a package. Copying test___all__.py into /tmp/pyc-measure-XXXX
-            # makes dirname(dirname(__file__)) == /tmp, so the test walks every
-            # concurrent job's temp dir as a module named that random suffix.
-            # Run packaged tests from the original path (repeatable names).
-            if (case.path.parent / "__init__.py").is_file():
-                src = case.path
-                run_case = case
-            else:
-                src = cwd / case.path.name
-                shutil.copy2(case.path, src)
-                for sib in case.path.parent.glob("*.py"):
-                    if sib != case.path and not (cwd / sib.name).exists():
-                        shutil.copy2(sib, cwd / sib.name)
-                run_case = dataclasses.replace(case, path=src)
+            root = Path(td)
+            o_cwd, o_case = self._run_dir(root / "oracle", case)
+            s_cwd, s_case = self._run_dir(root / "subject", case)
+            a_cwd, a_case = self._run_dir(root / "oracle-again", case)
 
-            m.oracle = self._run_oracle(run_case, cwd)
+            m.oracle = self._run_oracle(o_case, o_cwd)
 
-            binary = cwd / (case.path.stem + ".pycbin")
-            comp = self.compiler.compile(src, binary, cwd=cwd,
+            binary = s_cwd / (case.path.stem + ".pycbin")
+            comp = self.compiler.compile(s_case.path, binary, cwd=s_cwd,
                                          timeout=self.compile_timeout)
             m.compiled = comp.exit == 0 and binary.exists() and not comp.timed_out
             if not m.compiled:
@@ -412,16 +1067,17 @@ class Measurer:
                     f"compiler exited {comp.exit}")
                 m.flags.append(Flag.DID_NOT_COMPILE)
             else:
-                m.subject = _exec([str(binary), *case.argv], cwd=cwd,
-                                  stdin=case.stdin,
+                m.subject = _exec([str(binary), *s_case.argv], cwd=s_cwd,
+                                  stdin=s_case.stdin,
                                   timeout=self._case_timeout(case),
-                                  env=sandbox_env(cwd),
+                                  env=sandbox_env(s_cwd),
                                   retries=self._case_retries(case))
 
             # Second oracle run, AFTER the subject. The gap spans compilation,
             # which is where a program that reads the clock diverges from
-            # itself; two adjacent runs would agree and hide it.
-            m.oracle_again = self._run_oracle(run_case, cwd)
+            # itself; two adjacent runs would agree and hide it. Its files
+            # are not the first oracle's files.
+            m.oracle_again = self._run_oracle(a_case, a_cwd)
 
         # Which rules apply is itself a measurement. If the two oracle runs
         # disagree once durations and addresses are out of the way, this
