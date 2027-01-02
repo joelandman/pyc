@@ -1,6 +1,9 @@
 # Float-fusion wiring — scope (2026-12-31)
 
-**Status: SCOPE / PROPOSAL. Nothing implemented.** This scopes the compiler
+**Status: SCOPE / PROPOSAL — superseded by implementation.** Stage A+B
+landed 2027-01-02 (`d42964a`): design `notes/float-fusion-c-design.md`,
+results + the +96B root cause `notes/float-fusion-stage-b-results.md`. The
+original scope text follows. This scopes the compiler
 wiring that would turn the probe's measured headroom
 (`notes/float-acc-probe-results.md`: (c) 10× , (d) 40× at the pin) into real
 pyc codegen. Target **(c) first, then (d)** — they are different-sized changes

@@ -1,6 +1,10 @@
 # Float-fusion (c) — implementation design (2026-12-31)
 
-**Status: DESIGN / PROPOSAL for review. No compiler code written yet.** This is
+**Status: LANDED (Stage B prototype, 2027-01-02, `d42964a`)** — implemented
+as one prototype covering both stages; measured results, the +96B
+root-cause investigation, the cache-vs-hoist decision, and the
+published-table impact: `notes/float-fusion-stage-b-results.md`. The design
+text below is the as-approved record. This is
 the concrete build plan for staging item 2 of `notes/float-fusion-scope.md`,
 validated against the current tree by a machinery map (line numbers below are
 verified). Staging agreed with the user: **design → Stage A → Stage B.**

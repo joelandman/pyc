@@ -30,6 +30,47 @@ measurement + re-baseline): [NATIVE_PATH_FINDING.md](NATIVE_PATH_FINDING.md),
 [PERF_PLAN.md](PERF_PLAN.md). The re-baseline is P3 there; the table
 above stays the committed baseline until it lands.
 
+## 2027-01-02 — float-fusion Stage B + code-object cache landed; measure-canon reconciled; optimize-sweep table re-measured and republished (matmul 2.35×)
+
+- **float-fusion Stage B prototype landed** (`d42964a`; `246f988` +
+  `314c413`): native float `<sumcomp>` for `sum(<genexpr>)` over float lists
+  (gated direct loads, boxed `PyNumber_Add` drain, int-0 seed — CPython's
+  `sum` for every input, I2) plus the `ListGet2Float` nested exact-list
+  element-read for the fused matmul shape. The +96B pin gap root cause:
+  per-sum-call code-object rebuild (`build_linemap`/`append_varint`, 33.8%
+  of the proto at N=1000) — closed by per-site memoization gated on
+  `direct_native`. Pin: 911B → 603B vs baseline 815B (+11.8% → −26%); H2
+  915B → 607B. Bit-identical; `verify fast` 919/919, full `verify verify`
+  941/941. Investigation + cache-vs-hoist decision:
+  [notes/float-fusion-stage-b-results.md](../notes/float-fusion-stage-b-results.md).
+- **measure-canon reconciled** (`d5a7467`): the grok worktree's uncommitted
+  oracle-pinning + volatility-canonicalization work was preserved
+  (`55f1955`) and merged onto devel; `verify fast` 919/919; `thread_progress`
+  now collapses 332 fast-loop cases. `ORACLE_VERSION=3.14.7` pin active,
+  sysroot manifest check wired. Record:
+  [notes/measure-canon-reconciliation.md](../notes/measure-canon-reconciliation.md).
+- **Corrected record (the shadow, not drift)**: an initial probe reported the
+  release sysroots as 3.14.5 — that was this shell's `LD_LIBRARY_PATH`
+  pointing at a separate 3.14.5 install in `/home/joe/local/lib`, shadowing
+  the sysroot's thin-launcher libpython. Both release sysroots and the debug
+  sysroot are true 3.14.7 (the hazard NATIVE_PATH_FINDING §7 / P3 protocol
+  item 2 already recorded). Harness runs were always shielded (`child_env()`
+  strips it); the direct in-shell bit-identity checks were re-verified clean
+  (MATCH at the pin). `ORACLE_VERSION` stays 3.14.7; nothing to fix.
+- **optimize-sweep table re-measured and republished** (`11c27b2`; git
+  `d5a7467`, hal9k, 3.9 h, 24/24 cells OK, `mismatch=false`, n=7/side):
+  **matmul 1.12–1.18× → 1.58× (O0) / 2.32–2.35× (O1–O3)** — the fused shape;
+  pidigits/spectralnorm/nqueens/ast_parse flat within noise; decimal_pi the
+  1.00× C-bound floor. Shipped-compiler profile of the published workload:
+  fused `pyf4__sumcomp_` 69.8%, element-read helpers 11.8%,
+  `make_function` 0.05% — the fused path is live by default and the cache
+  holds. Attribution caveat: the range also carries the P2g cut-1 revert
+  (`66163eb`); the pin experiment isolates fusion's per-element win.
+- **Open**: the b489689 fused-path trace non-reproducibility anomaly remains
+  open ([notes/p1-h2-remeasure.md](../notes/p1-h2-remeasure.md) §3) —
+  separate from today's default-policy profile (different binaries,
+  different tracing setup).
+
 ## 2026-12-30 — P1/H2 engagement seam re-measured at HEAD: gates pass, blanket force-direct is a net loss on the published table
 
 The engagement re-measure (`notes/p1-h2-remeasure.md`, base `9012d1a`,
