@@ -534,6 +534,7 @@ private:
             case ir::Op::FloatUnbox:
             case ir::Op::FloatDiv:
             case ir::Op::FloatPow:
+            case ir::Op::ListGet2Float:
                 out.push_back(in.target);
                 out.push_back(in.target_else);
                 break;
@@ -1841,6 +1842,9 @@ private:
             case Op::ListSet:
                 emit_list_set(in, is_main);
                 break;
+            case Op::ListGet2Float:
+                emit_list_get2_float(in);
+                break;
             case Op::CallInt:
                 emit_call_int(in, is_main);
                 break;
@@ -2441,6 +2445,45 @@ private:
            << ", ptr %float.scratch)\n";
         o_ << "  " << ok1 << " = icmp eq i32 " << ok << ", 1\n";
         std::string miss = "fmiss" + std::to_string(tmp_++);
+        o_ << "  br i1 " << ok1 << ", label %" << take
+           << ", label %" << miss << "\n";
+        o_ << miss << ":\n";
+        emit_publish_dirty(false);
+        o_ << "  br label %bb" << in.target_else << "\n";
+        o_ << take << ":\n";
+        o_ << "  " << v(*in.result) << " = load double, ptr %float.scratch\n";
+        o_ << "  br label %bb" << in.target << "\n";
+        tail_label_[cur_block_] = take;
+    }
+
+    // Float-fusion Stage B prototype: the specialized matmul element-read.
+    // One runtime call does the whole nested exact-list read L[key1][key2]
+    // -> double (exact-list + bounds + exact-float checks inside the
+    // helper), writing through %float.scratch exactly like FloatUnbox --
+    // which the fusion builder's sentinel guarantees is allocated. The
+    // loop-var level is keyed by a raw i64 (imm 0: args[2]; imm 1:
+    // args[1]); no IntBox, no intermediate reference, no per-element
+    // ownership. Hit: load the scratch on the target edge. Miss: publish
+    // dirty and branch to target_else -- the helper set NO exception, so
+    // there is no error edge; the caller's boxed drain restores CPython
+    // semantics (I2). Mirrors emit_float_unbox's block structure.
+    void emit_list_get2_float(const ir::Instr& in) {
+        const bool first_i64 = (in.imm != 0);
+        need(first_i64
+                 ? "declare i32 @pyc_rt_list_get2i_float(ptr, i64, ptr, ptr)"
+                 : "declare i32 @pyc_rt_list_get2_float(ptr, ptr, i64, ptr)");
+        std::string rc = fresh();
+        o_ << "  " << rc << " = call i32 @"
+           << (first_i64 ? "pyc_rt_list_get2i_float"
+                         : "pyc_rt_list_get2_float")
+           << "(ptr " << v(in.args[0]) << ", "
+           << (first_i64 ? "i64 " + v(in.args[1]) + ", ptr " + v(in.args[2])
+                         : "ptr " + v(in.args[1]) + ", i64 " + v(in.args[2]))
+           << ", ptr %float.scratch)\n";
+        std::string ok1 = fresh();
+        o_ << "  " << ok1 << " = icmp eq i32 " << rc << ", 1\n";
+        std::string take = "lg2t" + std::to_string(tmp_++);
+        std::string miss = "lg2m" + std::to_string(tmp_++);
         o_ << "  br i1 " << ok1 << ", label %" << take
            << ", label %" << miss << "\n";
         o_ << miss << ":\n";

@@ -2441,6 +2441,71 @@ extern "C" int pyc_rt_list_set(PyObject* obj, PyObject* key, PyObject* value) {
     return 1;
 }
 
+// --- float-fusion Stage B prototype: specialized element-read ------------
+//
+// The fused matmul element `A[i][k] * B[k][j]` reads two levels of nested
+// exact lists per element. The general path (ListGet + FloatUnbox, boxed
+// keys, owned intermediates) costs ~5x CPython's adaptive-specialized
+// ceval per element. These two helpers do the whole nested read in one
+// call: exact-list + bounds + exact-float checks, the double copied to
+// *out, no references taken or dropped, no IntBox for the raw-i64 level.
+//
+// Miss semantics mirror pyc_exact_list_index: a subclass, a negative
+// index, an out-of-range index, a non-exact-int key, and a non-float
+// element are all misses (0) with NO exception -- the caller branches to
+// its boxed drain, which restores CPython semantics (I2). An OverflowError
+// from a too-wide boxed key is cleared (the boxed drain re-raises whatever
+// CPython would). The row and the element are borrowed: the GIL is held
+// for the whole call, so no refcount churn is possible on this path.
+
+// Exact list + raw i64 index in range -> the item (borrowed), or null.
+static PyObject* pyc_exact_list_item_i64(PyObject* obj, int64_t idx) {
+    if (!obj || !PyList_CheckExact(obj)) return nullptr;
+    if (idx < 0 || idx >= (int64_t)PyList_GET_SIZE(obj)) return nullptr;
+    return PyList_GET_ITEM(obj, (Py_ssize_t)idx);
+}
+
+// Exact list + exact int key in range -> the item (borrowed), or null.
+// Same miss rules as pyc_exact_list_index (negative = miss, overflow
+// cleared), but no -1 error edge: this path has no exception to raise.
+static PyObject* pyc_exact_list_item_key(PyObject* obj, PyObject* key) {
+    if (!obj || !key || !PyList_CheckExact(obj) || !PyLong_CheckExact(key))
+        return nullptr;
+    Py_ssize_t i = PyLong_AsSsize_t(key);
+    if (i == -1 && PyErr_Occurred()) {
+        PyErr_Clear();
+        return nullptr;
+    }
+    if (i < 0 || i >= (Py_ssize_t)PyList_GET_SIZE(obj)) return nullptr;
+    return PyList_GET_ITEM(obj, i);
+}
+
+// L[key1 boxed][key2 i64] -> double. See the block comment above.
+extern "C" int pyc_rt_list_get2_float(PyObject* L, PyObject* key1,
+                                      int64_t key2, double* out) {
+    pyc_rt_gil_ensure();
+    if (!out) return 0;
+    PyObject* row = pyc_exact_list_item_key(L, key1);
+    if (!row) return 0;
+    PyObject* item = pyc_exact_list_item_i64(row, key2);
+    if (!item || !PyFloat_CheckExact(item)) return 0;
+    *out = PyFloat_AS_DOUBLE(item);
+    return 1;
+}
+
+// L[key1 i64][key2 boxed] -> double. See the block comment above.
+extern "C" int pyc_rt_list_get2i_float(PyObject* L, int64_t key1,
+                                       PyObject* key2, double* out) {
+    pyc_rt_gil_ensure();
+    if (!out) return 0;
+    PyObject* row = pyc_exact_list_item_i64(L, key1);
+    if (!row) return 0;
+    PyObject* item = pyc_exact_list_item_key(row, key2);
+    if (!item || !PyFloat_CheckExact(item)) return 0;
+    *out = PyFloat_AS_DOUBLE(item);
+    return 1;
+}
+
 extern "C" int pyc_rt_range_native(PyObject* callee, PyObject* a0, PyObject* a1,
                                    PyObject* a2, int nargs,
                                    int64_t* start, int64_t* stop, int64_t* step) {

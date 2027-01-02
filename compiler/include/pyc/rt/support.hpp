@@ -212,6 +212,22 @@ int pyc_rt_unbox_float(PyObject* o, double* out);
 // (incref the new object, replace the slot, decref the old one).
 int pyc_rt_list_get(PyObject* obj, PyObject* key, PyObject** out);
 int pyc_rt_list_set(PyObject* obj, PyObject* key, PyObject* value);
+// Float-fusion Stage B prototype: the specialized matmul element-read.
+// Nested exact-list read L[key1][key2] -> double, for the two key shapes a
+// fused `A[i][k] * B[k][j]` element needs. The loop-var level is keyed by a
+// raw i64 (no IntBox); the other level by the captured boxed object. Every
+// level is exact-checked: L exact list, key an exact int (the boxed level)
+// or a raw i64 (the keyed level), 0 <= index < size, L[key1] exact list,
+// L[key1][key2] an exact float. Hit: *out = the element's double, return 1.
+// Miss: return 0, NO exception set -- the caller's boxed drain restores
+// CPython semantics (I2). No references are taken or dropped: the row and
+// the element are borrowed for the call, the double is copied out.
+// Variant 1: key1 boxed, key2 raw i64 (A[i][k]).
+// Variant 2: key1 raw i64, key2 boxed (B[k][j]).
+int pyc_rt_list_get2_float(PyObject* L, PyObject* key1, int64_t key2,
+                           double* out);
+int pyc_rt_list_get2i_float(PyObject* L, int64_t key1, PyObject* key2,
+                            double* out);
 // 1 when obj is the current builtins['sum']. Identity, not a name match:
 // a shadowed or rebound sum must take the real call.
 int pyc_rt_is_builtin_sum(PyObject* obj);
