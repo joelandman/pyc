@@ -721,6 +721,22 @@ std::unordered_map<PyObject*, Bound*> g_weakref_bound;
 std::set<PyObject*> g_weakrefs;
 PyObject* g_bound_wr_cb = nullptr;
 
+// Code-object cache (float-fusion Stage B follow-up). pyc_rt_make_function
+// rebuilds the code object on every call: make_func_code -> build_linemap
+// re-serializes the whole loc table (~273K retired instructions per call for
+// the matmul <sumcomp>, measured via perf at the N=1000 pin). For a
+// loop-invariant site the code object and its Bound are deterministic, so
+// build once and reuse. Keyed by the native impl pointer, unique per function
+// site. Conservative gate: direct_native only (those arm func_vectorcall at
+// creation, so they never consult the Bound's warmup_calls counter, and a
+// shared Bound cannot mis-arm them), and only when no adopted-code /
+// extra-consts are pending (those make the code object input-dependent). The
+// cache holds a strong ref to the code object for the process lifetime, so
+// its Bound -- freed only via the weakref callback when the code object would
+// die -- stays alive and is attached exactly once.
+struct CachedSite { PyObject* code; Bound* bound; };
+static std::unordered_map<const void*, CachedSite> g_code_cache;
+
 void pyc_rt_shutdown(void) {
     if (g_bound_wr_cb) {
         Py_DECREF(g_bound_wr_cb);
@@ -2257,27 +2273,52 @@ PyObject* pyc_rt_make_function(const char* name, PycImpl impl,
     void* saved_fimpl = g_float_impl;
     g_float_impl = nullptr;
     ensure_func_watch();
-    char* owned = strdup(name);
-    if (!owned) return PyErr_NoMemory();
-    Bound* b = new (std::nothrow) Bound{impl, nargs, nkwonly, nposonly, nlocals, owned,
-                                        argnames, vararg_slot, kwarg_slot, nfree,
-                                        firstlineno > 0 ? firstlineno : 1,
-                                        locs, nlocs,
-                                        jtl, njtl,
-                                        nullptr, direct_native ? 1 : 0};
-    if (!b) { std::free(owned); return PyErr_NoMemory(); }
-    b->fimpl = reinterpret_cast<PycFloatImpl>(saved_fimpl);
-    // P1-TEMP instrumentation (remove before ship).
-    {
-        static int p1_mf_dbg = -1;
-        if (p1_mf_dbg < 0)
-            p1_mf_dbg = getenv("PYC_P1_WARMUP_DEBUG") ? 1 : 0;
-        if (p1_mf_dbg)
-            fprintf(stderr, "[pyc-warmup] make_function name=%s direct=%d nfree=%d\n",
-                    name, direct_native, nfree);
+    // --- code-object cache (g_code_cache) ---
+    // build_linemap re-serializes the loc table on every make_function; for a
+    // loop-invariant site the code object + Bound are deterministic, so build
+    // once and reuse. direct_native gates on arm-at-creation (no dependence on
+    // the shared warmup_calls counter); adopted-code / extra-consts would make
+    // the code object input-dependent and are excluded.
+    const bool cacheable =
+        direct_native && (g_adopted_code == nullptr) && g_extra_consts.empty();
+    Bound* b = nullptr;
+    PyCodeObject* co = nullptr;
+    if (cacheable) {
+        auto cit = g_code_cache.find((const void*)impl);
+        if (cit != g_code_cache.end()) {
+            b = cit->second.bound;
+            co = (PyCodeObject*)cit->second.code;
+            Py_INCREF(co);  // temp ref; the common-path Py_DECREF(co) drops it
+        }
     }
-    PyCodeObject* co = make_func_code(b);
-    if (!co) return nullptr;
+    if (!co) {
+        char* owned = strdup(name);
+        if (!owned) return PyErr_NoMemory();
+        b = new (std::nothrow) Bound{impl, nargs, nkwonly, nposonly, nlocals, owned,
+                                     argnames, vararg_slot, kwarg_slot, nfree,
+                                     firstlineno > 0 ? firstlineno : 1,
+                                     locs, nlocs,
+                                     jtl, njtl,
+                                     nullptr, direct_native ? 1 : 0};
+        if (!b) { std::free(owned); return PyErr_NoMemory(); }
+        b->fimpl = reinterpret_cast<PycFloatImpl>(saved_fimpl);
+        // P1-TEMP instrumentation (remove before ship).
+        {
+            static int p1_mf_dbg = -1;
+            if (p1_mf_dbg < 0)
+                p1_mf_dbg = getenv("PYC_P1_WARMUP_DEBUG") ? 1 : 0;
+            if (p1_mf_dbg)
+                fprintf(stderr, "[pyc-warmup] make_function name=%s direct=%d nfree=%d\n",
+                        name, direct_native, nfree);
+        }
+        co = make_func_code(b);
+        if (!co) return nullptr;
+        if (cacheable) {
+            Py_INCREF(co);  // cache holds a strong ref for the process lifetime
+            g_code_cache[(const void*)impl] = CachedSite{(PyObject*)co, b};
+        }
+    }
+    // --- end code-object cache ---
     PyObject* g = globals_dict();
     if (!g) { Py_DECREF(co); PyErr_SetString(PyExc_RuntimeError, "no globals"); return nullptr; }
     PyObject* qn = PyUnicode_FromString(name);
