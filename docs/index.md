@@ -67,12 +67,12 @@ Progress is reported as a pass rate over CPython's own `Lib/test`:
 
 | workload | class | CPython (s) | O0 | O1 | O2 | O3 |
 | --- | --- | --- | --- | --- | --- | --- |
-| **pidigits** | numeric | 40 | 31s · 1.29× | 31s · 1.31× | 31s · 1.32× | 31s · 1.31× |
-| **matmul** | numeric | 46 | 40s · 1.15× | 39s · 1.18× | 40s · 1.14× | 41s · 1.12× |
-| **spectralnorm** | numeric | 41 | 29s · 1.38× | 30s · 1.36× | 30s · 1.36× | 30s · 1.35× |
-| **nqueens** | pure-python | 29 | 25s · 1.18× | 25s · 1.18× | 27s · 1.11× | 25s · 1.18× |
-| **ast_parse** | pure-python | 45 | 41s · 1.10× | 40s · 1.12× | 40s · 1.12× | 40s · 1.13× |
-| **decimal_pi** | c-bound | 42 | 43s · 1.00× | 42s · 1.00× | 42s · 1.00× | 42s · 1.00× |
+| **pidigits** | numeric | 41 | 32s · 1.28× | 32s · 1.25× | 31s · 1.33× | 31s · 1.33× |
+| **matmul** | numeric | 44 | 28s · 1.58× | 19s · 2.32× | 19s · 2.35× | 19s · 2.32× |
+| **spectralnorm** | numeric | 41 | 30s · 1.38× | 30s · 1.37× | 30s · 1.37× | 29s · 1.36× |
+| **nqueens** | pure-python | 29 | 25s · 1.17× | 25s · 1.16× | 26s · 1.11× | 24s · 1.19× |
+| **ast_parse** | pure-python | 45 | 41s · 1.09× | 41s · 1.09× | 42s · 1.08× | 41s · 1.11× |
+| **decimal_pi** | c-bound | 42 | 42s · 1.00× | 42s · 1.00× | 42s · 1.00× | 42s · 1.00× |
 
 [PERF_TABLE:END]
 
