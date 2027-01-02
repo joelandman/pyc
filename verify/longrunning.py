@@ -5,6 +5,10 @@ They stay in the I6 denominator. This list only changes the run budget.
 
 TIMEOUT = 600.0
 
+# CPython's budget when it is longer than the compiled run's. The compiled
+# run keeps TIMEOUT. No 2× retry, same as the rest of this list.
+ORACLE_TIMEOUT: dict[str, float] = {}
+
 FILES = frozenset({
     "test_cmd_line.py",
     "test_compileall.py",
