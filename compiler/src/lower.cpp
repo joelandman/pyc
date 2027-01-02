@@ -10898,6 +10898,84 @@ private:
         return false;
     }
 
+    // Syntactic float-element predicate for the float-fusion gate (Stage A).
+    // Purely structural -- no type inference. An arith tree of */+/- over
+    // subscripts, names, and constants. It decides WHICH shapes to attempt;
+    // correctness comes from build_float_sumcomp's runtime checks + boxed
+    // fallback (I2), never from this predicate.
+    bool is_float_elt_syntax(const expr& e) const {
+        if (std::holds_alternative<Subscript>(e.v)
+            || std::holds_alternative<Name>(e.v)
+            || std::holds_alternative<Constant>(e.v))
+            return true;
+        if (const UnaryOp* u = std::get_if<UnaryOp>(&e.v)) {
+            if (!u->operand) return false;
+            if (!std::holds_alternative<UAdd>(u->op.v)
+                && !std::holds_alternative<USub>(u->op.v))
+                return false;
+            return is_float_elt_syntax(*u->operand);
+        }
+        if (const BinOp* b = std::get_if<BinOp>(&e.v)) {
+            if (!b->left || !b->right) return false;
+            if (!std::holds_alternative<Add>(b->op.v)
+                && !std::holds_alternative<Sub>(b->op.v)
+                && !std::holds_alternative<Mult>(b->op.v))
+                return false;
+            return is_float_elt_syntax(*b->left) && is_float_elt_syntax(*b->right);
+        }
+        return false;
+    }
+
+    // True if the element tree reads through at least one Subscript. Required
+    // by the float gate for I2: a pure int/const element would lower through
+    // emit_fval's int-ready path to a double with NO runtime check, silently
+    // diverging from CPython's int sum. A Subscript leaf forces FloatUnbox,
+    // whose miss edge drains to the boxed path, so the element's float-ness is
+    // decided at runtime, not here.
+    bool contains_subscript(const expr& e) const {
+        if (std::holds_alternative<Subscript>(e.v)) return true;
+        if (const UnaryOp* u = std::get_if<UnaryOp>(&e.v))
+            return u->operand && contains_subscript(*u->operand);
+        if (const BinOp* b = std::get_if<BinOp>(&e.v))
+            return (b->left && contains_subscript(*b->left))
+                || (b->right && contains_subscript(*b->right));
+        return false;
+    }
+
+    // Float element gate: the float sibling of sum_range_i64_elt. Same shape
+    // gate (one clause, no ifs, not async, Name target, range(...) iter); the
+    // element must be a */+/- BinOp over arith leaves with at least one
+    // Subscript (see contains_subscript). Returns the loop-var name. The i64
+    // fusion takes precedence in the dispatch, so a loop-var/const element
+    // never reaches here. See notes/float-fusion-c-design.md.
+    bool sum_range_float_elt(const GeneratorExp& n,
+                             const std::set<std::string>& lambda_captured,
+                             std::string* tvar) const {
+        if (n.generators.size() != 1) return false;
+        const comprehension& g = n.generators[0];
+        if (!g.ifs.empty() || g.is_async || !g.target || !g.iter) return false;
+        const Name* tn = std::get_if<Name>(&g.target->v);
+        if (!tn || lambda_captured.count(tn->id)) return false;
+        const Call* c = std::get_if<Call>(&g.iter->v);
+        if (!c || c->args.empty() || c->args.size() > 3 || !c->keywords.empty())
+            return false;
+        const Name* f = std::get_if<Name>(&c->func->v);
+        if (!f || f->id != "range") return false;
+        for (const expr& a : c->args)
+            if (std::holds_alternative<Starred>(a.v)) return false;
+        const BinOp* b = std::get_if<BinOp>(&n.elt->v);
+        if (!b || !b->left || !b->right) return false;
+        if (!std::holds_alternative<Add>(b->op.v)
+            && !std::holds_alternative<Sub>(b->op.v)
+            && !std::holds_alternative<Mult>(b->op.v))
+            return false;
+        if (!is_float_elt_syntax(*b->left) || !is_float_elt_syntax(*b->right))
+            return false;
+        if (!contains_subscript(*n.elt)) return false;
+        *tvar = tn->id;
+        return true;
+    }
+
     // Native i64 `<sumcomp>` for the shape above. `rfn` / `rargs` were
     // evaluated in the caller; RangeGuard here only fills this function's
     // range slots. On overflow the total so far is boxed and the rest of
@@ -11239,6 +11317,645 @@ private:
         return out;
     }
 
+    // --- Stage B prototype: specialized matmul element-read -------------
+    //
+    // The float fusion's general element path (emit_fval -> lower_expr for
+    // the subscripts) boxes the loop var per element, chases four
+    // pyc_rt_load_local calls, four ListGet ops and two FloatUnbox ops
+    // through the owned-temporary machinery. Measured on the N=1000
+    // matmul pin: 3202B instr / 133s, 3.9x the baseline -- the profile
+    // puts the cost in this inline codegen, not the helper calls. A
+    // matmul element is structurally fixed: a BinOp over two
+    // nested-subscript sides, one level of each side keyed by the loop
+    // var. These helpers lower exactly that shape to two ListGet2Float
+    // ops: the loop-var level keyed by the raw i64 (no IntBox, no store),
+    // the other level by the captured boxed object, every level
+    // exact-checked by one runtime call each, no intermediate reference,
+    // and the bases/boxed keys hoisted out of the loop.
+    //
+    // I2: the shape match is syntactic; correctness comes from the
+    // helper's runtime checks -- any miss branches to the boxed drain,
+    // which re-lowers the element and restores CPython semantics. Any
+    // shape that does not match exactly falls back to the general
+    // emit_fval path (never a wrong value).
+
+    struct MmSide {
+        std::string base;     // Name of the outer list (a plain local)
+        std::string boxed;    // Name of the non-loop-var key (a plain local)
+        bool k_first = false; // true: L[k][boxed]; false: L[boxed][k]
+    };
+
+    // Subscript(Subscript(base, keyA), keyB) with all three Names and
+    // exactly one of keyA/keyB the loop var. No slices, no starred, no
+    // deeper chains: anything else is a miss (the general path takes it).
+    bool match_mm_side(const expr& e, const std::string& tvar,
+                       MmSide* s) const {
+        const Subscript* outer = std::get_if<Subscript>(&e.v);
+        if (!outer || !outer->value || !outer->slice) return false;
+        const Subscript* inner = std::get_if<Subscript>(&outer->value->v);
+        if (!inner || !inner->value || !inner->slice) return false;
+        const Name* base = std::get_if<Name>(&inner->value->v);
+        const Name* ka = std::get_if<Name>(&inner->slice->v);
+        const Name* kb = std::get_if<Name>(&outer->slice->v);
+        if (!base || !ka || !kb) return false;
+        const bool a_tvar = (ka->id == tvar);
+        const bool b_tvar = (kb->id == tvar);
+        if (a_tvar == b_tvar) return false;
+        s->base = base->id;
+        if (a_tvar) { s->boxed = kb->id; s->k_first = true; }
+        else        { s->boxed = ka->id; s->k_first = false; }
+        return true;
+    }
+
+    // The full matmul element: BinOp(Mult/Add/Sub) over two
+    // match_mm_side operands. Every name must be a plain local of the
+    // current function -- a cell capture needs CellGet per access, which
+    // the general path handles. Fills the two sides and the element's
+    // float op.
+    bool match_mm_shape(const expr& elt, const std::string& tvar,
+                        MmSide* ls, MmSide* rs, ir::Op* fop) const {
+        const BinOp* b = std::get_if<BinOp>(&elt.v);
+        if (!b || !b->left || !b->right) return false;
+        if (std::holds_alternative<Mult>(b->op.v))      *fop = ir::Op::FloatMul;
+        else if (std::holds_alternative<Add>(b->op.v))  *fop = ir::Op::FloatAdd;
+        else if (std::holds_alternative<Sub>(b->op.v))  *fop = ir::Op::FloatSub;
+        else return false;
+        if (!match_mm_side(*b->left, tvar, ls)) return false;
+        if (!match_mm_side(*b->right, tvar, rs)) return false;
+        auto plain = [&](const std::string& name) {
+            return locals_.count(name) != 0 && !cells_.count(name);
+        };
+        return plain(ls->base) && plain(ls->boxed)
+            && plain(rs->base) && plain(rs->boxed);
+    }
+
+    // One side: Subscript(Subscript(base, kA), kB) -> one ListGet2Float.
+    // base_v/boxed_v are the hoisted loads; k is the raw i64 loop counter.
+    // *dbl is the op result (defined on the hit edge, loaded from
+    // %float.scratch by codegen). A miss branches to `miss` -- the boxed
+    // drain; the helper sets no exception (I2).
+    void emit_mm_side_read(const MmSide& s, const ir::Value& base_v,
+                           const ir::Value& boxed_v, const ir::Value& k,
+                           std::uint32_t target, std::uint32_t miss,
+                           const SourceLoc& loc, ir::Value* dbl) {
+        ir::Value out = cur()->fresh(ir::Type{ir::Type::Kind::Float64, {}});
+        ir::Instr op{ir::Op::ListGet2Float,
+                     s.k_first ? std::vector<ir::Value>{base_v, k, boxed_v}
+                               : std::vector<ir::Value>{base_v, boxed_v, k},
+                     out, Ownership::NotAnObject, "", 0, 0, loc, std::nullopt};
+        op.has_imm = true;
+        op.imm = s.k_first ? 1 : 0;
+        op.target = target;
+        op.target_else = miss;
+        emit(std::move(op));
+        *dbl = out;
+    }
+
+    // The specialized element-read: the two side reads plus the element
+    // op. On success blk_ is `okb` and *elt_dbl is the element's double;
+    // every miss edge goes to `deopt`. Emits nothing and returns false
+    // when a hoisted value is missing (defensive: the hoist and the match
+    // are driven by the same syntactic decision, so this cannot happen in
+    // practice); the caller then lowers through the general path.
+    bool emit_mm_elt(const MmSide& ls, const MmSide& rs, ir::Op fop,
+                     const std::vector<std::pair<std::string, ir::Value>>& hoisted,
+                     const ir::Value& k, std::uint32_t okb,
+                     std::uint32_t deopt, const SourceLoc& loc,
+                     ir::Value* elt_dbl) {
+        auto find = [&](const std::string& name) -> ir::Value {
+            for (const auto& [hn, hv] : hoisted)
+                if (hn == name) return hv;
+            return {};
+        };
+        ir::Value ab = find(ls.base), ak = find(ls.boxed);
+        ir::Value bb = find(rs.base), bk = find(rs.boxed);
+        if (!ab.valid() || !ak.valid() || !bb.valid() || !bk.valid())
+            return false;
+        // FloatUnbox/ListGet2Float write through %float.scratch; codegen
+        // allocates that alloca only when float_locals is non-empty. The
+        // sentinel is an alloca flag, not a frame local (same insert the
+        // general path makes).
+        if (cur()->float_locals.empty())
+            cur()->float_locals.insert(".pyc.float.scratch");
+        // Side 1 in the body block; its hit edge is h1. Side 2 in h1; its
+        // hit edge is okb. Each result is used one edge after its block,
+        // mirroring FloatUnbox's target-edge load.
+        std::uint32_t h1 = new_block("flt.mm.h1");
+        ir::Value d1;
+        emit_mm_side_read(ls, ab, ak, k, h1, deopt, loc, &d1);
+        set_block(h1);
+        ir::Value d2;
+        emit_mm_side_read(rs, bb, bk, k, okb, deopt, loc, &d2);
+        set_block(okb);
+        *elt_dbl = emit_f64_op(fop, {d1, d2}, loc);
+        return true;
+    }
+
+    // Native float `<sumcomp>` for the float-fusion shape (Stage A). `rfn` /
+    // `rargs` were evaluated in the caller; RangeGuard here only fills this
+    // function's range slots. The accumulator is a scalar double; each element
+    // is read through the gated direct load (ListGet + FloatUnbox) via
+    // emit_fval. A failed guard or a read miss drains the rest of the range
+    // with boxed PyNumber_Add, and an empty range returns the int 0 that
+    // CPython's sum() seed is -- so the result is CPython's `sum` for every
+    // input, never a wrong value (I2). FloatAdd is not a terminator: there is
+    // no overflow edge, only the element-read miss. See
+    // notes/float-fusion-c-design.md.
+    ir::Value build_float_sumcomp(const GeneratorExp& n, const std::string& tvar,
+                                  const std::vector<std::string>& caps,
+                                  const std::vector<ir::Value>& capvals,
+                                  const std::vector<std::string>& cell_caps,
+                                  ir::Value rfn, const std::vector<ir::Value>& rargs,
+                                  bool* ok) {
+        std::vector<std::string> params{".rf"};
+        for (std::size_t i = 0; i < rargs.size(); ++i)
+            params.push_back(".r" + std::to_string(i));
+        for (const std::string& c : caps) params.push_back(c);
+        std::vector<std::string> locals = params;
+        locals.push_back(tvar);
+        locals.push_back(".acc");
+        FnScope sc = begin_function("<sumcomp>", params, locals);
+        quiet_locs_ = true;
+        // FloatUnbox writes through %float.scratch. Codegen allocates that
+        // alloca only when float_locals is non-empty. The sentinel is an
+        // alloca flag, not a frame local, so leaf rules and co_varnames stay
+        // put -- the same insert try_aug_subscript_float / emit_unbox_val make.
+        if (cur()->float_locals.empty())
+            cur()->float_locals.insert(".pyc.float.scratch");
+        for (const std::string& c : cell_caps) cells_[c] = locals_[c];
+        const std::uint32_t acc_slot = locals_[".acc"];
+        const SourceLoc loc = n.loc;
+        const SourceLoc iterloc = expr_loc(*n.generators[0].iter);
+        bool saved_fused = in_fused_loop_;
+        in_fused_loop_ = true;
+
+        // Stage B prototype: decide up front (purely syntactic + name
+        // resolution, so deterministic) whether the element takes the
+        // specialized matmul read. The hoisted loads in the native arm and
+        // the body emission both follow this one decision. mm_hoisted is
+        // filled there: the loop-invariant base/key loads the two
+        // ListGet2Float ops read instead of chasing pyc_rt_load_local per
+        // element.
+        MmSide mm_l, mm_r;
+        ir::Op mm_fop{};
+        const bool mm_shape =
+            match_mm_shape(*n.elt, tvar, &mm_l, &mm_r, &mm_fop);
+        std::vector<std::pair<std::string, ir::Value>> mm_hoisted;
+
+        auto load_p = [&](const std::string& name, bool* bok) -> ir::Value {
+            auto it = locals_.find(name);
+            ir::Value v = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+            emit(ir::Instr{ir::Op::LoadLocal, {}, v, Ownership::Owned, name,
+                           it->second, 0, loc, make_landing_pad(loc)});
+            mark_owned(v);
+            *bok = true;
+            return v;
+        };
+        auto ret_boxed = [&](ir::Value v) {
+            emit(ir::Instr{ir::Op::Return, {v}, std::nullopt,
+                           Ownership::NotAnObject, "", 0, 0, loc, std::nullopt});
+        };
+
+        bool bok = true;
+        ir::Value fn = load_p(".rf", &bok);
+        std::vector<ir::Value> argsv;
+        for (std::size_t i = 0; i < rargs.size() && bok; ++i)
+            argsv.push_back(load_p(".r" + std::to_string(i), &bok));
+        std::uint32_t rid = range_n_++;
+        ir::Value g = cur()->fresh(ir::Type{ir::Type::Kind::Int64, {}});
+        if (bok) {
+            std::vector<ir::Value> ga{fn};
+            ga.insert(ga.end(), argsv.begin(), argsv.end());
+            ir::Instr rg{ir::Op::RangeGuard, std::move(ga), g,
+                         Ownership::NotAnObject, "", rid, 0, iterloc, std::nullopt};
+            rg.has_imm = true;
+            rg.imm = (std::int64_t)rargs.size();
+            emit(std::move(rg));
+        }
+        std::uint32_t native_b = new_block("sum.flt.n");
+        std::uint32_t boxed_b = new_block("sum.flt.b");
+        if (bok) {
+            emit(ir::Instr{ir::Op::CondBr, {g}, std::nullopt,
+                           Ownership::NotAnObject, "", native_b, boxed_b,
+                           iterloc, std::nullopt});
+        }
+        auto held = owned_;
+        auto held_frame = frame_owned_;
+
+        // Failed guard: the same callee and arguments, in this frame only as
+        // a backstop. The caller already took this path when the guard failed
+        // there, so this arm is the rebound-during-call case. .acc is seeded
+        // with the int 0 CPython's sum() starts from and advanced with
+        // PyNumber_Add, so an empty range returns 0 and the first step is
+        // 0 + e0, bit-for-bit CPython.
+        set_block(boxed_b);
+        owned_ = held;
+        if (bok) {
+            ir::Value seq = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+            std::vector<ir::Value> cargs{fn};
+            cargs.insert(cargs.end(), argsv.begin(), argsv.end());
+            std::vector<ir::Value> saved = cargs;
+            emit(ir::Instr{ir::Op::CallObject, std::move(cargs), seq,
+                           Ownership::Owned, "", 0, 0, iterloc,
+                           make_landing_pad(iterloc)});
+            mark_owned(seq);
+            for (const ir::Value& a : saved) if (owns(a)) release(a, iterloc);
+            ir::Value it = call_capi("PyObject_GetIter", {seq}, iterloc, &bok, {seq});
+            if (bok) {
+                mark_owned(it); forget(it);
+                frame_owned_.push_back(it);
+                quiet_locs_ = false;
+                ir::Value acc0 = call_capi_imm("PyLong_FromLong", {}, 0, 0, loc, &bok);
+                if (bok) {
+                    mark_owned(acc0);
+                    store_name(".acc", acc0, loc);
+                }
+                std::uint32_t head = new_block("sum.flt.bh");
+                std::uint32_t body = new_block("sum.flt.bb");
+                std::uint32_t done = new_block("sum.flt.bd");
+                std::uint32_t back = new_block("sum.flt.bback");
+                if (bok) {
+                    emit(ir::Instr{ir::Op::Br, {}, std::nullopt,
+                                   Ownership::NotAnObject, "", head, 0, iterloc,
+                                   std::nullopt});
+                    set_block(head);
+                    { bool pok = true;
+                      call_capi("pyc_rt_periodic", {}, iterloc, &pok);
+                      if (!pok) bok = false; }
+                    ir::Value item = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+                    emit(ir::Instr{ir::Op::IterNext, {it}, item, Ownership::Owned,
+                                   "", body, done, iterloc, make_landing_pad(iterloc)});
+                    set_block(body);
+                    mark_owned(item);
+                    if (bok && !store_target(*n.generators[0].target, item, loc))
+                        bok = false;
+                    ir::Value elt = bok ? lower_expr(*n.elt, &bok) : ir::Value{};
+                    ir::Value acc;
+                    if (bok) {
+                        acc = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+                        emit(ir::Instr{ir::Op::LoadLocal, {}, acc, Ownership::Owned,
+                                       ".acc", acc_slot, 0, loc, make_landing_pad(loc)});
+                        mark_owned(acc);
+                        ir::Value sum = call_capi("PyNumber_Add", {acc, elt}, loc,
+                                                  &bok, {acc, elt});
+                        if (bok) { mark_owned(sum); store_name(".acc", sum, loc); }
+                    }
+                    if (bok) {
+                        emit(ir::Instr{ir::Op::Br, {}, std::nullopt,
+                                       Ownership::NotAnObject, "", back, 0, loc,
+                                       std::nullopt});
+                        set_block(back);
+                        emit_backedge(head, iterloc);
+                        set_block(done);
+                        if (!frame_owned_.empty()) frame_owned_.pop_back();
+                        emit_decref(it, iterloc);
+                        ir::Value ret = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+                        emit(ir::Instr{ir::Op::LoadLocal, {}, ret, Ownership::Owned,
+                                       ".acc", acc_slot, 0, loc, make_landing_pad(loc)});
+                        ret_boxed(ret);
+                    }
+                }
+            }
+        }
+
+        set_block(native_b);
+        owned_ = held;
+        frame_owned_ = held_frame;
+        quiet_locs_ = false;
+        if (bok) {
+            for (const ir::Value& a : argsv) if (owns(a)) release(a, iterloc);
+            if (owns(fn)) release(fn, iterloc);
+            ir::Type f64ty{ir::Type::Kind::Float64, {}};
+            ir::Value stop = cur()->fresh(ir::Type{ir::Type::Kind::Int64, {}});
+            ir::Instr rbe{ir::Op::RangeBound, {}, stop, Ownership::NotAnObject,
+                          "e", 0, 0, iterloc, std::nullopt};
+            rbe.has_imm = true;
+            rbe.imm = (std::int64_t)rid;
+            emit(std::move(rbe));
+            // The guard already stored the start into this function's range
+            // slot. RangeNext loads that slot; it is not an SSA value here.
+            ir::Value acc0 = emit_f64(0.0, loc);
+            ir::Value ran0 = emit_i32(0, loc);
+            // Stage B prototype: hoist the loop-invariant base/key loads
+            // out of the loop. The specialized element-read needs the two
+            // list bases and their boxed keys as SSA values; loading them
+            // per element would cost four pyc_rt_load_local calls plus
+            // their ownership churn per iteration. Each is owned here and
+            // released on EVERY loop exit (done entry, deopt entry); the
+            // owned_at_done snapshot below strips them so a pad built
+            // after that restore cannot re-release an already-released
+            // reference.
+            if (bok && mm_shape) {
+                const std::string names[4] = {mm_l.base, mm_l.boxed,
+                                              mm_r.base, mm_r.boxed};
+                for (const std::string& nm : names) {
+                    bool seen = false;
+                    for (const auto& [hn, hv] : mm_hoisted)
+                        if (hn == nm) { seen = true; break; }
+                    if (seen) continue;
+                    auto lit = locals_.find(nm);
+                    ir::Value hv =
+                        cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+                    emit(ir::Instr{ir::Op::LoadLocal, {}, hv, Ownership::Owned,
+                                   nm, lit->second, 0, loc,
+                                   make_landing_pad(loc)});
+                    mark_owned(hv);
+                    mm_hoisted.emplace_back(nm, hv);
+                }
+            }
+            std::uint32_t pre = (std::uint32_t)blk_;
+            std::uint32_t head = new_block("sum.flt.h");
+            std::uint32_t body = new_block("sum.flt.body");
+            std::uint32_t okb = new_block("sum.flt.ok");
+            std::uint32_t deopt = new_block("sum.flt.deopt");
+            std::uint32_t done = new_block("sum.flt.done");
+            std::uint32_t full = new_block("sum.flt.full");
+            std::uint32_t empty = new_block("sum.flt.empty");
+            emit(ir::Instr{ir::Op::Br, {}, std::nullopt, Ownership::NotAnObject,
+                           "", head, 0, iterloc, std::nullopt});
+            set_block(head);
+            ir::Value acc = cur()->fresh(f64ty);
+            // ran: whether the body ever executed. An empty range must return
+            // the int 0 CPython's sum() seed is, not FloatBox(0.0): 0.0 and 0
+            // print differently and sum([]) is an int.
+            ir::Value ran = cur()->fresh(ir::Type{ir::Type::Kind::Bool, {}});
+            { bool pok = true;
+              call_capi("pyc_rt_periodic", {}, iterloc, &pok);
+              if (!pok) bok = false; }
+            ir::Value iv = cur()->fresh(ir::Type{ir::Type::Kind::Int64, {}});
+            ir::Instr nxt{ir::Op::RangeNext, {stop}, iv, Ownership::NotAnObject,
+                          "", body, done, iterloc, std::nullopt};
+            nxt.has_imm = true;
+            nxt.imm = (std::int64_t)rid;
+            // Same condition as the plain for-loop path: a range call with
+            // <= 2 arguments has step 1 by syntax, and RangeGuard has
+            // already rejected anything but the builtin range with int
+            // args at runtime, so codegen may emit the plain +1 step
+            // (icmp/expect/br + add nsw) instead of the generic
+            // step-sign/overflow-clamp path that reloads .p per element.
+            // With 3 args the step is runtime data and the generic path
+            // stays. Overflow cannot occur on the step-1 path: taking
+            // requires c < e <= INT64_MAX, so c + 1 <= INT64_MAX.
+            if (rargs.size() <= 2) nxt.text = "1";
+            emit(std::move(nxt));
+            set_block(body);
+            // Stage B prototype: try the specialized matmul element-read
+            // first. It bypasses emit_fval entirely -- no IntBox(k), no
+            // per-element store, no general lower_expr: two ListGet2Float
+            // ops (one per side) branch straight to okb (hit) / deopt
+            // (miss), keyed by the raw i64 loop counter. Any other shape
+            // takes the general path below, unchanged.
+            FVal ev;
+            ir::Value elt_dbl;
+            bool spec = false;
+            if (bok && mm_shape)
+                spec = emit_mm_elt(mm_l, mm_r, mm_fop, mm_hoisted, iv,
+                                   okb, deopt, loc, &elt_dbl);
+            if (!spec && bok) {
+                // The elt reads the loop var by name: box k once and store
+                // it so emit_fval / lower_expr can resolve it. store_name
+                // consumes kb.
+                ir::Value kb = emit_int_box(iv, loc);
+                mark_owned(kb);
+                store_name(tvar, kb, loc);
+                if (!emit_fval(*n.elt, &ev, loc)) {
+                    if (!diags_.had_error())
+                        err("internal: float element did not lower", "sum", loc);
+                    bok = false;
+                }
+                if (bok) {
+                    branch_all_ok({ev.ok}, okb, deopt, loc);
+                    elt_dbl = ev.dbl;
+                }
+            }
+            if (bok) {
+                set_block(okb);
+                std::uint32_t ok_end = (std::uint32_t)blk_;
+                ir::Value newacc =
+                    emit_f64_op(ir::Op::FloatAdd, {acc, elt_dbl}, loc);
+                ir::Value ran1 = emit_i32(1, loc);
+                // ev.always_obj is false for the gated BinOp shape, so this is
+                // a no-op; ev.obj is null on this edge regardless.
+                fast_drop(ev, loc);
+                emit_backedge(head, iterloc);
+                {
+                    ir::Instr sp{ir::Op::Phi, {acc0, newacc}, acc,
+                                 Ownership::NotAnObject, "", 0, 0, loc, std::nullopt};
+                    sp.phi_blocks = {pre, ok_end};
+                    cur()->blocks[head].instrs.insert(
+                        cur()->blocks[head].instrs.begin(), std::move(sp));
+                    ir::Instr rp{ir::Op::Phi, {ran0, ran1}, ran,
+                                 Ownership::NotAnObject, "", 0, 0, loc, std::nullopt};
+                    rp.phi_blocks = {pre, ok_end};
+                    cur()->blocks[head].instrs.insert(
+                        cur()->blocks[head].instrs.begin(), std::move(rp));
+                }
+                // box/ret discipline as the i64 builder: ret_boxed leaves the
+                // box in owned_, and the drain arm does not flow through done,
+                // so a pad built after set_block(deopt) would decref a value
+                // that does not dominate it. Save and restore around the arms.
+                auto owned_at_done = owned_;
+                auto frame_at_done = frame_owned_;
+                // Stage B: the hoisted loads are released on EVERY loop exit
+                // (done entry, deopt entry), so strip them from the snapshot
+                // the arms restore -- a pad built after that restore would
+                // otherwise re-release an already-released reference.
+                for (const auto& [hn, hv] : mm_hoisted)
+                    for (std::size_t i = 0; i < owned_at_done.size(); ++i)
+                        if (owned_at_done[i].id == hv.id) {
+                            owned_at_done.erase(owned_at_done.begin()
+                                                + (long)i);
+                            break;
+                        }
+                // ev.obj is null on the fast edge and not defined on the empty
+                // path; the done-side pads must not reference it.
+                forget(ev.obj);
+                set_block(done);
+                // Stage B: release the hoisted loads on the loop-exit path.
+                // owned_ still lists them here (the strip was on the copy),
+                // so release() emits the decrefs and drops them from the live
+                // set; the full/empty arms' pads then cannot see them.
+                for (const auto& [hn, hv] : mm_hoisted)
+                    if (owns(hv)) release(hv, loc);
+                emit_condbr(ran, full, empty, loc);
+                set_block(full);
+                ir::Value boxed = emit_float_box(acc, loc);
+                mark_owned(boxed);
+                ret_boxed(boxed);
+
+                owned_ = owned_at_done;
+                frame_owned_ = frame_at_done;
+                forget(ev.obj);
+                set_block(empty);
+                ir::Value zero =
+                    call_capi_imm("PyLong_FromLong", {}, 0, 0, loc, &bok);
+                if (bok) { mark_owned(zero); ret_boxed(zero); }
+
+                // Read miss: acc is the total BEFORE this index and this
+                // element was never accumulated. Drop the slow-path product
+                // emit_fval captured, add this element re-lowered boxed, then
+                // drain range(next, stop, step) -- next is the slot RangeNext
+                // already advanced past, so the current index is not re-yielded.
+                owned_ = owned_at_done;
+                frame_owned_ = frame_at_done;
+                set_block(deopt);
+                if (bok) {
+                    if (ev.obj.valid() && owns(ev.obj)) release(ev.obj, loc);
+                    // Stage B: release the hoisted loads. owned_ was just
+                    // restored from the stripped snapshot, so they are not in
+                    // the live set; emit the decrefs directly.
+                    for (const auto& [hn, hv] : mm_hoisted)
+                        emit_decref(hv, loc);
+                    // Stage B: the specialized path never bound the loop var
+                    // into its slot (no per-element IntBox/store). The boxed
+                    // re-lowering below reads it by name, so bind k here --
+                    // cold path, once per deopt. store_name consumes kb.
+                    if (mm_shape) {
+                        ir::Value kb = emit_int_box(iv, loc);
+                        mark_owned(kb);
+                        store_name(tvar, kb, loc);
+                    }
+                    // Seed .acc the way CPython's sum() would have it at this
+                    // index. An empty prefix (ran=0 -- this is the first index)
+                    // is the int 0 seed; a non-empty prefix is the accumulated
+                    // double (every element before this one was an exact float,
+                    // or an earlier miss would have drained here). Seeding via
+                    // the .acc slot per branch avoids merging two differently
+                    // typed seeds through a phi: boxing the double for the int
+                    // case would turn 0 + e0 into 0.0 + e0 and a float sum
+                    // where CPython keeps an exact int (mm_int regression).
+                    std::uint32_t seed_box = new_block("sum.flt.seed.b");
+                    std::uint32_t seed_int = new_block("sum.flt.seed.i");
+                    std::uint32_t seed_done = new_block("sum.flt.seed.d");
+                    emit_condbr(ran, seed_box, seed_int, loc);
+                    set_block(seed_box);
+                    {
+                        ir::Value bd = emit_float_box(acc, loc);
+                        mark_owned(bd);
+                        store_name(".acc", bd, loc);
+                    }
+                    emit_br(seed_done, loc);
+                    set_block(seed_int);
+                    {
+                        ir::Value bi =
+                            call_capi_imm("PyLong_FromLong", {}, 0, 0, loc, &bok);
+                        if (bok) { mark_owned(bi); store_name(".acc", bi, loc); }
+                    }
+                    emit_br(seed_done, loc);
+                    set_block(seed_done);
+                    // Add this element (re-lowered boxed), then drain.
+                    ir::Value elt_b = bok ? lower_expr(*n.elt, &bok) : ir::Value{};
+                    if (bok) {
+                        ir::Value cur_a =
+                            cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+                        emit(ir::Instr{ir::Op::LoadLocal, {}, cur_a,
+                                       Ownership::Owned, ".acc", acc_slot, 0, loc,
+                                       make_landing_pad(loc)});
+                        mark_owned(cur_a);
+                        ir::Value bsum = call_capi("PyNumber_Add", {cur_a, elt_b},
+                                                   loc, &bok, {cur_a, elt_b});
+                        if (bok) { mark_owned(bsum); store_name(".acc", bsum, loc); }
+                    }
+                    ir::Value nxt_i = cur()->fresh(ir::Type{ir::Type::Kind::Int64, {}});
+                    ir::Value stp = cur()->fresh(ir::Type{ir::Type::Kind::Int64, {}});
+                    ir::Value ste = cur()->fresh(ir::Type{ir::Type::Kind::Int64, {}});
+                    if (bok) {
+                        ir::Instr a{ir::Op::RangeBound, {}, nxt_i, Ownership::NotAnObject,
+                                    "i", 0, 0, loc, std::nullopt};
+                        a.has_imm = true; a.imm = (std::int64_t)rid; emit(std::move(a));
+                        ir::Instr b{ir::Op::RangeBound, {}, stp, Ownership::NotAnObject,
+                                    "e", 0, 0, loc, std::nullopt};
+                        b.has_imm = true; b.imm = (std::int64_t)rid; emit(std::move(b));
+                        ir::Instr c{ir::Op::RangeBound, {}, ste, Ownership::NotAnObject,
+                                    "p", 0, 0, loc, std::nullopt};
+                        c.has_imm = true; c.imm = (std::int64_t)rid; emit(std::move(c));
+                    }
+                    ir::Value nb, sb, pb, rf;
+                    if (bok) {
+                        nb = emit_int_box(nxt_i, loc); mark_owned(nb);
+                        sb = bok ? emit_int_box(stp, loc) : ir::Value{};
+                        if (bok) mark_owned(sb);
+                        pb = bok ? emit_int_box(ste, loc) : ir::Value{};
+                        if (bok) mark_owned(pb);
+                        rf = bok ? load_p(".rf", &bok) : ir::Value{};
+                    }
+                    if (bok) {
+                        ir::Value seq = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+                        std::vector<ir::Value> cargs{rf, nb, sb, pb};
+                        std::vector<ir::Value> saved = cargs;
+                        emit(ir::Instr{ir::Op::CallObject, std::move(cargs), seq,
+                                       Ownership::Owned, "", 0, 0, loc,
+                                       make_landing_pad(loc)});
+                        mark_owned(seq);
+                        for (const ir::Value& a : saved) if (owns(a)) release(a, loc);
+                        ir::Value it = call_capi("PyObject_GetIter", {seq}, loc, &bok, {seq});
+                        if (bok) {
+                            mark_owned(it); forget(it);
+                            frame_owned_.push_back(it);
+                            std::uint32_t h2 = new_block("sum.flt.th");
+                            std::uint32_t b2 = new_block("sum.flt.tb");
+                            std::uint32_t d2 = new_block("sum.flt.td");
+                            std::uint32_t k2 = new_block("sum.flt.tk");
+                            emit(ir::Instr{ir::Op::Br, {}, std::nullopt,
+                                           Ownership::NotAnObject, "", h2, 0, loc,
+                                           std::nullopt});
+                            set_block(h2);
+                            { bool pok = true;
+                              call_capi("pyc_rt_periodic", {}, loc, &pok);
+                              if (!pok) bok = false; }
+                            ir::Value item = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+                            emit(ir::Instr{ir::Op::IterNext, {it}, item, Ownership::Owned,
+                                           "", b2, d2, loc, make_landing_pad(loc)});
+                            set_block(b2);
+                            mark_owned(item);
+                            if (bok && !store_target(*n.generators[0].target, item, loc))
+                                bok = false;
+                            ir::Value ev2 = bok ? lower_expr(*n.elt, &bok) : ir::Value{};
+                            if (bok) {
+                                ir::Value cur_a = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+                                emit(ir::Instr{ir::Op::LoadLocal, {}, cur_a, Ownership::Owned,
+                                               ".acc", acc_slot, 0, loc, make_landing_pad(loc)});
+                                mark_owned(cur_a);
+                                ir::Value ns = call_capi("PyNumber_Add", {cur_a, ev2}, loc,
+                                                         &bok, {cur_a, ev2});
+                                if (bok) { mark_owned(ns); store_name(".acc", ns, loc); }
+                                emit(ir::Instr{ir::Op::Br, {}, std::nullopt,
+                                               Ownership::NotAnObject, "", k2, 0, loc,
+                                               std::nullopt});
+                                set_block(k2);
+                                emit_backedge(h2, iterloc);
+                                set_block(d2);
+                                if (!frame_owned_.empty()) frame_owned_.pop_back();
+                                emit_decref(it, loc);
+                                ir::Value ret = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+                                emit(ir::Instr{ir::Op::LoadLocal, {}, ret, Ownership::Owned,
+                                               ".acc", acc_slot, 0, loc, make_landing_pad(loc)});
+                                ret_boxed(ret);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        in_fused_loop_ = saved_fused;
+        if (bok) cur()->direct_native = true;
+        std::size_t idx = end_function(sc);
+        if (!bok) { *ok = false; return {}; }
+        ir::Value fnv = make_function_value(idx, "<sumcomp>", n.loc);
+        std::vector<ir::Value> call{fnv, rfn};
+        call.insert(call.end(), rargs.begin(), rargs.end());
+        for (const ir::Value& c : capvals) call.push_back(c);
+        ir::Value out = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
+        std::vector<ir::Value> saved = call;
+        emit(ir::Instr{ir::Op::CallObject, std::move(call), out, Ownership::Owned,
+                       "", 0, 0, n.loc, make_landing_pad(n.loc)});
+        for (const ir::Value& a : saved) if (owns(a)) release(a, n.loc);
+        mark_owned(out);
+        *ok = true;
+        return out;
+    }
+
     // Inline reduction of a single-clause genexpr fed to `sum`. Building a
     // list first (the collect path) is a loss: it appends every element only
     // to be drained by the builtin, trading the genexpr's YIELD/PyIter_Next
@@ -11349,12 +12066,18 @@ private:
         std::int64_t i64_k = 0;
         const bool use_i64 = sum_range_i64_elt(n, lambda_captured, &i64_var,
                                                &i64_const, &i64_k);
+        // Float fusion (Stage A): the i64 gate takes precedence; a float
+        // element gate sibling decides the rest. The guard below is on the
+        // range bounds, not the element, so both shapes share it.
+        std::string float_var;
+        const bool use_float =
+            !use_i64 && sum_range_float_elt(n, lambda_captured, &float_var);
         ir::Value rfn;
         std::vector<ir::Value> rargs;
         std::vector<ir::Value> owned_at_i64;
         std::uint32_t i64_fast_b = 0, i64_join_b = 0;
         ir::Value it;
-        if (use_i64) {
+        if (use_i64 || use_float) {
             const Call& rc = std::get<Call>(g.iter->v);
             rfn = lower_expr(*rc.func, ok);
             if (!*ok) return {};
@@ -11562,7 +12285,7 @@ private:
                        0, 0, n.loc, make_landing_pad(n.loc)});
         for (const auto& a : saved) if (owns(a)) release(a, n.loc);
         mark_owned(out);
-        if (!use_i64) {
+        if (!use_i64 && !use_float) {
             *ok = true;
             return out;
         }
@@ -11572,9 +12295,10 @@ private:
         owned_ = owned_at_i64;
         set_block(i64_fast_b);
         // Captures were loaded on the slow arm. Load them again here so the
-        // fast arm's values dominate the fast call. This shape's element does
-        // not read them; the loads keep the call signature honest if a
-        // capture is only in the iterable analysis.
+        // fast arm's values dominate the fast call. The i64 shape's element
+        // does not read them (the loads keep the call signature honest if a
+        // capture is only in the iterable analysis); the float shape's element
+        // does, so there they are essential.
         std::vector<ir::Value> fast_caps;
         for (const std::string& c : caps) {
             ir::Value v = cur()->fresh(ir::Type{ir::Type::Kind::Boxed, {}});
@@ -11596,8 +12320,13 @@ private:
         std::vector<std::string> fast_cells;
         for (const std::string& c : caps)
             if (cells_.count(c) && !snap.count(c)) fast_cells.push_back(c);
-        ir::Value fast = build_i64_sumcomp(n, i64_var, i64_const, i64_k, caps,
-                                           fast_caps, fast_cells, rfn, rargs, ok);
+        ir::Value fast;
+        if (use_i64)
+            fast = build_i64_sumcomp(n, i64_var, i64_const, i64_k, caps,
+                                     fast_caps, fast_cells, rfn, rargs, ok);
+        else
+            fast = build_float_sumcomp(n, float_var, caps, fast_caps,
+                                       fast_cells, rfn, rargs, ok);
         if (!*ok) return {};
         // The enclosing function's first call has to be this native body.
         // <sumcomp> itself was marked above; a fresh function object would

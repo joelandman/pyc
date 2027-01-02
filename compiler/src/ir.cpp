@@ -86,6 +86,7 @@ const char* op_name(Op op) {
         case Op::FloatHeld:   return "float.held";
         case Op::ListGet:     return "list.get";
         case Op::ListSet:     return "list.set";
+        case Op::ListGet2Float: return "list.get2.float";
         case Op::CallInt:     return "call.int";
         case Op::IntAnd:      return "int.and";
         case Op::IntOr:       return "int.or";
@@ -211,6 +212,9 @@ std::string to_string(const Module& m) {
                     || in.op == Op::FloatDiv || in.op == Op::FloatPow
                     || in.op == Op::CallFloat)
                     o << " -> ok bb" << in.target << ", deopt bb" << in.target_else;
+                if (in.op == Op::ListGet2Float)
+                    o << " -> hit bb" << in.target << ", miss bb"
+                      << in.target_else;
                 if (in.op == Op::RangeNext)
                     o << " -> body bb" << in.target << ", done bb" << in.target_else;
                 if (in.result && in.result_ownership != Ownership::NotAnObject)

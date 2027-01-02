@@ -231,6 +231,15 @@ enum class Op {
     // rc==0 is a miss with no exception; codegen runs the protocol call.
     ListGet,         // args: obj, key
     ListSet,         // args: obj, key, value
+    // Float-fusion Stage B prototype. Nested exact-list element-read for
+    // the fused matmul shape: L[key1][key2] -> double, one runtime call,
+    // no IntBox, no intermediate reference. Terminator: target is the hit
+    // edge (the result double is loaded from %float.scratch there),
+    // target_else is the miss edge (no exception; the caller drains
+    // boxed). imm 0: args[1] is a boxed key1, args[2] a raw i64 key2
+    // (A[i][k]). imm 1: args[1] a raw i64 key1, args[2] a boxed key2
+    // (B[k][j]). The helper exact-checks every level; a miss returns 0.
+    ListGet2Float,   // args: L, key1, key2; result double on the hit edge
     // C15. Quiet integer call. CallInt is not a terminator: the runtime
     // check, the unbox, and the framed reentry rejoin on one owned object.
     // args[0] is the callee, the rest are the positional arguments
@@ -271,6 +280,7 @@ inline bool is_terminator(Op op) {
         || op == Op::IntMulOvf || op == Op::IntNegOvf || op == Op::RangeNext
         || op == Op::FloatLoad || op == Op::FloatUnbox
         || op == Op::FloatDiv || op == Op::FloatPow
+        || op == Op::ListGet2Float
         || op == Op::ReturnFloat || op == Op::CallFloat
         || op == Op::IntLShift || op == Op::IntRShift
         || op == Op::IntRecur || op == Op::ReturnInt
