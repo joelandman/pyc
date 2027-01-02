@@ -27,7 +27,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from verify import corpus as corpus_mod            # noqa: E402
 from verify import longrunning as longrunning_mod  # noqa: E402
 from verify.measure import (                       # noqa: E402
-    SCHEMA, Case, Compiler, Flag, Measurement, Measurer, child_env,
+    SCHEMA, ORACLE_VERSION, Case, Compiler, Flag, Measurement, Measurer,
+    OracleEnvError, child_env, prepare_oracle,
 )
 
 BOLD, DIM, RED, YEL, GRN, RST = (
@@ -135,8 +136,27 @@ def main() -> int:
     oracle = args.oracle or corpus_mod.resolve_sysroot_oracle(args.sysroot)
     if oracle is None:
         print("error: no oracle (--oracle or --sysroot); "
-              "PATH python3 is not the sysroot (CHARTER I5)", file=sys.stderr)
+              "PATH python3 is not the sysroot (CHARTER I5). "
+              f"This run checks Python {ORACLE_VERSION}.", file=sys.stderr)
         return 2
+    if args.sysroot is not None:
+        manifest = Path(args.sysroot) / "pyc-sysroot.json"
+        if manifest.is_file():
+            import json
+            declared = json.loads(manifest.read_text()).get("version") or ""
+            if declared != ORACLE_VERSION:
+                print(f"error: sysroot {args.sysroot} declares Python "
+                      f"{declared or 'no version'}, not Python {ORACLE_VERSION}. "
+                      f"Refusing to check a different CPython.",
+                      file=sys.stderr)
+                return 2
+    try:
+        oracle, path_notes = prepare_oracle(oracle, expected=ORACLE_VERSION)
+    except OracleEnvError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    for line in path_notes:
+        print(line, file=sys.stderr)
 
     cases: list[Case] = []
     for d in args.corpus:
@@ -173,6 +193,7 @@ def main() -> int:
             if c.path.name in longrunning_mod.FILES:
                 c.run_timeout = args.longrunning_timeout
                 c.run_retries = 0
+                c.oracle_timeout = longrunning_mod.ORACLE_TIMEOUT.get(c.path.name)
                 long_cases.append(c)
             else:
                 short_cases.append(c)
@@ -183,7 +204,11 @@ def main() -> int:
         print(f"  subject {pyc}\n  oracle  {oracle}\n  cases   {len(cases)}")
         if long_cases:
             print(f"  longrunning {len(long_cases)}  timeout {args.longrunning_timeout:g}s  "
-                  f"jobs {long_jobs} (1/core)\n")
+                  f"jobs {long_jobs} (1/core)")
+            for c in long_cases:
+                if c.oracle_timeout is not None:
+                    print(f"  {c.path.name}  CPython timeout {c.oracle_timeout:g}s")
+            print()
         else:
             print()
 
@@ -216,6 +241,10 @@ def main() -> int:
     out.sort(key=lambda r: (not r.impactful, r.case.name))
     args.longrunning_files = [c.path.name for c in long_cases]
     args.longrunning_jobs_used = long_jobs if long_cases else 0
+    args.oracle_timeouts = {
+        c.path.name: c.oracle_timeout
+        for c in cases if c.oracle_timeout is not None
+    }
     return report(out, args, elapsed, pyc, oracle)
 
 
@@ -278,6 +307,7 @@ def report(out: list[Measurement], args, elapsed: float,
             "jobs": args.jobs,
             "longrunning": {
                 "timeout": args.longrunning_timeout,
+                "oracle_timeout": getattr(args, "oracle_timeouts", {}),
                 "jobs": getattr(args, "longrunning_jobs_used", 0),
                 "cases": getattr(args, "longrunning_files", []),
             },

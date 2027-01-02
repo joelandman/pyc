@@ -51,11 +51,20 @@ records. Nothing in the measuring half forms an opinion about what a
 difference means, and nothing in the comparing half re-runs anything.
 
 The subject comes from `--pyc`, `$PYC_BINARY`, or `./compiler/tools/pyc`. The
-oracle comes from `--oracle`, or `--sysroot DIR` (read from that sysroot's
-`pyc-sysroot.json`), or the running interpreter. Prefer `--sysroot`: a
-divergence must be measured against the runtime actually being targeted, and
-that makes the parse oracle and the differential oracle the same binary
-(`rebuild/VERSION_TARGETING.md`).
+oracle comes from `--oracle`, or `--sysroot DIR` (the `interpreter` field of
+that sysroot's `pyc-sysroot.json`, else `$sysroot/bin/python3*`). Prefer
+`--sysroot`: a divergence must be measured against the runtime actually being
+targeted, and that makes the parse oracle and the differential oracle the same
+binary (`rebuild/VERSION_TARGETING.md`). There is no fallback to `python3` on
+`PATH`.
+
+Before any case runs, the harness runs that binary and requires it to report
+Python 3.14.7 (`ORACLE_VERSION`). A sysroot manifest that declares a different
+version is an error. It then scans `PATH`. The test environment puts a
+directory of symlinks to that one binary first. Any other `python`, `python3`,
+or `pythonX.Y` is left out of the test `PATH`, and the message names the file
+and the version that was hidden. The caller's `PATH` is not changed. If a
+foreign interpreter is still reachable after that, the run stops.
 
 ## P3 measurement instruments (PERF_PLAN §P3)
 
@@ -216,10 +225,26 @@ applied to every case**:
 | `elapsed` | `in 0.001s` (unittest's trailer) | `in <ELAPSED>s` | always |
 | `heap_address` | `0x7f3c605a4c20` **only after `" at "`** | `0xADDR` | always |
 | `harness_tmpdir` | `pyc-measure-` + 8 tempfile chars | `pyc-measure-<TMP>` | always |
+| `harness_rundir` | `oracle`, `subject`, or `oracle-again` under that temp | `<RUN>` | always |
 | `stdlib_tmpdir` | `/tmp/tmp` + 8 tempfile chars | `/tmp/tmp<TMP>` | always |
 | `ephem_ipv4` | `('127.0.0.1', N)` optional `:N` | `('127.0.0.1', <PORT>)` | always |
 | `ephem_hostport` | `localhost:N` | `localhost:<PORT>` | always |
 | `ephem_ipv4_colon` | `127.0.0.1:N` | `127.0.0.1:<PORT>` | always |
+| `pid_child` | `child (12345)` or `Child (12345)` | the number becomes `<PID>` | always |
+| `pid_label` | `pid=12345` | `pid=<PID>` | always |
+| `pid_word` | `pid 12345` or `process 12345` | the number becomes `<PID>` | always |
+| `tempfile_name` | `tmp` plus 8 tempfile characters | `tmp<TMP>` | always |
+| `unix_sock_name` | `test_python_<random>.sock` | `test_python_<SOCK>.sock` | always |
+| `imap_tag` | four letters `A`–`P`, then digits (`HLCA0`) | `<IMAP_TAG>` | always |
+| `thread_sleep` | `will run for 85us` or `98.7 usec` | `will run for <DURATION>…` | always |
+| `itimer_resolution` | `itimer() resolution: 0.000013 s.` | the number becomes `<DURATION>` | always |
+| `fork_multithread_warning` | the `os.fork` DeprecationWarning while another thread is still in its sleep, plus that warning's source line | removed | always |
+| `unittest_ticker` | a line of only `.` immediately above the 70-dash separator | `<TICKER>` | always |
+| `thread_progress` | `task N will run`, `task N done`, `is finished`; a finish glued to a count or a name (`3  done`, `done  done`, `3done`, `taskdone`) counts one finish per `done`. `tasks are running` is dropped, including when another print is torn into it (`3 tasktasks are running`). `waiting for all tasks to complete` and `all tasks done` are sorted with the finishes | sorted shapes; a missing finish or sentence stays | always |
+| `tls_trace` | a `TLS:` line from the client or server handshake callback | sorted; a missing line stays | always |
+| `imap_trace` | `SENT:` / `GOT:` lines, `waiting for server`, `creating server`, `server created`, `server running`, and a line that is only `done` | sorted; a phrase glued into another line is pulled back out; a missing line stays | always |
+| `log_timestamp` | `[04/Nov/2026 19:20:31]` | `[<TIME>]` | always |
+| `sort_random_branch` | `complaining at Complains(N) Complains(M)`, and `checking exception during sort left some permutation` | removed | always |
 | `asctime` | `Wed Aug 26 13:14:57 2026` | `<ASCTIME>` | on demand |
 | `iso_datetime` | `2026-08-26T13:14:57.123` | `<ISOTIME>` | on demand |
 | `clock_time` | `13:14:57` | `<TIME>` | on demand |
@@ -264,10 +289,76 @@ ground truth for that value to begin with, so nothing was traded away — but th
 list stays short and anchored regardless, and nothing joins it without a
 measured case that needs it.
 
-What is deliberately **not** normalized, though it also varies: pids, ephemeral
-ports, temp directory names, and anything from an unseeded `random`. Those are
-the program choosing to print a coin flip, not an artefact of when the
-measurement ran, and they stay visible as `ORACLE_UNSTABLE`.
+`pid 0` is not collapsed. In this suite it is the hang sentinel (`got pid 0`),
+not an id the kernel assigned.
+
+A log line is compared after those shapes are collapsed. The words around a
+pid or a socket name stay, so an error on one side and a success on the
+other still differ. The line is not thrown away because a pid or a socket
+name inside it moved.
+
+A measured time is a shape on stdout and on stderr. `Ran 274 tests in
+23.128s` keeps the count and replaces the duration. `[04/Nov/2026 19:20:31]`
+becomes `[<TIME>]`. A date the program computes, such as `2024-03-25`, is
+not that pattern and stays under a strict comparison until the oracle has
+shown that the case really does read the clock.
+
+Thread-progress phrases are the same kind of timing. The duration, the task
+id, and the order are the scheduler, including when two prints land in one
+line (`3  done`, `done  done`). Each `done` and each `is finished` becomes
+one shape and the shapes are sorted, so the order is not an
+`ORACLE_UNSTABLE` signal. A thread that does not print `done` or
+`is finished` leaves the sorted list short, and that still differs.
+`N tasks are running` is that same progress counter, so the line is dropped,
+torn or whole. `waiting for tasks to complete`, `all tasks done`,
+`Ran N tests`, and a traceback stay.
+
+A client thread and a server thread write to the same stdout. Nothing
+orders those writes. Each `TLS:` line is kept and the lines are sorted, so
+`'write'` landing before `'read'` is not an `ORACLE_UNSTABLE` signal. A
+missing line still differs. `client:` and `server:` chatter is removed by
+`ssl_client_log` and `ssl_server_log`.
+
+Each oracle run and the compiled run has its own working directory, and
+`TMPDIR` points there. stdout and stderr are captured from that process
+alone. A test that creates `test.log`, deletes it, and reads it back cannot
+see another run's file.
+
+A file in `Lib/test` is started with `python -P`. Without `-P`, CPython
+puts that directory on `sys.path`, `run_path` finds `test/__main__.py`, and
+the regression suite runs the file again. The same file run as
+`python -m test.<name>` does not do that. The harness also drops
+`LD_LIBRARY_PATH`, so the oracle loads its own extension modules.
+
+The multi-threaded `os.fork` warning is the same sleep: it is printed only
+while the other thread is still inside `time.sleep`. One oracle run has it
+and the next does not. A line of only `.` sitting on the unittest separator
+moves with that warning, because stderr is block-buffered across `fork`.
+A ticker that contains `F` or `E` does not match, and `Ran N tests` stays.
+
+`test_sort.py` `Complains.__lt__` draws `random.random()` and sometimes
+raises. That draw is not an oracle value. The line `complaining at
+Complains(N) Complains(M)` and the follow-up `checking exception during
+sort left some permutation` are removed, on both sides. A failed check
+still prints `error in ...`, and that line stays. The comparison does not
+seed `random`: identical pairs would require the same sequence on every
+run.
+
+### Planned duration statistics
+
+`thread_sleep` and `itimer_resolution` are shapes. The number is not
+compared. A later measurement can decide whether two durations are the
+same value within error:
+
+1. Collect the printed durations from repeated runs of the oracle and of
+   the compiled program, separately.
+2. For each side, take the median and the standard deviation.
+3. Call them the same when each median lies inside 2 standard deviations
+   of the other side's median.
+
+That comparison is not implemented. Until it is, a sleep of `40us` and a
+sleep of `85us` are one shape, and an itimer resolution of `0.000013 s`
+and `0.000015 s` are one shape.
 
 This replaced a blanket "no normalization" rule. The reasoning for that rule —
 hand-written normalizers mask real divergences — is sound and is why the list
@@ -277,7 +368,7 @@ report the result as a compiler property, which is worse.
 
 ### Lib/test longrunning group
 
-Eleven `Lib/test` files do not finish in 30s + a 60s retry (often CPython itself).
+Twelve `Lib/test` files do not finish in 30s + a 60s retry (often CPython itself).
 They stay in the I6 denominator. `verify/longrunning.py` names them; `--libtest`
 runs that group **after** the rest, at **600s** with **no 2× retry**, one worker
 per core (`--longrunning-jobs 0`). `--no-longrunning` keeps the default budget.
@@ -374,9 +465,9 @@ offenders, the change is not marginal:
 | `test_audit` | quarantined | `DID_NOT_COMPILE`, with the line and construct |
 
 Two clean passes recovered, and two genuine compiler failures that quarantine
-had been swallowing. Only the cases whose answer really does contain a coin
-flip — a pid, a port, a temp path, an unseeded `random` — remain
-`ORACLE_UNSTABLE`, counted against the rate and honest about why.
+had been swallowing. The coin flips in that list — a pid, a port, a temp
+path, an unseeded `random` draw — are shapes in the table above. An error
+line from the same test is still compared.
 
 `PYTHONHASHSEED=0`, `PYTHON_COLORS=0` and `NO_COLOR=1` are pinned for **both
 sides**. This is separate from the collapsing above: it fixes what the programs
